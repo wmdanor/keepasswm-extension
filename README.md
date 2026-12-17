@@ -10,38 +10,34 @@ A ground-up, modern Firefox Manifest V3 extension for [KeePassXC](https://github
 - **1Password-style Shadow DOM overlays**: Inline field icon, floating autofill popover with keyboard navigation (`↑`/`↓`/`Enter`/`Esc`), inline password generator for signup/change-password flows, and non-intrusive Save/Update login cards.
 - **Passkeys (WebAuthn)**: Page-world `navigator.credentials` bridge to KeePassXC (`passkeys-get` / `passkeys-register`) with automatic fallback to browser/hardware authenticators.
 
-## Quick Start
+## Installation
 
-### 1. Build the extension
+### Option 1: Install from GitHub Releases (Recommended)
+Every release (and every post-merge build on `main` via the rolling **Nightly** prerelease) publishes a ready-to-install `.xpi`, `SHA256SUMS.txt`, and `install-native-host.sh` on the [Releases page](https://github.com/wmdanor/keepassxc-firefox-extension/releases).
 
+1. Download `keepassxc-modern-firefox-*.xpi` and `install-native-host.sh` from the latest release.
+2. Register the Firefox native messaging host once so Firefox allows `keepassxc-modern@wmdanor.dev` to talk to `keepassxc-proxy`:
+   ```bash
+   chmod +x install-native-host.sh
+   ./install-native-host.sh
+   # Or specify a custom side-by-side KeePassXC build:
+   ./install-native-host.sh --proxy /path/to/keepassxc-proxy
+   ```
+3. Install the `.xpi` in Firefox:
+   - **Firefox Developer Edition / Nightly / LibreWolf / Waterfox (persistent install)**:
+     Set `xpinstall.signatures.required = false` in `about:config`, then open `about:addons` → gear icon → **Install Add-on From File…** → select the `.xpi`.
+   - **Standard Firefox Release (temporary load)**:
+     Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select the `.xpi` (or `dist/manifest.json` when building from source).
+
+### Option 2: One-Command Build & Setup from Source
 ```bash
-npm install
-npm run build
+git clone https://github.com/wmdanor/keepassxc-firefox-extension.git
+cd keepassxc-firefox-extension
+./scripts/install.sh
 ```
-
-This produces a ready-to-load Firefox extension in `dist/`.
-
-### 2. Register the Firefox native messaging host
-
-Because this extension uses its own clean ID (`keepassxc-modern@wmdanor.dev`), register a native messaging manifest pointing to your `keepassxc-proxy` binary:
-
-```bash
-chmod +x scripts/install-native-host.sh
-./scripts/install-native-host.sh
-```
-
-If you built `wmdanor/keepassxc` side-by-side in a custom location, pass `--proxy`:
-
-```bash
-./scripts/install-native-host.sh --proxy /path/to/keepassxc-proxy
-```
+*(Pass `--proxy /path/to/keepassxc-proxy` if your `keepassxc-proxy` is in a custom location.)*
 
 Ensure **Enable browser integration** is enabled in KeePassXC's settings.
-
-### 3. Load in Firefox
-
-- For development: open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select `dist/manifest.json`.
-- For packaging: run `npm run package` to generate `keepassxc-modern-firefox.xpi`.
 
 ## Recommended KeePassXC Settings
 

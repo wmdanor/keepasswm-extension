@@ -70,8 +70,10 @@ jobs:
             console.log("Verified manifest and all build artifacts:", manifest.name, manifest.version);
           '
 
-      - name: Verify native host installer syntax
-        run: bash -n scripts/install-native-host.sh
+      - name: Verify installer scripts syntax
+        run: |
+          bash -n scripts/install-native-host.sh
+          bash -n scripts/install.sh
 
       - name: Package XPI artifact
         run: npm run package
