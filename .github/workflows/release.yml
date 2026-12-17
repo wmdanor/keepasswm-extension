@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -90,10 +92,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
+          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+          if [[ -n "$PREV_TAG" ]]; then
+            CHANGES="$(git log --no-merges --format='- %s' "${PREV_TAG}..${TAG}")"
+          else
+            CHANGES="$(git log --no-merges --format='- %s' "${TAG}")"
+          fi
+          NOTES="## Changes
+
+          ${CHANGES}
+
+          ## Assets
+          - \`keepassxc-modern-firefox-${TAG}.xpi\` — Packaged Firefox MV3 extension
+          - \`install-native-host.sh\` — Firefox native messaging host registration script
+          - \`SHA256SUMS.txt\` — SHA-256 checksums"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
               --title "KeePassXC Modern Firefox ${TAG}" \
-              --generate-notes
+              --notes "$NOTES"
           fi
