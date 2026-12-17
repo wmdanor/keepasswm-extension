@@ -15,6 +15,7 @@ import {
   type PasswordStrengthQuality,
   type VaultEntrySummary,
 } from '@shared/types';
+import { ItemDetailView, type InspectTarget } from './ItemDetailView';
 
 type PopupTab = 'suggestions' | 'vault' | 'generator';
 
@@ -104,6 +105,7 @@ export function PopupApp() {
   const [showDiag, setShowDiag] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
   const [totpCache, setTotpCache] = useState<Record<string, string>>({});
+  const [selectedTarget, setSelectedTarget] = useState<InspectTarget | null>(null);
   const [secondsLeft, setSecondsLeft] = useState<number>(() => 30 - (Math.floor(Date.now() / 1000) % 30));
 
   // Generator state
@@ -286,16 +288,25 @@ export function PopupApp() {
 
   const filteredVault = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return vaultEntries.slice(0, 80);
-    return vaultEntries
-      .filter(
-        (e) =>
-          e.title.toLowerCase().includes(q) ||
-          (e.login ?? '').toLowerCase().includes(q) ||
-          (e.group ?? '').toLowerCase().includes(q) ||
-          (e.url ?? '').toLowerCase().includes(q),
-      )
-      .slice(0, 80);
+    if (!q) {
+      return [...vaultEntries]
+        .sort((a, b) => (a.title || a.url || '').localeCompare(b.title || b.url || ''))
+        .slice(0, 100);
+    }
+    const matches = vaultEntries.filter(
+      (e) =>
+        e.title.toLowerCase().includes(q) ||
+        (e.login ?? '').toLowerCase().includes(q) ||
+        (e.group ?? '').toLowerCase().includes(q) ||
+        (e.url ?? '').toLowerCase().includes(q),
+    );
+    matches.sort((a, b) => {
+      const aStart = a.title.toLowerCase().startsWith(q) ? 0 : 1;
+      const bStart = b.title.toLowerCase().startsWith(q) ? 0 : 1;
+      if (aStart !== bStart) return aStart - bStart;
+      return a.title.localeCompare(b.title);
+    });
+    return matches.slice(0, 100);
   }, [vaultEntries, query]);
 
   const handleWake = async (triggerUnlock: boolean) => {
@@ -474,56 +485,75 @@ export function PopupApp() {
       )}
 
       {/* Search & Segmented Navigation */}
-      <div class="search-section">
-        <div class="search-input-wrap">
-          <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none">
-            <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2" />
-            <path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-          </svg>
-          <input
-            ref={searchRef}
-            type="search"
-            class="search-input"
-            placeholder={tab === 'vault' ? 'Search entire vault…' : 'Filter logins…'}
-            value={query}
-            onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
-          />
-        </div>
+      {!selectedTarget && (
+        <div class="search-section">
+          <div class="search-input-wrap">
+            <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none">
+              <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2" />
+              <path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            <input
+              ref={searchRef}
+              type="search"
+              class="search-input"
+              placeholder={tab === 'vault' ? 'Search entire vault…' : 'Filter logins…'}
+              value={query}
+              onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  if (tab === 'vault' && filteredVault[0]) {
+                    setSelectedTarget({ kind: 'vault', item: filteredVault[0] });
+                  } else if (tab === 'suggestions' && filteredEntries[0]) {
+                    void handleFill(filteredEntries[0], 'credentials');
+                  }
+                }
+              }}
+            />
+          </div>
 
-        <div class="segmented" role="tablist">
-          <button
-            type="button"
-            class="seg-btn"
-            role="tab"
-            data-active={tab === 'suggestions' ? 'true' : 'false'}
-            onClick={() => setTab('suggestions')}
-          >
-            Suggestions {entries.length > 0 ? `(${entries.length})` : ''}
-          </button>
-          <button
-            type="button"
-            class="seg-btn"
-            role="tab"
-            data-active={tab === 'vault' ? 'true' : 'false'}
-            onClick={() => setTab('vault')}
-          >
-            Vault
-          </button>
-          <button
-            type="button"
-            class="seg-btn"
-            role="tab"
-            data-active={tab === 'generator' ? 'true' : 'false'}
-            onClick={() => setTab('generator')}
-          >
-            Generator
-          </button>
+          <div class="segmented" role="tablist">
+            <button
+              type="button"
+              class="seg-btn"
+              role="tab"
+              data-active={tab === 'suggestions' ? 'true' : 'false'}
+              onClick={() => setTab('suggestions')}
+            >
+              Suggestions {entries.length > 0 ? `(${entries.length})` : ''}
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              role="tab"
+              data-active={tab === 'vault' ? 'true' : 'false'}
+              onClick={() => setTab('vault')}
+            >
+              Vault
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              role="tab"
+              data-active={tab === 'generator' ? 'true' : 'false'}
+              onClick={() => setTab('generator')}
+            >
+              Generator
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Main Content */}
       <main class="main-scroll">
-        {tab === 'generator' ? (
+        {selectedTarget ? (
+          <ItemDetailView
+            target={selectedTarget}
+            secondsLeft={secondsLeft}
+            onBack={() => setSelectedTarget(null)}
+            onCopy={copySecret}
+            onFill={handleFill}
+          />
+        ) : tab === 'generator' ? (
           <div class="card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             <div class="segmented" style={{ gridTemplateColumns: '1fr 1fr' }}>
               <button
@@ -805,6 +835,16 @@ export function PopupApp() {
                       >
                         2FA
                       </button>
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        style={{ marginLeft: 'auto' }}
+                        onClick={() =>
+                          setSelectedTarget({ kind: 'login', entry, url: activeUrl })
+                        }
+                      >
+                        Details ›
+                      </button>
                     </div>
                   </div>
                 );
@@ -815,7 +855,11 @@ export function PopupApp() {
           <>
             <div class="site-header">
               <span>Vault Items</span>
-              <span>{vaultEntries.length} total</span>
+              <span>
+                {query.trim()
+                  ? `${filteredVault.length} of ${vaultEntries.length}`
+                  : `${vaultEntries.length} total`}
+              </span>
             </div>
 
             {vaultError ? (
@@ -841,15 +885,12 @@ export function PopupApp() {
             ) : (
               filteredVault.map((item) => {
                 let displayHost = '';
-                let openHref = '';
                 if (item.url) {
                   try {
                     const normalized = /^https?:\/\//i.test(item.url)
                       ? item.url
                       : `https://${item.url}`;
-                    const parsed = new URL(normalized);
-                    displayHost = parsed.hostname;
-                    openHref = parsed.href;
+                    displayHost = new URL(normalized).hostname;
                   } catch {
                     displayHost = item.url;
                   }
@@ -858,43 +899,34 @@ export function PopupApp() {
                 const subtitle = [item.login, displayHost, item.group].filter(Boolean).join(' · ');
                 const initial = (displayTitle[0] ?? '?').toUpperCase();
                 return (
-                  <div key={item.uuid} class="entry-card">
-                    <div class="entry-top">
-                      <div class="entry-avatar">{initial}</div>
-                      <div class="entry-meta">
-                        <div class="entry-title">{displayTitle}</div>
-                        {subtitle && <div class="entry-sub">{subtitle}</div>}
-                      </div>
-                      <div style={{ display: 'flex', gap: '4px', flexShrink: 0 }}>
-                        {item.uuid && (
-                          <button
-                            type="button"
-                            class="btn btn-xs"
-                            title="Copy 2FA code"
-                            onClick={() =>
-                              void fetchTotpForEntry({
-                                uuid: item.uuid,
-                                name: displayTitle,
-                                login: item.login ?? '',
-                                password: '',
-                              })
-                            }
-                          >
-                            2FA
-                          </button>
-                        )}
-                        {openHref && (
-                          <button
-                            type="button"
-                            class="btn btn-xs"
-                            onClick={() => void browser.tabs.create({ url: openHref })}
-                          >
-                            Open
-                          </button>
-                        )}
-                      </div>
+                  <button
+                    key={item.uuid}
+                    type="button"
+                    class="vault-row"
+                    onClick={() => setSelectedTarget({ kind: 'vault', item })}
+                  >
+                    <div class="entry-avatar">{initial}</div>
+                    <div class="entry-meta">
+                      <div class="entry-title">{displayTitle}</div>
+                      {subtitle && <div class="entry-sub">{subtitle}</div>}
                     </div>
-                  </div>
+                    <svg
+                      class="chevron"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M9 18l6-6-6-6"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  </button>
                 );
               })
             )}
