@@ -2,6 +2,7 @@
   "name": "keepassxc-modern-firefox",
   "version": "0.1.0",
   "private": true,
+  "license": "GPL-3.0-only",
   "description": "Modern, 1Password-inspired Firefox extension for KeePassXC with self-healing auto-wake native messaging.",
   "type": "module",
   "scripts": {

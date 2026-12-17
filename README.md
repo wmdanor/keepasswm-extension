@@ -74,3 +74,7 @@ npm run typecheck
 npm test
 npm run build:watch
 ```
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).
