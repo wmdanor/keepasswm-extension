@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
+import { checkDomainMatch } from '@shared/domain';
 import { evaluatePasswordStrength } from '@shared/password';
 import type {
   BgRequest,
@@ -12,15 +13,20 @@ export type InspectTarget =
   | { kind: 'vault'; item: VaultEntrySummary }
   | { kind: 'login'; entry: LoginEntry; url?: string };
 
+type FillMode = 'credentials' | 'username' | 'password' | 'totp';
+
+interface PendingFillConfirm {
+  entry: LoginEntry;
+  mode: FillMode;
+}
+
 interface ItemDetailViewProps {
   target: InspectTarget;
+  activeUrl: string;
   secondsLeft: number;
   onBack: () => void;
   onCopy: (value: string, label: string) => Promise<void>;
-  onFill: (
-    entry: LoginEntry,
-    mode: 'credentials' | 'username' | 'password' | 'totp',
-  ) => Promise<void>;
+  onFill: (entry: LoginEntry, mode: FillMode) => Promise<void>;
 }
 
 async function rpc<T>(req: BgRequest): Promise<T> {
@@ -90,6 +96,7 @@ function TotpRing({ secondsLeft }: { secondsLeft: number }) {
 
 export function ItemDetailView({
   target,
+  activeUrl,
   secondsLeft,
   onBack,
   onCopy,
@@ -99,18 +106,32 @@ export function ItemDetailView({
   const rawUrl = target.kind === 'vault' ? target.item.url : target.url;
   const uuid = target.kind === 'vault' ? target.item.uuid : target.entry.uuid;
   const { href: openHref, host: displayHost } = useMemo(() => normalizeUrl(rawUrl), [rawUrl]);
+  const domainMatch = useMemo(
+    () => checkDomainMatch(rawUrl, activeUrl),
+    [rawUrl, activeUrl],
+  );
 
   const [entry, setEntry] = useState<LoginEntry | null>(initialEntry);
   const [loadingCreds, setLoadingCreds] = useState<boolean>(target.kind === 'vault');
   const [credsNote, setCredsNote] = useState<string | null>(null);
   const [totp, setTotp] = useState<string | null>(initialEntry?.totp ?? null);
   const [revealPassword, setRevealPassword] = useState<boolean>(false);
+  const [pendingFill, setPendingFill] = useState<PendingFillConfirm | null>(null);
+
+  const requestFill = (targetEntry: LoginEntry, mode: FillMode) => {
+    if (target.kind === 'login' || domainMatch.matches) {
+      void onFill(targetEntry, mode);
+      return;
+    }
+    setPendingFill({ entry: targetEntry, mode });
+  };
 
   // Fetch full credentials (for vault items with a URL) and live TOTP asynchronously
   useEffect(() => {
     let cancelled = false;
     setRevealPassword(false);
     setCredsNote(null);
+    setPendingFill(null);
 
     const loadDetails = async () => {
       const tasks: Promise<void>[] = [];
@@ -254,6 +275,72 @@ export function ItemDetailView({
         </div>
       </div>
 
+      {/* 1Password-style cross-domain fill confirmation */}
+      {pendingFill && (
+        <div class="warn-card" role="alertdialog" aria-label="Confirm cross-site autofill">
+          <div class="warn-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M12 3L2.5 20h19L12 3z"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linejoin="round"
+              />
+              <path d="M12 9.5v4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              <circle cx="12" cy="17" r="1" fill="currentColor" />
+            </svg>
+            <span>
+              {domainMatch.reason === 'scheme-downgrade'
+                ? 'Insecure HTTP connection'
+                : domainMatch.reason === 'no-entry-url'
+                  ? 'No website saved on this item'
+                  : "Website doesn't match"}
+            </span>
+          </div>
+          <div class="warn-desc">
+            {domainMatch.reason === 'scheme-downgrade' ? (
+              <>
+                This login is saved for <strong>https://{domainMatch.entryHost}</strong>, but the
+                current page is using unencrypted <strong>http://</strong>. Fill anyway?
+              </>
+            ) : domainMatch.reason === 'no-entry-url' ? (
+              <>
+                This item has no saved website. Are you sure you want to fill it on{' '}
+                <strong>{domainMatch.activeHost || 'this page'}</strong>?
+              </>
+            ) : (
+              <>
+                This item is saved for <strong>{domainMatch.entryHost}</strong>, but you are
+                currently on <strong>{domainMatch.activeHost || 'another page'}</strong>. Are you
+                sure you want to fill it here?
+              </>
+            )}
+          </div>
+          <div class="detail-cta-row">
+            <button
+              type="button"
+              class="btn"
+              style={{ flex: 1 }}
+              onClick={() => setPendingFill(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="btn btn-warn"
+              style={{ flex: 1 }}
+              onClick={() => {
+                const confirmed = pendingFill;
+                setPendingFill(null);
+                void onFill(confirmed.entry, confirmed.mode);
+              }}
+            >
+              Fill Anyway
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Primary action buttons */}
       <div class="detail-cta-row">
         {fillableEntry && (
@@ -262,7 +349,7 @@ export function ItemDetailView({
             class="btn btn-primary"
             style={{ flex: 1 }}
             onClick={() =>
-              void onFill(fillableEntry, entry ? 'credentials' : 'totp')
+              requestFill(fillableEntry, entry ? 'credentials' : 'totp')
             }
           >
             {entry ? 'Fill in Current Tab' : 'Fill 2FA in Tab'}
@@ -326,7 +413,7 @@ export function ItemDetailView({
                   <button
                     type="button"
                     class="btn btn-xs"
-                    onClick={() => void onFill(entry, 'username')}
+                    onClick={() => requestFill(entry, 'username')}
                   >
                     Fill
                   </button>
@@ -373,7 +460,7 @@ export function ItemDetailView({
                   <button
                     type="button"
                     class="btn btn-xs"
-                    onClick={() => void onFill(entry, 'password')}
+                    onClick={() => requestFill(entry, 'password')}
                   >
                     Fill
                   </button>
@@ -404,7 +491,7 @@ export function ItemDetailView({
                     <button
                       type="button"
                       class="btn btn-xs"
-                      onClick={() => void onFill({ ...fillableEntry, totp }, 'totp')}
+                      onClick={() => requestFill({ ...fillableEntry, totp }, 'totp')}
                     >
                       Fill
                     </button>

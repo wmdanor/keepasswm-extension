@@ -737,3 +737,39 @@ body {
   50% { opacity: 0.9; }
 }
 
+.warn-card {
+  background: var(--kp-card-bg);
+  border: 1px solid var(--kp-strength-weak);
+  border-radius: var(--kp-radius-container);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.warn-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--kp-strength-weak);
+}
+
+.warn-desc {
+  font-size: 12px;
+  color: var(--kp-text-label);
+  line-height: 1.45;
+}
+
+.btn-warn {
+  background: var(--kp-strength-weak);
+  border-color: var(--kp-strength-weak);
+  color: #ffffff;
+}
+
+.btn-warn:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+

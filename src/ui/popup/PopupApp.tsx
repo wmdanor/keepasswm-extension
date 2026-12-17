@@ -548,6 +548,7 @@ export function PopupApp() {
         {selectedTarget ? (
           <ItemDetailView
             target={selectedTarget}
+            activeUrl={activeUrl}
             secondsLeft={secondsLeft}
             onBack={() => setSelectedTarget(null)}
             onCopy={copySecret}
