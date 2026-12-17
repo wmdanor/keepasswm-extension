@@ -275,10 +275,30 @@ export function ItemDetailView({
             style={{ flex: fillableEntry ? undefined : 1 }}
             onClick={() => void browser.tabs.create({ url: openHref })}
           >
-            Open Website
+            Open Site
           </button>
         )}
       </div>
+
+      {uuid && (
+        <button
+          type="button"
+          class="btn"
+          style={{ width: '100%' }}
+          onClick={() => {
+            void rpc({ type: 'OPEN_ENTRY', uuid }).catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              setCredsNote(
+                msg.includes('12') || msg.toLowerCase().includes('incorrect')
+                  ? 'Your current KeePassXC desktop build does not support "open-entry" yet. Add the open-entry handler in wmdanor/keepassxc to jump straight to this item.'
+                  : msg,
+              );
+            });
+          }}
+        >
+          Open in KeePassXC
+        </button>
+      )}
 
       {/* Loading skeleton */}
       {loadingCreds && (

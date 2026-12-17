@@ -145,6 +145,7 @@ export type BgRequest =
   | { type: 'GET_LOGINS'; url: string; submitUrl?: string; triggerUnlock?: boolean }
   | { type: 'GET_TOTP'; uuid: string }
   | { type: 'GET_ALL_ENTRIES' }
+  | { type: 'OPEN_ENTRY'; uuid: string }
   | { type: 'GET_GROUPS' }
   | { type: 'GENERATE_PASSWORD'; preferNative?: boolean }
   | {

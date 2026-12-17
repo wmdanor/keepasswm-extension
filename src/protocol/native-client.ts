@@ -281,6 +281,17 @@ export class KeePassNativeClient {
     }));
   }
 
+  async openEntry(uuid: string): Promise<void> {
+    const status = await this.ensureReady(false);
+    if (status.phase !== 'ready') {
+      throw new KeePassProtocolError('open-entry', KeePassErrorCode.DATABASE_NOT_OPENED);
+    }
+    await this.sendEncryptedWithAutoHeal('open-entry', {
+      action: 'open-entry',
+      uuid,
+    });
+  }
+
   async getDatabaseGroups(): Promise<DatabaseGroupsResponse> {
     const status = await this.ensureReady(false);
     if (status.phase !== 'ready') {

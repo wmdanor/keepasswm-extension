@@ -136,6 +136,17 @@ export function OptionsApp() {
             Clear Pairings
           </button>
         </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Tip: Avoid Per-Entry Approval Popups &amp; Extra Vault Syncs</div>
+            <div class="setting-desc">
+              In KeePassXC, open <strong>Settings → Browser Integration → Advanced</strong> and enable{' '}
+              <strong>"Never ask before accessing credentials"</strong> so autofill and Vault lookup never
+              prompt or mutate your <code>.kdbx</code> file.
+            </div>
+          </div>
+        </div>
       </section>
 
       {/* Appearance & Behavior */}

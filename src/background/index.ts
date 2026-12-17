@@ -214,6 +214,11 @@ async function handleRequest(
         return { ok: true, data: entries };
       }
 
+      case 'OPEN_ENTRY': {
+        await client.openEntry(req.uuid);
+        return { ok: true, data: true };
+      }
+
       case 'GET_GROUPS': {
         const groups = await client.getDatabaseGroups();
         return { ok: true, data: groups };
