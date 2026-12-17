@@ -286,16 +286,16 @@ export function PopupApp() {
 
   const filteredVault = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return vaultEntries.slice(0, 60);
+    if (!q) return vaultEntries.slice(0, 80);
     return vaultEntries
       .filter(
         (e) =>
-          e.name.toLowerCase().includes(q) ||
-          e.login.toLowerCase().includes(q) ||
+          e.title.toLowerCase().includes(q) ||
+          (e.login ?? '').toLowerCase().includes(q) ||
           (e.group ?? '').toLowerCase().includes(q) ||
           (e.url ?? '').toLowerCase().includes(q),
       )
-      .slice(0, 60);
+      .slice(0, 80);
   }, [vaultEntries, query]);
 
   const handleWake = async (triggerUnlock: boolean) => {
@@ -840,27 +840,59 @@ export function PopupApp() {
               </div>
             ) : (
               filteredVault.map((item) => {
-                const initial = (item.name || item.login || '?')[0]!.toUpperCase();
+                let displayHost = '';
+                let openHref = '';
+                if (item.url) {
+                  try {
+                    const normalized = /^https?:\/\//i.test(item.url)
+                      ? item.url
+                      : `https://${item.url}`;
+                    const parsed = new URL(normalized);
+                    displayHost = parsed.hostname;
+                    openHref = parsed.href;
+                  } catch {
+                    displayHost = item.url;
+                  }
+                }
+                const displayTitle = item.title || displayHost || 'Untitled';
+                const subtitle = [item.login, displayHost, item.group].filter(Boolean).join(' · ');
+                const initial = (displayTitle[0] ?? '?').toUpperCase();
                 return (
                   <div key={item.uuid} class="entry-card">
                     <div class="entry-top">
                       <div class="entry-avatar">{initial}</div>
                       <div class="entry-meta">
-                        <div class="entry-title">{item.name || 'Untitled'}</div>
-                        <div class="entry-sub">
-                          {item.login}
-                          {item.group ? ` · ${item.group}` : ''}
-                        </div>
+                        <div class="entry-title">{displayTitle}</div>
+                        {subtitle && <div class="entry-sub">{subtitle}</div>}
                       </div>
-                      {item.url && (
-                        <button
-                          type="button"
-                          class="btn btn-xs"
-                          onClick={() => void browser.tabs.create({ url: item.url })}
-                        >
-                          Open
-                        </button>
-                      )}
+                      <div style={{ display: 'flex', gap: '4px', flexShrink: 0 }}>
+                        {item.uuid && (
+                          <button
+                            type="button"
+                            class="btn btn-xs"
+                            title="Copy 2FA code"
+                            onClick={() =>
+                              void fetchTotpForEntry({
+                                uuid: item.uuid,
+                                name: displayTitle,
+                                login: item.login ?? '',
+                                password: '',
+                              })
+                            }
+                          >
+                            2FA
+                          </button>
+                        )}
+                        {openHref && (
+                          <button
+                            type="button"
+                            class="btn btn-xs"
+                            onClick={() => void browser.tabs.create({ url: openHref })}
+                          >
+                            Open
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );

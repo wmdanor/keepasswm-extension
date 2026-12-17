@@ -45,9 +45,9 @@ export interface LoginEntry {
 
 export interface VaultEntrySummary {
   uuid: string;
-  name: string;
-  login: string;
+  title: string;
   url?: string;
+  login?: string;
   group?: string;
 }
 

@@ -44,6 +44,7 @@ fi
 
 if [[ -z "$PROXY_PATH" ]]; then
   for candidate in \
+    "$HOME/.local/opt/keepassxc-modern/bin/keepassxc-proxy" \
     "$(command -v keepassxc-proxy 2>/dev/null || true)" \
     "/usr/bin/keepassxc-proxy" \
     "/usr/local/bin/keepassxc-proxy" \

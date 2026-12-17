@@ -269,8 +269,16 @@ export class KeePassNativeClient {
     const res = await this.sendEncryptedWithAutoHeal('get-database-entries', {
       action: 'get-database-entries',
     });
-    const entries = Array.isArray(res.entries) ? res.entries : [];
-    return entries as VaultEntrySummary[];
+    const rawEntries = Array.isArray(res.entries)
+      ? (res.entries as Array<Record<string, unknown>>)
+      : [];
+    return rawEntries.map((raw) => ({
+      uuid: String(raw.uuid ?? ''),
+      title: String(raw.title ?? raw.name ?? '').trim(),
+      url: typeof raw.url === 'string' && raw.url.trim() ? raw.url.trim() : undefined,
+      login: typeof raw.login === 'string' && raw.login.trim() ? raw.login.trim() : undefined,
+      group: typeof raw.group === 'string' && raw.group.trim() ? raw.group.trim() : undefined,
+    }));
   }
 
   async getDatabaseGroups(): Promise<DatabaseGroupsResponse> {
@@ -741,7 +749,12 @@ export class KeePassNativeClient {
 
     if (typeof msg.errorCode === 'number' || (typeof msg.errorCode === 'string' && msg.errorCode.length > 0)) {
       const code = Number(msg.errorCode);
-      const errMsg = typeof msg.error === 'string' ? msg.error : undefined;
+      const errMsg =
+        code === KeePassErrorCode.ACCESS_TO_ALL_ENTRIES_DENIED
+          ? undefined
+          : typeof msg.error === 'string'
+            ? msg.error
+            : undefined;
       entry.reject(new KeePassProtocolError(action, code, errMsg));
       return;
     }

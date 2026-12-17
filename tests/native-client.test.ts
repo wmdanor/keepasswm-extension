@@ -152,6 +152,19 @@ class MockKeePassServer {
       this.replyEncrypted(action, nonce, { totp: '123456' });
       return;
     }
+
+    if (action === 'get-database-entries') {
+      this.replyEncrypted(action, nonce, {
+        entries: [
+          {
+            uuid: '11111111-1111-1111-1111-111111111111',
+            title: 'GitHub',
+            url: 'https://github.com',
+          },
+        ],
+      });
+      return;
+    }
   }
 }
 
@@ -187,6 +200,14 @@ describe('KeePassNativeClient self-healing lifecycle', () => {
 
     const totp = await client.getTotp('11111111-1111-1111-1111-111111111111');
     expect(totp).toBe('123456');
+
+    const vault = await client.getAllEntries();
+    expect(vault).toHaveLength(1);
+    expect(vault[0]).toMatchObject({
+      uuid: '11111111-1111-1111-1111-111111111111',
+      title: 'GitHub',
+      url: 'https://github.com',
+    });
 
     // Simulate native proxy crash -> disconnected
     server.simulateCrash();

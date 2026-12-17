@@ -66,7 +66,7 @@ export function getKeePassErrorMessage(code: number): string {
     case KeePassErrorCode.NO_LOGINS_FOUND:
       return 'No matching logins found.';
     case KeePassErrorCode.ACCESS_TO_ALL_ENTRIES_DENIED:
-      return 'Enable "Allow returning all entries" in KeePassXC Browser Integration settings to browse your full vault.';
+      return 'In KeePassXC, open Settings → Browser Integration → Advanced and enable "Allow limited access to all entries in connected databases".';
     case KeePassErrorCode.PASSKEYS_REQUEST_CANCELED:
       return 'Passkey request was cancelled.';
     case KeePassErrorCode.PASSKEYS_ORIGIN_NOT_ALLOWED:
