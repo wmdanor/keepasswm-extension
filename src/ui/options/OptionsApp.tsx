@@ -284,44 +284,15 @@ export function OptionsApp() {
 
         <div class="setting-row">
           <div>
-            <div class="setting-title">KDE Plasma (Wayland) — Allow Window Raise</div>
+            <div class="setting-title">KDE Plasma (Wayland / X11) — Allow Window Raise</div>
             <div class="setting-desc">
               Wayland blocks background apps from raising over Firefox. To make{' '}
-              <strong>Open in KeePassXC</strong> and <strong>Unlock</strong> pop to the front on KDE
-              Plasma, add a Window Rule (<em>System Settings → Window Management → Window Rules</em>:
-              match <code>keepassxc</code>, set <strong>Focus stealing prevention → Force → None</strong>)
-              or run the one-line setup command.
+              <strong>Open in KeePassXC</strong> and <strong>Unlock</strong> pop to the front, open{' '}
+              <strong>System Settings → Window Management → Window Rules → Add New…</strong>, match{' '}
+              <strong>Window class (application)</strong> containing <code>keepassxc</code>, and add{' '}
+              <strong>Focus stealing prevention → Force → None</strong>.
             </div>
           </div>
-          <button
-            type="button"
-            class="btn"
-            style={{ flexShrink: 0 }}
-            onClick={() => {
-              const cmd = [
-                `python3 - <<'EOF'`,
-                `import configparser, os, uuid`,
-                `p = os.path.expanduser("~/.config/kwinrulesrc")`,
-                `c = configparser.RawConfigParser(); c.optionxform = str`,
-                `if os.path.exists(p): c.read(p)`,
-                `if not c.has_section("General"): c.add_section("General")`,
-                `rules = [r for r in c.get("General", "rules", fallback="").split(",") if r]`,
-                `rid = next((r for r in rules if c.has_section(r) and c.get(r, "Description", fallback="") == "Allow KeePassXC to raise"), None)`,
-                `if not rid: rid = str(uuid.uuid4()); rules.append(rid); c.add_section(rid)`,
-                `for k, v in [("Description","Allow KeePassXC to raise"),("wmclass","keepassxc"),("wmclasscomplete","false"),("wmclassmatch","2"),("fsplevel","0"),("fsplevelrule","2")]: c.set(rid, k, v)`,
-                `c.set("General", "rules", ",".join(rules)); c.set("General", "count", str(len(rules)))`,
-                `with open(p, "w") as f: c.write(f, space_around_delimiters=False)`,
-                `EOF`,
-                `dbus-send --session --dest=org.kde.KWin --type=method_call /KWin org.kde.KWin.reconfigure`,
-              ].join('\n');
-              void navigator.clipboard.writeText(cmd).then(() => {
-                setNotice('Copied KDE Plasma command');
-                setTimeout(() => setNotice(null), 2000);
-              });
-            }}
-          >
-            Copy KDE Command
-          </button>
         </div>
 
         <div class="setting-row">

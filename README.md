@@ -54,24 +54,9 @@ In **KeePassXC → Settings → Browser Integration → Advanced**:
 Wayland compositors block background apps from stealing focus over Firefox, which can cause **Open in KeePassXC** and **Unlock KeePassXC** to only highlight the taskbar entry.
 
 ### KDE Plasma (Wayland / X11)
-Add a KWin Window Rule (**System Settings → Window Management → Window Rules** → match `keepassxc` → **Focus stealing prevention → Force → None**), or run:
-
-```bash
-python3 - <<'EOF'
-import configparser, os, uuid
-p = os.path.expanduser("~/.config/kwinrulesrc")
-c = configparser.RawConfigParser(); c.optionxform = str
-if os.path.exists(p): c.read(p)
-if not c.has_section("General"): c.add_section("General")
-rules = [r for r in c.get("General", "rules", fallback="").split(",") if r]
-rid = next((r for r in rules if c.has_section(r) and c.get(r, "Description", fallback="") == "Allow KeePassXC to raise"), None)
-if not rid: rid = str(uuid.uuid4()); rules.append(rid); c.add_section(rid)
-for k, v in [("Description","Allow KeePassXC to raise"),("wmclass","keepassxc"),("wmclasscomplete","false"),("wmclassmatch","2"),("fsplevel","0"),("fsplevelrule","2")]: c.set(rid, k, v)
-c.set("General", "rules", ",".join(rules)); c.set("General", "count", str(len(rules)))
-with open(p, "w") as f: c.write(f, space_around_delimiters=False)
-EOF
-dbus-send --session --dest=org.kde.KWin --type=method_call /KWin org.kde.KWin.reconfigure
-```
+1. Open **System Settings → Window Management → Window Rules → Add New…**
+2. Match **Window class (application)**: `keepassxc` (Substring match, or use **Detect Window Properties**).
+3. Click **Add Property…** → **Focus stealing prevention** → **Force** → **None**, then **Apply**.
 
 ### GNOME (Wayland)
 Install the **Grand Theft Focus** or **Window Is Ready - Notification Remover** GNOME Shell extension.
