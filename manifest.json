@@ -1,0 +1,79 @@
+{
+  "manifest_version": 3,
+  "name": "KeePassXC Modern",
+  "short_name": "KeePassXC",
+  "version": "0.1.0",
+  "description": "Modern, fast, self-healing Firefox integration for KeePassXC inspired by 1Password and KeePassXC Modern GUI.",
+  "icons": {
+    "16": "icons/icon-16.svg",
+    "32": "icons/icon-32.svg",
+    "48": "icons/icon-48.svg",
+    "128": "icons/icon-128.svg"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "keepassxc-modern@wmdanor.dev",
+      "strict_min_version": "115.0"
+    }
+  },
+  "permissions": [
+    "activeTab",
+    "clipboardWrite",
+    "nativeMessaging",
+    "storage",
+    "tabs",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_title": "KeePassXC Modern",
+    "default_popup": "popup/index.html",
+    "default_icon": {
+      "16": "icons/icon-16.svg",
+      "32": "icons/icon-32.svg"
+    }
+  },
+  "options_ui": {
+    "page": "options/index.html",
+    "open_in_tab": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["passkeys-page.js"],
+      "matches": ["http://*/*", "https://*/*"]
+    }
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+K"
+      },
+      "description": "Open KeePassXC Modern popup"
+    },
+    "autofill-active": {
+      "suggested_key": {
+        "default": "Alt+Shift+L"
+      },
+      "description": "Autofill credentials on the current page"
+    },
+    "generate-password": {
+      "suggested_key": {
+        "default": "Alt+Shift+G"
+      },
+      "description": "Open inline password generator"
+    }
+  }
+}
