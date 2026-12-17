@@ -266,6 +266,75 @@ export function OptionsApp() {
           />
         </div>
       </section>
+
+      {/* Desktop & Wayland Integration Guide */}
+      <section class="card">
+        <div class="site-header">KeePassXC &amp; Desktop Setup</div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Recommended KeePassXC Settings</div>
+            <div class="setting-desc">
+              In <strong>KeePassXC → Settings → Browser Integration → Advanced</strong>:
+              <br />• Enable <strong>"Allow limited access to all entries in connected databases"</strong> to browse &amp; search the Vault tab.
+              <br />• Enable <strong>"Never ask before accessing credentials"</strong> to stop per-entry approval popups and unnecessary <code>.kdbx</code> syncs.
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">KDE Plasma (Wayland) — Allow Window Raise</div>
+            <div class="setting-desc">
+              Wayland blocks background apps from raising over Firefox. To make{' '}
+              <strong>Open in KeePassXC</strong> and <strong>Unlock</strong> pop to the front on KDE
+              Plasma, add a Window Rule (<em>System Settings → Window Management → Window Rules</em>:
+              match <code>keepassxc</code>, set <strong>Focus stealing prevention → Force → None</strong>)
+              or run the one-line setup command.
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn"
+            style={{ flexShrink: 0 }}
+            onClick={() => {
+              const cmd = [
+                `python3 - <<'EOF'`,
+                `import configparser, os, uuid`,
+                `p = os.path.expanduser("~/.config/kwinrulesrc")`,
+                `c = configparser.RawConfigParser(); c.optionxform = str`,
+                `if os.path.exists(p): c.read(p)`,
+                `if not c.has_section("General"): c.add_section("General")`,
+                `rules = [r for r in c.get("General", "rules", fallback="").split(",") if r]`,
+                `rid = next((r for r in rules if c.has_section(r) and c.get(r, "Description", fallback="") == "Allow KeePassXC to raise"), None)`,
+                `if not rid: rid = str(uuid.uuid4()); rules.append(rid); c.add_section(rid)`,
+                `for k, v in [("Description","Allow KeePassXC to raise"),("wmclass","keepassxc"),("wmclasscomplete","false"),("wmclassmatch","2"),("fsplevel","0"),("fsplevelrule","2")]: c.set(rid, k, v)`,
+                `c.set("General", "rules", ",".join(rules)); c.set("General", "count", str(len(rules)))`,
+                `with open(p, "w") as f: c.write(f, space_around_delimiters=False)`,
+                `EOF`,
+                `dbus-send --session --dest=org.kde.KWin --type=method_call /KWin org.kde.KWin.reconfigure`,
+              ].join('\n');
+              void navigator.clipboard.writeText(cmd).then(() => {
+                setNotice('Copied KDE Plasma command');
+                setTimeout(() => setNotice(null), 2000);
+              });
+            }}
+          >
+            Copy KDE Command
+          </button>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">GNOME (Wayland) — Allow Window Raise</div>
+            <div class="setting-desc">
+              Install the <strong>Grand Theft Focus</strong> or{' '}
+              <strong>Window Is Ready - Notification Remover</strong> GNOME Shell extension so
+              background activation requests raise KeePassXC immediately.
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }
