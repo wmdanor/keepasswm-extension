@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit and integration tests
+        run: npm test
+
+      - name: Build Firefox extension
+        run: npm run build
+
+      - name: Verify extension bundle and manifest
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const required = [
+              "dist/manifest.json",
+              "dist/background.js",
+              "dist/content.js",
+              "dist/passkeys-page.js",
+              "dist/popup/index.html",
+              "dist/options/index.html",
+              "dist/icons/icon-16.svg",
+              "dist/icons/icon-32.svg",
+              "dist/icons/icon-48.svg",
+              "dist/icons/icon-128.svg",
+            ];
+            for (const file of required) {
+              if (!fs.existsSync(file)) {
+                throw new Error("Missing required build output: " + file);
+              }
+            }
+            const manifest = JSON.parse(fs.readFileSync("dist/manifest.json", "utf8"));
+            if (manifest.manifest_version !== 3) {
+              throw new Error("Expected manifest_version 3");
+            }
+            if (!manifest.browser_specific_settings?.gecko?.id) {
+              throw new Error("Missing gecko extension ID");
+            }
+            console.log("Verified manifest and all build artifacts:", manifest.name, manifest.version);
+          '
+
+      - name: Verify native host installer syntax
+        run: bash -n scripts/install-native-host.sh
+
+      - name: Package XPI artifact
+        run: npm run package
+
+      - name: Upload XPI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: keepassxc-modern-firefox-xpi
+          path: keepassxc-modern-firefox.xpi
+          retention-days: 14

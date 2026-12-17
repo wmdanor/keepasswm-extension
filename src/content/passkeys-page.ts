@@ -1,0 +1,219 @@
+/**
+ * Page-world WebAuthn / Passkeys interceptor.
+ * Communicates with the isolated content script via a per-page random channel token
+ * and gracefully falls back to native browser/hardware WebAuthn when KeePassXC is unavailable.
+ */
+
+interface BridgeRequestMsg {
+  channel: string;
+  direction: 'page->ext';
+  requestId: string;
+  op: 'get' | 'create';
+  publicKey: Record<string, unknown>;
+}
+
+interface BridgeResponseMsg {
+  channel: string;
+  direction: 'ext->page';
+  requestId: string;
+  ok: boolean;
+  fallback?: boolean;
+  data?: Record<string, unknown>;
+  error?: string;
+}
+
+function bytesToBase64Url(input: BufferSource): string {
+  const view =
+    input instanceof ArrayBuffer
+      ? new Uint8Array(input)
+      : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  let binary = '';
+  for (let i = 0; i < view.length; i++) {
+    binary += String.fromCharCode(view[i]!);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToArrayBuffer(b64url: string): ArrayBuffer {
+  const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64url.length + 3) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+function serializePublicKeyOptions(value: unknown): unknown {
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    return bytesToBase64Url(value as BufferSource);
+  }
+  if (Array.isArray(value)) {
+    return value.map(serializePublicKeyOptions);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined && typeof v !== 'function') {
+        out[k] = serializePublicKeyOptions(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'create'): PublicKeyCredential {
+  const id = String(raw.id ?? '');
+  const rawId = typeof raw.rawId === 'string' ? base64UrlToArrayBuffer(raw.rawId) : base64UrlToArrayBuffer(id);
+  const rawResp = (raw.response ?? {}) as Record<string, unknown>;
+
+  const clientDataJSON =
+    typeof rawResp.clientDataJSON === 'string'
+      ? base64UrlToArrayBuffer(rawResp.clientDataJSON)
+      : new ArrayBuffer(0);
+
+  let response: Record<string, unknown>;
+  if (op === 'create') {
+    const attestationObject =
+      typeof rawResp.attestationObject === 'string'
+        ? base64UrlToArrayBuffer(rawResp.attestationObject)
+        : new ArrayBuffer(0);
+    const transports = Array.isArray(rawResp.transports)
+      ? (rawResp.transports as string[])
+      : ['internal'];
+    response = {
+      clientDataJSON,
+      attestationObject,
+      getTransports: () => transports,
+      getAuthenticatorData: () =>
+        typeof rawResp.authenticatorData === 'string'
+          ? base64UrlToArrayBuffer(rawResp.authenticatorData)
+          : new ArrayBuffer(0),
+      getPublicKey: () =>
+        typeof rawResp.publicKey === 'string'
+          ? base64UrlToArrayBuffer(rawResp.publicKey)
+          : null,
+      getPublicKeyAlgorithm: () =>
+        typeof rawResp.publicKeyAlgorithm === 'number' ? rawResp.publicKeyAlgorithm : -7,
+    };
+  } else {
+    response = {
+      clientDataJSON,
+      authenticatorData:
+        typeof rawResp.authenticatorData === 'string'
+          ? base64UrlToArrayBuffer(rawResp.authenticatorData)
+          : new ArrayBuffer(0),
+      signature:
+        typeof rawResp.signature === 'string'
+          ? base64UrlToArrayBuffer(rawResp.signature)
+          : new ArrayBuffer(0),
+      userHandle:
+        typeof rawResp.userHandle === 'string' && rawResp.userHandle.length > 0
+          ? base64UrlToArrayBuffer(rawResp.userHandle)
+          : null,
+    };
+  }
+
+  const clientExtensionResults = (raw.clientExtensionResults ?? {}) as AuthenticationExtensionsClientOutputs;
+
+  const credential = {
+    id,
+    rawId,
+    type: 'public-key' as const,
+    authenticatorAttachment:
+      typeof raw.authenticatorAttachment === 'string' ? raw.authenticatorAttachment : 'platform',
+    response,
+    getClientExtensionResults: () => clientExtensionResults,
+    toJSON: () => raw,
+  };
+
+  return credential as unknown as PublicKeyCredential;
+}
+
+(function initPasskeysPageBridge() {
+  const scriptEl = document.currentScript as HTMLScriptElement | null;
+  const rawChannel = scriptEl?.dataset.channel;
+  if (!rawChannel || !navigator.credentials) return;
+  const channel: string = rawChannel;
+
+  const credentialsContainer = navigator.credentials;
+  const nativeCreate = credentialsContainer.create?.bind(credentialsContainer);
+  const nativeGet = credentialsContainer.get?.bind(credentialsContainer);
+
+  const pending = new Map<
+    string,
+    { resolve: (msg: BridgeResponseMsg) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || !event.data || typeof event.data !== 'object') return;
+    const msg = event.data as BridgeResponseMsg;
+    if (msg.channel !== channel || msg.direction !== 'ext->page') return;
+    const waiter = pending.get(msg.requestId);
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    pending.delete(msg.requestId);
+    waiter.resolve(msg);
+  });
+
+  function callExtension(op: 'get' | 'create', publicKey: Record<string, unknown>): Promise<BridgeResponseMsg> {
+    const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pending.delete(requestId);
+        resolve({
+          channel,
+          direction: 'ext->page',
+          requestId,
+          ok: false,
+          fallback: true,
+          error: 'Passkey request timed out',
+        });
+      }, 65_000);
+
+      pending.set(requestId, { resolve, timer });
+
+      const payload: BridgeRequestMsg = {
+        channel,
+        direction: 'page->ext',
+        requestId,
+        op,
+        publicKey,
+      };
+      window.postMessage(payload, window.location.origin);
+    });
+  }
+
+  if (nativeCreate) {
+    credentialsContainer.create = async function (
+      options?: CredentialCreationOptions,
+    ): Promise<Credential | null> {
+      if (!options?.publicKey) {
+        return nativeCreate(options);
+      }
+      const serialized = serializePublicKeyOptions(options.publicKey) as Record<string, unknown>;
+      const res = await callExtension('create', serialized);
+      if (res.ok && res.data && Object.keys(res.data).length > 0) {
+        return buildPublicKeyCredential(res.data, 'create');
+      }
+      return nativeCreate(options);
+    };
+  }
+
+  if (nativeGet) {
+    credentialsContainer.get = async function (
+      options?: CredentialRequestOptions,
+    ): Promise<Credential | null> {
+      if (!options?.publicKey) {
+        return nativeGet(options);
+      }
+      const serialized = serializePublicKeyOptions(options.publicKey) as Record<string, unknown>;
+      const res = await callExtension('get', serialized);
+      if (res.ok && res.data && Object.keys(res.data).length > 0) {
+        return buildPublicKeyCredential(res.data, 'get');
+      }
+      return nativeGet(options);
+    };
+  }
+})();

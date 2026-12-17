@@ -1,0 +1,526 @@
+import {
+  DEFAULT_SETTINGS,
+  type BroadcastEvent,
+  type ConnectionStatus,
+  type ExtensionSettings,
+  type LoginEntry,
+  type PendingSaveCredential,
+  type TabCommand,
+} from '@shared/types';
+import {
+  ShadowOverlayHost,
+  type OverlayCallbacks,
+  type OverlayState,
+} from './autofill-ui';
+import {
+  fillInputValue,
+  scanDocumentForFields,
+  type DetectedCredentialGroup,
+  type DetectedField,
+} from './form-detector';
+import { installPasskeysBridge } from './passkeys-bridge';
+import { sendBg } from './rpc';
+
+// Install Passkeys bridge immediately at document_start before page scripts capture navigator.credentials
+installPasskeysBridge();
+
+const overlay = new ShadowOverlayHost();
+
+let state: OverlayState = {
+  fields: [],
+  activeField: null,
+  popoverOpen: false,
+  showGeneratorInPopover: false,
+  loadingEntries: false,
+  entries: [],
+  status: null,
+  settings: { ...DEFAULT_SETTINGS },
+  pendingSave: null,
+  savingPending: false,
+  saveError: null,
+  activeIndex: 0,
+};
+
+let scanScheduled = false;
+let repositionScheduled = false;
+let entriesFetchedAt = 0;
+const ENTRIES_CACHE_MS = 10_000;
+
+function renderOverlay(): void {
+  overlay.renderState(state, callbacks);
+}
+
+function setState(patch: Partial<OverlayState>): void {
+  state = { ...state, ...patch };
+  renderOverlay();
+}
+
+function scheduleScan(): void {
+  if (scanScheduled) return;
+  scanScheduled = true;
+  requestAnimationFrame(() => {
+    scanScheduled = false;
+    if (!document.body) return;
+    const fields = scanDocumentForFields(document);
+    const activeStillValid =
+      state.activeField && fields.some((f) => f.input === state.activeField?.input)
+        ? state.activeField
+        : null;
+
+    setState({
+      fields,
+      activeField: activeStillValid,
+      popoverOpen: activeStillValid ? state.popoverOpen : false,
+    });
+  });
+}
+
+function scheduleReposition(): void {
+  if (repositionScheduled) return;
+  if (state.fields.length === 0 && !state.popoverOpen) return;
+  repositionScheduled = true;
+  requestAnimationFrame(() => {
+    repositionScheduled = false;
+    renderOverlay();
+  });
+}
+
+async function fetchEntriesAsync(force = false, triggerUnlock = false): Promise<void> {
+  if (!force && Date.now() - entriesFetchedAt < ENTRIES_CACHE_MS && state.entries.length > 0) {
+    return;
+  }
+
+  setState({ loadingEntries: true });
+  try {
+    const status = await sendBg<ConnectionStatus>({ type: 'GET_STATUS' });
+    setState({ status });
+
+    if (status.phase !== 'ready') {
+      if (
+        (status.phase === 'disconnected' || status.phase === 'error') &&
+        state.settings.autoWakeOnFocus
+      ) {
+        const woken = await sendBg<ConnectionStatus>({ type: 'WAKE', triggerUnlock });
+        setState({ status: woken });
+        if (woken.phase !== 'ready') {
+          setState({ loadingEntries: false });
+          return;
+        }
+      } else {
+        setState({ loadingEntries: false });
+        return;
+      }
+    }
+
+    const entries = await sendBg<LoginEntry[]>({
+      type: 'GET_LOGINS',
+      url: window.location.href,
+      triggerUnlock,
+    });
+    entriesFetchedAt = Date.now();
+    setState({
+      entries,
+      loadingEntries: false,
+      activeIndex: 0,
+    });
+  } catch {
+    const status = await sendBg<ConnectionStatus>({ type: 'GET_STATUS' }).catch(() => state.status);
+    setState({ status, loadingEntries: false });
+  }
+}
+
+async function fillEntry(
+  entry: LoginEntry,
+  targetField: DetectedField | null,
+  mode: 'credentials' | 'username' | 'password' | 'totp' = 'credentials',
+): Promise<void> {
+  const group: DetectedCredentialGroup | null =
+    targetField?.group ?? state.fields[0]?.group ?? null;
+
+  if (!group) return;
+
+  if (mode === 'totp' || targetField?.kind === 'totp') {
+    const totpInput = targetField?.kind === 'totp' ? targetField.input : group.totpField;
+    if (totpInput) {
+      let code = entry.totp ?? null;
+      if (!code && entry.uuid) {
+        code = await sendBg<string | null>({ type: 'GET_TOTP', uuid: entry.uuid }).catch(() => null);
+      }
+      if (code) {
+        fillInputValue(totpInput, code);
+      }
+    }
+    return;
+  }
+
+  if (mode === 'username') {
+    if (group.usernameField && entry.login) {
+      fillInputValue(group.usernameField, entry.login);
+    }
+    return;
+  }
+
+  if (mode === 'password') {
+    if (group.passwordField && entry.password) {
+      fillInputValue(group.passwordField, entry.password);
+    }
+    return;
+  }
+
+  // Full credentials fill
+  if (group.usernameField && entry.login) {
+    fillInputValue(group.usernameField, entry.login);
+  }
+  if (group.passwordField && entry.password) {
+    fillInputValue(group.passwordField, entry.password);
+  }
+  if (group.totpField && entry.uuid) {
+    const code = entry.totp || (await sendBg<string | null>({ type: 'GET_TOTP', uuid: entry.uuid }).catch(() => null));
+    if (code) {
+      fillInputValue(group.totpField, code);
+    }
+  }
+}
+
+function captureCredentialsFromGroup(group: DetectedCredentialGroup): void {
+  const password = group.passwordField?.value ?? '';
+  if (!password) return;
+  const login = group.usernameField?.value?.trim() ?? '';
+  const submitUrl =
+    group.container instanceof HTMLFormElement && group.container.action
+      ? group.container.action
+      : window.location.href;
+
+  void sendBg<PendingSaveCredential | null>({
+    type: 'CAPTURE_SUBMITTED_LOGIN',
+    url: window.location.href,
+    submitUrl,
+    login,
+    password,
+  })
+    .then((pending) => {
+      // If SPA stays on the same page (no full reload), show the save card after a short beat
+      if (pending) {
+        setTimeout(() => {
+          setState({ pendingSave: pending, saveError: null });
+        }, 700);
+      }
+    })
+    .catch(() => {});
+}
+
+const callbacks: OverlayCallbacks = {
+  onIconClick: (field) => {
+    const isSameOpen = state.popoverOpen && state.activeField?.input === field.input;
+    if (isSameOpen) {
+      setState({ popoverOpen: false });
+      return;
+    }
+    field.input.focus({ preventScroll: true });
+    setState({
+      activeField: field,
+      popoverOpen: true,
+      showGeneratorInPopover: field.kind === 'new-password',
+      activeIndex: 0,
+    });
+    void fetchEntriesAsync(true);
+  },
+
+  onSelectEntry: (entry, field) => {
+    setState({ popoverOpen: false });
+    void fillEntry(entry, field, 'credentials');
+  },
+
+  onUseGeneratedPassword: (password, field) => {
+    const group = field.group;
+    if (group.passwordField) {
+      fillInputValue(group.passwordField, password);
+    }
+    if (group.confirmPasswordField) {
+      fillInputValue(group.confirmPasswordField, password);
+    }
+    setState({ popoverOpen: false });
+  },
+
+  onUnlockClick: () => {
+    setState({ loadingEntries: true });
+    void sendBg<ConnectionStatus>({ type: 'WAKE', triggerUnlock: true })
+      .then((status) => {
+        setState({ status });
+        if (status.phase === 'ready') {
+          void fetchEntriesAsync(true);
+        } else {
+          setState({ loadingEntries: false });
+        }
+      })
+      .catch(() => setState({ loadingEntries: false }));
+  },
+
+  onReconnectClick: () => {
+    setState({ loadingEntries: true });
+    void sendBg<ConnectionStatus>({ type: 'WAKE', triggerUnlock: false })
+      .then((status) => {
+        setState({ status });
+        if (status.phase === 'ready') {
+          void fetchEntriesAsync(true);
+        } else {
+          setState({ loadingEntries: false });
+        }
+      })
+      .catch(() => setState({ loadingEntries: false }));
+  },
+
+  onAssociateClick: () => {
+    setState({ loadingEntries: true });
+    void sendBg<ConnectionStatus>({ type: 'ASSOCIATE' })
+      .then((status) => {
+        setState({ status });
+        if (status.phase === 'ready') {
+          void fetchEntriesAsync(true);
+        } else {
+          setState({ loadingEntries: false });
+        }
+      })
+      .catch(() => setState({ loadingEntries: false }));
+  },
+
+  onClosePopover: () => {
+    setState({ popoverOpen: false });
+  },
+
+  onSavePending: (login, password) => {
+    const pending = state.pendingSave;
+    if (!pending) return;
+    setState({ savingPending: true, saveError: null });
+    void sendBg({
+      type: 'SAVE_LOGIN',
+      url: pending.url,
+      submitUrl: pending.submitUrl,
+      login,
+      password,
+      uuid: pending.isUpdate ? pending.existingUuid : undefined,
+    })
+      .then(() => {
+        setState({ pendingSave: null, savingPending: false, saveError: null });
+        entriesFetchedAt = 0;
+      })
+      .catch((err) => {
+        setState({
+          savingPending: false,
+          saveError: err instanceof Error ? err.message : String(err),
+        });
+      });
+  },
+
+  onDismissPending: () => {
+    setState({ pendingSave: null, saveError: null });
+    void sendBg({ type: 'DISMISS_PENDING_SAVE' }).catch(() => {});
+  },
+};
+
+// ---- Event Listeners ----
+
+function findFieldForTarget(target: EventTarget | null): DetectedField | null {
+  if (!(target instanceof HTMLInputElement)) return null;
+  return state.fields.find((f) => f.input === target) ?? null;
+}
+
+document.addEventListener(
+  'focusin',
+  (event) => {
+    const field = findFieldForTarget(event.target);
+    if (!field) {
+      if (state.popoverOpen && !overlay.containsTarget(event.target)) {
+        setState({ popoverOpen: false });
+      }
+      return;
+    }
+
+    setState({
+      activeField: field,
+      popoverOpen: true,
+      showGeneratorInPopover: field.kind === 'new-password',
+      activeIndex: 0,
+    });
+    void fetchEntriesAsync(false);
+  },
+  true,
+);
+
+document.addEventListener(
+  'mousedown',
+  (event) => {
+    if (!state.popoverOpen) return;
+    if (overlay.containsTarget(event.target)) return;
+    if (state.activeField && event.target === state.activeField.input) return;
+    setState({ popoverOpen: false });
+  },
+  true,
+);
+
+document.addEventListener(
+  'keydown',
+  (event) => {
+    if (!state.popoverOpen) {
+      // Detect Enter inside password input for SPA forms without <form> submit
+      if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+        const field = findFieldForTarget(event.target);
+        if (field && (field.kind === 'password' || field.kind === 'new-password')) {
+          captureCredentialsFromGroup(field.group);
+        }
+      }
+      return;
+    }
+
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      setState({ popoverOpen: false });
+      return;
+    }
+
+    if (state.entries.length > 0) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        setState({ activeIndex: (state.activeIndex + 1) % state.entries.length });
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setState({
+          activeIndex: (state.activeIndex - 1 + state.entries.length) % state.entries.length,
+        });
+      } else if (event.key === 'Enter') {
+        const chosen = state.entries[state.activeIndex];
+        if (chosen && state.activeField) {
+          event.preventDefault();
+          setState({ popoverOpen: false });
+          void fillEntry(chosen, state.activeField, 'credentials');
+        }
+      }
+    }
+  },
+  true,
+);
+
+// Classic form submit capture
+document.addEventListener(
+  'submit',
+  (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    const match = state.fields.find((f) => f.group.container === form || f.input.form === form);
+    if (match) {
+      captureCredentialsFromGroup(match.group);
+    }
+  },
+  true,
+);
+
+// SPA button click submit capture
+document.addEventListener(
+  'click',
+  (event) => {
+    const target = event.target as HTMLElement | null;
+    const btn = target?.closest?.('button, input[type="submit"]');
+    if (!btn) return;
+    for (const f of state.fields) {
+      if (
+        (f.kind === 'password' || f.kind === 'new-password') &&
+        f.input.value.length > 0 &&
+        f.group.container.contains(btn)
+      ) {
+        captureCredentialsFromGroup(f.group);
+        break;
+      }
+    }
+  },
+  true,
+);
+
+window.addEventListener('scroll', scheduleReposition, { passive: true, capture: true });
+window.addEventListener('resize', scheduleReposition, { passive: true });
+
+// Listen for background broadcasts & commands
+browser.runtime.onMessage.addListener((message: unknown) => {
+  if (!message || typeof message !== 'object' || !('type' in message)) return;
+  const msg = message as BroadcastEvent | TabCommand;
+
+  switch (msg.type) {
+    case 'STATUS_CHANGED':
+      setState({ status: msg.status });
+      if (msg.status.phase === 'ready' && state.popoverOpen) {
+        void fetchEntriesAsync(true);
+      }
+      break;
+    case 'SETTINGS_CHANGED':
+      setState({ settings: msg.settings });
+      break;
+    case 'PENDING_SAVE_READY':
+      setState({ pendingSave: msg.pending, saveError: null });
+      break;
+    case 'CMD_FILL_CREDENTIALS':
+      void fillEntry(msg.entry, state.activeField, msg.mode);
+      break;
+    case 'CMD_TRIGGER_AUTOFILL': {
+      const target = state.activeField ?? state.fields[0] ?? null;
+      if (target) {
+        target.input.focus({ preventScroll: true });
+        setState({ activeField: target, popoverOpen: true, activeIndex: 0 });
+        void fetchEntriesAsync(true, true);
+      }
+      break;
+    }
+    case 'CMD_OPEN_GENERATOR': {
+      const target =
+        state.activeField ??
+        state.fields.find((f) => f.kind === 'new-password' || f.kind === 'password') ??
+        state.fields[0] ??
+        null;
+      if (target) {
+        target.input.focus({ preventScroll: true });
+        setState({
+          activeField: target,
+          popoverOpen: true,
+          showGeneratorInPopover: true,
+        });
+      }
+      break;
+    }
+  }
+});
+
+// ---- Initialization ----
+
+async function initContent(): Promise<void> {
+  try {
+    const [settings, status, pending] = await Promise.all([
+      sendBg<ExtensionSettings>({ type: 'GET_SETTINGS' }),
+      sendBg<ConnectionStatus>({ type: 'GET_STATUS' }),
+      window.top === window
+        ? sendBg<PendingSaveCredential | null>({ type: 'GET_PENDING_SAVE' })
+        : Promise.resolve(null),
+    ]);
+    setState({ settings, status, pendingSave: pending });
+  } catch {
+    // Background may still be initializing
+  }
+
+  scheduleScan();
+
+  const observer = new MutationObserver(() => {
+    scheduleScan();
+  });
+
+  if (document.body) {
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['type', 'hidden', 'style', 'class', 'aria-hidden'],
+    });
+  }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => void initContent(), { once: true });
+} else {
+  void initContent();
+}

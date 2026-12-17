@@ -1,0 +1,312 @@
+export type DetectedFieldKind = 'username' | 'password' | 'new-password' | 'totp';
+
+export interface DetectedField {
+  input: HTMLInputElement;
+  kind: DetectedFieldKind;
+  group: DetectedCredentialGroup;
+}
+
+export interface DetectedCredentialGroup {
+  container: HTMLElement;
+  usernameField: HTMLInputElement | null;
+  passwordField: HTMLInputElement | null;
+  confirmPasswordField: HTMLInputElement | null;
+  totpField: HTMLInputElement | null;
+  isNewPasswordFlow: boolean;
+}
+
+const EXCLUDED_INPUT_TYPES = new Set([
+  'hidden',
+  'submit',
+  'button',
+  'reset',
+  'checkbox',
+  'radio',
+  'file',
+  'image',
+  'range',
+  'color',
+  'date',
+  'datetime-local',
+  'month',
+  'week',
+  'time',
+  'search',
+]);
+
+const USERNAME_HINTS =
+  /\b(user(name|id)?|login|email|e-mail|account|identifier|handle|member|sign[-_ ]?in)\b/i;
+const NEW_PASSWORD_HINTS =
+  /\b(new[-_ ]?pass|confirm[-_ ]?pass|repeat[-_ ]?pass|retype[-_ ]?pass|create[-_ ]?pass|register|sign[-_ ]?up)\b/i;
+const TOTP_HINTS =
+  /\b(otp|totp|2fa|mfa|two[-_ ]?factor|authenticator|verification[-_ ]?code|security[-_ ]?code|passcode|token)\b/i;
+const ANTI_USERNAME_HINTS =
+  /\b(search|query|filter|coupon|promo|voucher|newsletter|subscribe|card|cc-|cvv|cvc|iban|zip|postal|city|street|address|phone|captcha|comment|message|subject|title)\b/i;
+
+export function isElementVisible(el: HTMLElement): boolean {
+  if (!el.isConnected) return false;
+  if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+  const style = window.getComputedStyle(el);
+  if (
+    style.display === 'none' ||
+    style.visibility === 'hidden' ||
+    (style.opacity !== '' && Number(style.opacity) === 0)
+  ) {
+    return false;
+  }
+  const rect = el.getBoundingClientRect();
+  return rect.width >= 20 && rect.height >= 14;
+}
+
+function getFieldTextSignals(input: HTMLInputElement): string {
+  const parts: string[] = [
+    input.name,
+    input.id,
+    input.placeholder,
+    input.getAttribute('aria-label') ?? '',
+    input.getAttribute('autocomplete') ?? '',
+    input.getAttribute('data-testid') ?? '',
+  ];
+
+  // Check associated <label>
+  if (input.labels && input.labels.length > 0) {
+    for (const label of Array.from(input.labels)) {
+      parts.push(label.textContent ?? '');
+    }
+  } else if (input.id) {
+    const root = input.getRootNode() as Document | ShadowRoot;
+    try {
+      const lbl = root.querySelector(`label[for="${CSS.escape(input.id)}"]`);
+      if (lbl) parts.push(lbl.textContent ?? '');
+    } catch {
+      // Ignore invalid selector
+    }
+  }
+
+  return parts.join(' ').trim();
+}
+
+function isTotpInput(input: HTMLInputElement, signals: string): boolean {
+  const ac = (input.getAttribute('autocomplete') ?? '').toLowerCase();
+  if (ac.includes('one-time-code')) return true;
+  if (input.type === 'password') return false;
+
+  const inputMode = (input.getAttribute('inputmode') ?? '').toLowerCase();
+  const maxLen = input.maxLength;
+  const looksLikeShortCode =
+    (maxLen >= 4 && maxLen <= 8) || inputMode === 'numeric' || input.type === 'number';
+
+  if (TOTP_HINTS.test(signals) && (looksLikeShortCode || input.type === 'text' || input.type === 'tel')) {
+    return true;
+  }
+  return false;
+}
+
+function isUsernameCandidate(input: HTMLInputElement, signals: string, hasSiblingPassword: boolean): boolean {
+  const type = (input.type || 'text').toLowerCase();
+  if (EXCLUDED_INPUT_TYPES.has(type) || type === 'password') return false;
+  if (input.readOnly || input.disabled) return false;
+  if (input.getAttribute('role') === 'searchbox' || input.getAttribute('role') === 'combobox') {
+    return false;
+  }
+
+  const ac = (input.getAttribute('autocomplete') ?? '').toLowerCase();
+  if (ac.includes('username') || ac.includes('email')) return true;
+  if (ac.startsWith('cc-') || ac === 'one-time-code') return false;
+
+  if (ANTI_USERNAME_HINTS.test(signals)) return false;
+  if (type === 'email') return true;
+  if (USERNAME_HINTS.test(signals)) return true;
+
+  // If there's a password input in the same form/container, a preceding text/tel input is very likely the username
+  if (hasSiblingPassword && (type === 'text' || type === 'tel')) {
+    return true;
+  }
+  return false;
+}
+
+function collectVisibleInputs(root: Document | ShadowRoot): HTMLInputElement[] {
+  const results: HTMLInputElement[] = [];
+  const stack: Array<Document | ShadowRoot | Element> = [root];
+
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node instanceof HTMLInputElement) {
+      if (!EXCLUDED_INPUT_TYPES.has((node.type || 'text').toLowerCase()) && isElementVisible(node)) {
+        results.push(node);
+      }
+      continue;
+    }
+
+    if (node instanceof Element && node.shadowRoot) {
+      // Skip our own extension shadow root
+      if (node.id === 'kpxc-modern-overlay-host') continue;
+      stack.push(node.shadowRoot);
+    }
+
+    const children = node.children;
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i];
+      if (child) stack.push(child);
+    }
+  }
+
+  return results;
+}
+
+function findLogicalContainer(input: HTMLInputElement): HTMLElement {
+  if (input.form) return input.form;
+
+  // Walk up a few ancestors looking for a modal/card/section container in SPAs without <form>
+  let cur: HTMLElement | null = input.parentElement;
+  let best: HTMLElement = document.body || document.documentElement;
+  for (let depth = 0; depth < 6 && cur && cur !== document.body; depth++) {
+    const role = cur.getAttribute('role');
+    const tag = cur.tagName.toLowerCase();
+    if (
+      role === 'dialog' ||
+      role === 'form' ||
+      tag === 'section' ||
+      tag === 'main' ||
+      tag === 'article'
+    ) {
+      return cur;
+    }
+    if (cur.querySelectorAll('input').length >= 2) {
+      best = cur;
+      break;
+    }
+    cur = cur.parentElement;
+  }
+  return best;
+}
+
+export function scanDocumentForFields(root: Document = document): DetectedField[] {
+  const allInputs = collectVisibleInputs(root);
+  if (allInputs.length === 0) return [];
+
+  // Group inputs by logical container
+  const byContainer = new Map<HTMLElement, HTMLInputElement[]>();
+  for (const input of allInputs) {
+    const container = findLogicalContainer(input);
+    const list = byContainer.get(container) ?? [];
+    list.push(input);
+    byContainer.set(container, list);
+  }
+
+  const detected: DetectedField[] = [];
+
+  for (const [container, inputs] of byContainer.entries()) {
+    const passwordInputs = inputs.filter(
+      (i) => (i.type || '').toLowerCase() === 'password' && !i.readOnly && !i.disabled,
+    );
+
+    const hasPassword = passwordInputs.length > 0;
+    let usernameField: HTMLInputElement | null = null;
+    let passwordField: HTMLInputElement | null = null;
+    let confirmPasswordField: HTMLInputElement | null = null;
+    let totpField: HTMLInputElement | null = null;
+    let isNewPasswordFlow = false;
+
+    if (passwordInputs.length >= 2) {
+      // Change password (old + new + confirm) or signup (new + confirm)
+      isNewPasswordFlow = true;
+      if (passwordInputs.length >= 3) {
+        passwordField = passwordInputs[1]!;
+        confirmPasswordField = passwordInputs[2]!;
+      } else {
+        passwordField = passwordInputs[0]!;
+        confirmPasswordField = passwordInputs[1]!;
+      }
+    } else if (passwordInputs.length === 1) {
+      passwordField = passwordInputs[0]!;
+      const signals = getFieldTextSignals(passwordField);
+      const ac = (passwordField.getAttribute('autocomplete') ?? '').toLowerCase();
+      if (ac.includes('new-password') || NEW_PASSWORD_HINTS.test(signals)) {
+        isNewPasswordFlow = true;
+      }
+    }
+
+    for (const input of inputs) {
+      if (input === passwordField || input === confirmPasswordField) continue;
+      const signals = getFieldTextSignals(input);
+
+      if (!totpField && isTotpInput(input, signals)) {
+        totpField = input;
+        continue;
+      }
+
+      if (!usernameField && isUsernameCandidate(input, signals, hasPassword)) {
+        // Prefer input that appears before the password field if one exists
+        if (
+          !passwordField ||
+          Boolean(
+            input.compareDocumentPosition(passwordField) & Node.DOCUMENT_POSITION_FOLLOWING,
+          )
+        ) {
+          usernameField = input;
+        }
+      }
+    }
+
+    if (!usernameField && !passwordField && !totpField) {
+      continue;
+    }
+
+    const group: DetectedCredentialGroup = {
+      container,
+      usernameField,
+      passwordField,
+      confirmPasswordField,
+      totpField,
+      isNewPasswordFlow,
+    };
+
+    if (usernameField) {
+      detected.push({ input: usernameField, kind: 'username', group });
+    }
+    if (passwordField) {
+      detected.push({
+        input: passwordField,
+        kind: isNewPasswordFlow ? 'new-password' : 'password',
+        group,
+      });
+    }
+    if (confirmPasswordField) {
+      detected.push({
+        input: confirmPasswordField,
+        kind: 'new-password',
+        group,
+      });
+    }
+    if (totpField) {
+      detected.push({ input: totpField, kind: 'totp', group });
+    }
+  }
+
+  return detected;
+}
+
+/**
+ * Framework-safe input value setter (works with React, Vue, Angular, Svelte, and vanilla DOM).
+ */
+export function fillInputValue(input: HTMLInputElement, value: string): void {
+  if (!input.isConnected || input.disabled || input.readOnly) return;
+
+  input.focus({ preventScroll: true });
+
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    HTMLInputElement.prototype,
+    'value',
+  )?.set;
+
+  if (nativeSetter) {
+    nativeSetter.call(input, value);
+  } else {
+    input.value = value;
+  }
+
+  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  input.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, composed: true, key: 'Unidentified' }));
+}
