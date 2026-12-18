@@ -500,6 +500,12 @@ export function PopupApp() {
               value={query}
               onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
               onKeyDown={(e) => {
+                if (e.key === 'Escape' && query.length > 0) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQuery('');
+                  return;
+                }
                 if (e.key === 'Enter') {
                   if (tab === 'vault' && filteredVault[0]) {
                     setSelectedTarget({ kind: 'vault', item: filteredVault[0] });
@@ -509,6 +515,27 @@ export function PopupApp() {
                 }
               }}
             />
+            {query.length > 0 && (
+              <button
+                type="button"
+                class="search-clear"
+                aria-label="Clear search"
+                title="Clear search (Esc)"
+                onClick={() => {
+                  setQuery('');
+                  searchRef.current?.focus();
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path
+                    d="M18 6L6 18M6 6l12 12"
+                    stroke="currentColor"
+                    stroke-width="2.2"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </button>
+            )}
           </div>
 
           <div class="segmented" role="tablist">
