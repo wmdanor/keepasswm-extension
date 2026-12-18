@@ -151,6 +151,7 @@ function OverlayApp({
               style={{ top: `${top}px`, left: `${left}px` }}
               title="KeePassXC Modern — Click to autofill"
               onMouseDown={(e) => {
+                if (!e.isTrusted) return;
                 // Keep focus on the target input so blur doesn't immediately close popover
                 e.preventDefault();
                 e.stopPropagation();
@@ -185,7 +186,10 @@ function OverlayApp({
               type="button"
               class="kp-icon-btn"
               title="Close (Esc)"
-              onClick={callbacks.onClosePopover}
+              onClick={(e) => {
+                if (!e.isTrusted) return;
+                callbacks.onClosePopover();
+              }}
             >
               ✕
             </button>
@@ -197,7 +201,10 @@ function OverlayApp({
               <button
                 type="button"
                 class="kp-btn kp-btn-primary"
-                onClick={callbacks.onUnlockClick}
+                onClick={(e) => {
+                  if (!e.isTrusted) return;
+                  callbacks.onUnlockClick();
+                }}
               >
                 Unlock KeePassXC
               </button>
@@ -210,7 +217,10 @@ function OverlayApp({
               <button
                 type="button"
                 class="kp-btn kp-btn-primary"
-                onClick={callbacks.onAssociateClick}
+                onClick={(e) => {
+                  if (!e.isTrusted) return;
+                  callbacks.onAssociateClick();
+                }}
               >
                 Connect Database
               </button>
@@ -225,7 +235,10 @@ function OverlayApp({
               <button
                 type="button"
                 class="kp-btn kp-btn-primary"
-                onClick={callbacks.onReconnectClick}
+                onClick={(e) => {
+                  if (!e.isTrusted) return;
+                  callbacks.onReconnectClick();
+                }}
               >
                 Wake &amp; Reconnect
               </button>
@@ -252,7 +265,10 @@ function OverlayApp({
                       type="button"
                       class="kp-item"
                       data-active={isActive ? 'true' : 'false'}
-                      onClick={() => callbacks.onSelectEntry(entry, state.activeField!)}
+                      onClick={(e) => {
+                        if (!e.isTrusted) return;
+                        callbacks.onSelectEntry(entry, state.activeField!);
+                      }}
                     >
                       <span class="kp-avatar">{initial}</span>
                       <span class="kp-item-text">
@@ -279,7 +295,10 @@ function OverlayApp({
                   type="button"
                   class="kp-icon-btn"
                   title="Generate new password"
-                  onClick={regenerate}
+                  onClick={(e) => {
+                    if (!e.isTrusted) return;
+                    regenerate();
+                  }}
                 >
                   ↻
                 </button>
@@ -287,7 +306,10 @@ function OverlayApp({
               <button
                 type="button"
                 class="kp-btn kp-btn-primary"
-                onClick={() => callbacks.onUseGeneratedPassword(suggestedPw, state.activeField!)}
+                onClick={(e) => {
+                  if (!e.isTrusted) return;
+                  callbacks.onUseGeneratedPassword(suggestedPw, state.activeField!);
+                }}
               >
                 Fill Suggested Password
               </button>
@@ -366,7 +388,10 @@ function OverlayApp({
                 type="button"
                 class="kp-btn kp-btn-primary"
                 disabled={state.savingPending}
-                onClick={() => callbacks.onSavePending(editLogin, editPassword)}
+                onClick={(e) => {
+                  if (!e.isTrusted) return;
+                  callbacks.onSavePending(editLogin, editPassword);
+                }}
               >
                 {state.savingPending
                   ? 'Saving…'
@@ -390,7 +415,6 @@ export class ShadowOverlayHost {
   ensureMounted(theme: string): void {
     if (!this.hostEl || !this.hostEl.isConnected) {
       const host = document.createElement('div');
-      host.id = 'kpxc-modern-overlay-host';
       host.setAttribute('data-theme', theme);
       host.style.position = 'fixed';
       host.style.top = '0';
@@ -399,7 +423,9 @@ export class ShadowOverlayHost {
       host.style.height = '0';
       host.style.zIndex = '2147483647';
 
-      const shadow = host.attachShadow({ mode: 'open' });
+      // Closed shadow root prevents page scripts from reading saved titles/usernames
+      // or dispatching synthetic clicks inside the autofill UI.
+      const shadow = host.attachShadow({ mode: 'closed' });
       const style = document.createElement('style');
       style.textContent = OVERLAY_CSS;
       const mount = document.createElement('div');
@@ -425,6 +451,12 @@ export class ShadowOverlayHost {
       if (this.mountEl) {
         render(null, this.mountEl);
       }
+      if (this.hostEl) {
+        this.hostEl.remove();
+        this.hostEl = null;
+        this.shadow = null;
+        this.mountEl = null;
+      }
       return;
     }
 
@@ -432,6 +464,10 @@ export class ShadowOverlayHost {
     if (this.mountEl) {
       render(h(OverlayApp, { state, callbacks }), this.mountEl);
     }
+  }
+
+  getHostElement(): HTMLElement | null {
+    return this.hostEl;
   }
 
   containsTarget(target: EventTarget | null): boolean {

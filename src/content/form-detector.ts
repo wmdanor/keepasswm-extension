@@ -43,19 +43,112 @@ const TOTP_HINTS =
 const ANTI_USERNAME_HINTS =
   /\b(search|query|filter|coupon|promo|voucher|newsletter|subscribe|card|cc-|cvv|cvc|iban|zip|postal|city|street|address|phone|captcha|comment|message|subject|title)\b/i;
 
+const MIN_EFFECTIVE_OPACITY = 0.85;
+
 export function isElementVisible(el: HTMLElement): boolean {
   if (!el.isConnected) return false;
   if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
-  const style = window.getComputedStyle(el);
-  if (
-    style.display === 'none' ||
-    style.visibility === 'hidden' ||
-    (style.opacity !== '' && Number(style.opacity) === 0)
-  ) {
+
+  const rect = el.getBoundingClientRect();
+  if (rect.width < 20 || rect.height < 14) return false;
+
+  let effectiveOpacity = 1;
+  let cur: HTMLElement | null = el;
+
+  while (cur && cur !== document.documentElement) {
+    if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
+
+    const style = window.getComputedStyle(cur);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+
+    if (style.opacity !== '') {
+      const op = Number(style.opacity);
+      if (Number.isFinite(op)) {
+        effectiveOpacity *= op;
+        if (effectiveOpacity < MIN_EFFECTIVE_OPACITY) {
+          return false;
+        }
+      }
+    }
+
+    const clipPath = (style.clipPath || '').replace(/\s+/g, '');
+    if (clipPath === 'inset(100%)' || clipPath === 'circle(0px)' || clipPath === 'circle(0%)') {
+      return false;
+    }
+    const clip = (style.clip || '').replace(/\s+/g, '');
+    if (clip === 'rect(0px,0px,0px,0px)') {
+      return false;
+    }
+
+    if (cur !== el) {
+      const clipsOverflow =
+        style.overflow === 'hidden' ||
+        style.overflow === 'clip' ||
+        style.overflowX === 'hidden' ||
+        style.overflowY === 'hidden';
+      if (clipsOverflow) {
+        if (
+          style.width === '0px' ||
+          style.height === '0px' ||
+          style.maxWidth === '0px' ||
+          style.maxHeight === '0px'
+        ) {
+          return false;
+        }
+        const aRect = cur.getBoundingClientRect();
+        if ((aRect.width > 0 && aRect.width < 20) || (aRect.height > 0 && aRect.height < 14)) {
+          return false;
+        }
+      }
+    }
+
+    cur = cur.parentElement;
+  }
+
+  return true;
+}
+
+/**
+ * Verifies the input is visible and not obscured by a clickjacking overlay at its center.
+ */
+export function isInputAccessibleAtPoint(
+  input: HTMLInputElement,
+  ignoreHost?: HTMLElement | null,
+): boolean {
+  if (!isElementVisible(input)) return false;
+
+  if (typeof document.elementFromPoint !== 'function') return true;
+  const rect = input.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+
+  if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
     return false;
   }
-  const rect = el.getBoundingClientRect();
-  return rect.width >= 20 && rect.height >= 14;
+
+  const root = input.getRootNode();
+  const hit =
+    root instanceof ShadowRoot && typeof root.elementFromPoint === 'function'
+      ? root.elementFromPoint(cx, cy)
+      : document.elementFromPoint(cx, cy);
+
+  if (!hit || hit === input || hit === ignoreHost || input.contains(hit)) {
+    return true;
+  }
+
+  // Allow associated <label> covering/wrapping the input
+  if (hit instanceof HTMLLabelElement && (hit.control === input || hit.contains(input))) {
+    return true;
+  }
+
+  // In non-layout environments (e.g. happy-dom), elementFromPoint returns html/body
+  if (hit === document.documentElement || hit === document.body) {
+    return true;
+  }
+
+  return false;
 }
 
 function getFieldTextSignals(input: HTMLInputElement): string {
@@ -139,8 +232,6 @@ function collectVisibleInputs(root: Document | ShadowRoot): HTMLInputElement[] {
     }
 
     if (node instanceof Element && node.shadowRoot) {
-      // Skip our own extension shadow root
-      if (node.id === 'kpxc-modern-overlay-host') continue;
       stack.push(node.shadowRoot);
     }
 
