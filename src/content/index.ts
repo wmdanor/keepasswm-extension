@@ -14,6 +14,7 @@ import {
 } from './autofill-ui';
 import {
   fillInputValue,
+  isInputAccessibleAtPoint,
   scanDocumentForFields,
   type DetectedCredentialGroup,
   type DetectedField,
@@ -216,6 +217,9 @@ const callbacks: OverlayCallbacks = {
       setState({ popoverOpen: false });
       return;
     }
+    if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) {
+      return;
+    }
     field.input.focus({ preventScroll: true });
     setState({
       activeField: field,
@@ -228,18 +232,24 @@ const callbacks: OverlayCallbacks = {
 
   onSelectEntry: (entry, field) => {
     setState({ popoverOpen: false });
+    if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) {
+      return;
+    }
     void fillEntry(entry, field, 'credentials');
   },
 
   onUseGeneratedPassword: (password, field) => {
+    setState({ popoverOpen: false });
+    if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) {
+      return;
+    }
     const group = field.group;
-    if (group.passwordField) {
+    if (group.passwordField && isInputAccessibleAtPoint(group.passwordField, overlay.getHostElement())) {
       fillInputValue(group.passwordField, password);
     }
-    if (group.confirmPasswordField) {
+    if (group.confirmPasswordField && isInputAccessibleAtPoint(group.confirmPasswordField, overlay.getHostElement())) {
       fillInputValue(group.confirmPasswordField, password);
     }
-    setState({ popoverOpen: false });
   },
 
   onUnlockClick: () => {
@@ -320,6 +330,23 @@ const callbacks: OverlayCallbacks = {
 
 // ---- Event Listeners ----
 
+const TRUSTED_GESTURE_WINDOW_MS = 400;
+let lastTrustedGestureAt = 0;
+
+function recordTrustedGesture(event: Event): void {
+  if (event.isTrusted) {
+    lastTrustedGestureAt = Date.now();
+  }
+}
+
+document.addEventListener('pointerdown', recordTrustedGesture, true);
+document.addEventListener('mousedown', recordTrustedGesture, true);
+document.addEventListener('keydown', recordTrustedGesture, true);
+
+function hasRecentTrustedGesture(): boolean {
+  return Date.now() - lastTrustedGestureAt <= TRUSTED_GESTURE_WINDOW_MS;
+}
+
 function findFieldForTarget(target: EventTarget | null): DetectedField | null {
   if (!(target instanceof HTMLInputElement)) return null;
   return state.fields.find((f) => f.input === target) ?? null;
@@ -333,6 +360,16 @@ document.addEventListener(
       if (state.popoverOpen && !overlay.containsTarget(event.target)) {
         setState({ popoverOpen: false });
       }
+      return;
+    }
+
+    // Block programmatic input.focus() side-channel probing (1Leak-style attacks):
+    // only open the inline popover when focus results from a recent trusted user gesture
+    // and the target input is genuinely visible and unobstructed.
+    if (!event.isTrusted || !hasRecentTrustedGesture()) {
+      return;
+    }
+    if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) {
       return;
     }
 
@@ -361,6 +398,8 @@ document.addEventListener(
 document.addEventListener(
   'keydown',
   (event) => {
+    if (!event.isTrusted) return;
+
     if (!state.popoverOpen) {
       // Detect Enter inside password input for SPA forms without <form> submit
       if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
@@ -389,7 +428,7 @@ document.addEventListener(
         });
       } else if (event.key === 'Enter') {
         const chosen = state.entries[state.activeIndex];
-        if (chosen && state.activeField) {
+        if (chosen && state.activeField && isInputAccessibleAtPoint(state.activeField.input, overlay.getHostElement())) {
           event.preventDefault();
           setState({ popoverOpen: false });
           void fillEntry(chosen, state.activeField, 'credentials');
