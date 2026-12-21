@@ -349,16 +349,25 @@ export class KeePassNativeClient {
     if (params.group) payload.group = params.group;
     if (params.groupUuid) payload.groupUuid = params.groupUuid;
 
-    await this.sendEncryptedWithAutoHeal('set-login', payload, {
+    const res = await this.sendEncryptedWithAutoHeal('set-login', payload, {
       timeoutMs: INTERACTIVE_TIMEOUT_MS,
+      retryAfterTimeout: false,
     });
+    if (res.error === 'error') {
+      throw new KeePassProtocolError(
+        'set-login',
+        KeePassErrorCode.ACTION_CANCELLED_OR_DENIED,
+        'KeePassXC did not save this login.',
+      );
+    }
   }
 
   async passkeysGet(
     publicKey: Record<string, unknown>,
     origin: string,
+    triggerUnlock: boolean,
   ): Promise<Record<string, unknown>> {
-    const status = await this.ensureReady(true);
+    const status = await this.ensureReady(triggerUnlock);
     if (status.phase !== 'ready') {
       throw new KeePassProtocolError('passkeys-get', KeePassErrorCode.DATABASE_NOT_OPENED);
     }
@@ -371,17 +380,17 @@ export class KeePassNativeClient {
         origin,
         keys,
       },
-      { timeoutMs: INTERACTIVE_TIMEOUT_MS },
+      { timeoutMs: INTERACTIVE_TIMEOUT_MS, retryAfterTimeout: false },
     );
-    return (res.response ?? {}) as Record<string, unknown>;
+    return readPasskeyResponse('passkeys-get', res);
   }
 
   async passkeysRegister(
     publicKey: Record<string, unknown>,
     origin: string,
-    groupName?: string,
+    triggerUnlock: boolean,
   ): Promise<Record<string, unknown>> {
-    const status = await this.ensureReady(true);
+    const status = await this.ensureReady(triggerUnlock);
     if (status.phase !== 'ready') {
       throw new KeePassProtocolError('passkeys-register', KeePassErrorCode.DATABASE_NOT_OPENED);
     }
@@ -392,11 +401,11 @@ export class KeePassNativeClient {
       origin,
       keys,
     };
-    if (groupName) payload.groupName = groupName;
     const res = await this.sendEncryptedWithAutoHeal('passkeys-register', payload, {
       timeoutMs: INTERACTIVE_TIMEOUT_MS,
+      retryAfterTimeout: false,
     });
-    return (res.response ?? {}) as Record<string, unknown>;
+    return readPasskeyResponse('passkeys-register', res);
   }
 
   async reloadAssociations(): Promise<void> {
@@ -596,7 +605,7 @@ export class KeePassNativeClient {
   private async sendEncryptedWithAutoHeal(
     action: string,
     payload: Record<string, unknown>,
-    options?: { timeoutMs?: number; triggerUnlock?: boolean },
+    options?: { timeoutMs?: number; triggerUnlock?: boolean; retryAfterTimeout?: boolean },
   ): Promise<Record<string, unknown>> {
     try {
       return await this.sendEncrypted(action, payload, options);
@@ -605,7 +614,8 @@ export class KeePassNativeClient {
         err instanceof KeePassProtocolError &&
         (err.code === KeePassErrorCode.CANNOT_DECRYPT_MESSAGE ||
           err.code === KeePassErrorCode.KEY_CHANGE_FAILED ||
-          err.code === KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED)
+          (err.code === KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED &&
+            options?.retryAfterTimeout !== false))
       ) {
         const recovered = await this.wake({ forceReconnect: true });
         if (recovered.phase === 'ready') {
@@ -660,7 +670,11 @@ export class KeePassNativeClient {
         this.clientKeys.secretKey,
       );
     }
-    return raw;
+    throw new KeePassProtocolError(
+      action,
+      KeePassErrorCode.CANNOT_DECRYPT_MESSAGE,
+      'KeePassXC sent an unencrypted reply.',
+    );
   }
 
   private sendRaw(
@@ -739,8 +753,12 @@ export class KeePassNativeClient {
     const exactKey = `${action}:${nonceB64}`;
     let entry = this.pending.get(exactKey);
 
-    // Error replies from KeePassXC omit nonce, so match oldest pending request for this action
-    if (!entry) {
+    const isError = Boolean(msg.errorCode) || (Boolean(msg.error) && !msg.message);
+    if (entry) {
+      this.pending.delete(exactKey);
+    } else if (isError && !nonceB64) {
+      // Error replies from KeePassXC omit nonce, so match oldest pending request for this action.
+      // Data replies must match exactly, or a late answer for one site could reach another.
       for (const [k, candidate] of this.pending.entries()) {
         if (candidate.action === action) {
           entry = candidate;
@@ -748,8 +766,6 @@ export class KeePassNativeClient {
           break;
         }
       }
-    } else {
-      this.pending.delete(exactKey);
     }
 
     if (!entry) return;
@@ -891,6 +907,23 @@ export class KeePassNativeClient {
       this.deps.onStatusChange?.(this.getStatus());
     }
   }
+}
+
+/** KeePassXC reports passkey failures inside a successful reply. */
+function readPasskeyResponse(
+  action: string,
+  res: Record<string, unknown>,
+): Record<string, unknown> {
+  const response = (res.response ?? {}) as Record<string, unknown>;
+  const code = Number(response.errorCode ?? 0);
+  if (code !== 0 || typeof response.id !== 'string' || !response.id) {
+    throw new KeePassProtocolError(
+      action,
+      code || KeePassErrorCode.EMPTY_MESSAGE_RECEIVED,
+      'KeePassXC did not provide a passkey.',
+    );
+  }
+  return response;
 }
 
 export function isConnectedPhase(phase: ConnectionPhase): boolean {

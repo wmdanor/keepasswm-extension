@@ -1,172 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import {
-  decryptPayload,
-  encryptPayload,
-  fromBase64,
-  generateKeyPair,
-  incrementNonceB64,
-} from '@protocol/crypto';
-import { KeePassErrorCode } from '@protocol/errors';
-import { KeePassNativeClient, type NativePortLike } from '@protocol/native-client';
+import { KeePassNativeClient } from '@protocol/native-client';
 import type { AssociationRecord } from '@shared/types';
-
-class MockKeePassServer {
-  readonly serverKeys = generateKeyPair();
-  locked = false;
-  dbHash = 'deadbeefhash';
-  storedKeys = new Map<string, string>();
-  logins: Array<Record<string, unknown>> = [
-    { uuid: '11111111-1111-1111-1111-111111111111', name: 'GitHub', login: 'alice', password: 'pw!' },
-  ];
-
-  private msgListeners: Array<(msg: unknown) => void> = [];
-  private discListeners: Array<(port: NativePortLike) => void> = [];
-  private clientPubKey: Uint8Array | null = null;
-  lastPort: NativePortLike | null = null;
-
-  createPort(): NativePortLike {
-    this.msgListeners = [];
-    this.discListeners = [];
-
-    const port: NativePortLike = {
-      postMessage: (raw: unknown) => {
-        queueMicrotask(() => this.handleIncoming(raw as Record<string, unknown>));
-      },
-      disconnect: () => {},
-      onMessage: {
-        addListener: (cb) => this.msgListeners.push(cb),
-        removeListener: (cb) => {
-          this.msgListeners = this.msgListeners.filter((x) => x !== cb);
-        },
-      },
-      onDisconnect: {
-        addListener: (cb) => this.discListeners.push(cb),
-        removeListener: (cb) => {
-          this.discListeners = this.discListeners.filter((x) => x !== cb);
-        },
-      },
-    };
-    this.lastPort = port;
-    return port;
-  }
-
-  emitPush(msg: Record<string, unknown>): void {
-    for (const cb of [...this.msgListeners]) cb(msg);
-  }
-
-  simulateCrash(): void {
-    const port = this.lastPort;
-    if (!port) return;
-    port.error = { message: 'Native host crashed' };
-    for (const cb of [...this.discListeners]) cb(port);
-  }
-
-  private replyEncrypted(action: string, reqNonceB64: string, body: Record<string, unknown>): void {
-    const respNonceB64 = incrementNonceB64(reqNonceB64);
-    const encrypted = encryptPayload(
-      body,
-      fromBase64(respNonceB64),
-      this.clientPubKey!,
-      this.serverKeys.secretKey,
-    );
-    this.emitPush({ action, message: encrypted, nonce: respNonceB64 });
-  }
-
-  private handleIncoming(msg: Record<string, unknown>): void {
-    const action = String(msg.action ?? '');
-    const nonce = String(msg.nonce ?? '');
-
-    if (action === 'change-public-keys') {
-      this.clientPubKey = fromBase64(String(msg.publicKey));
-      this.emitPush({
-        action,
-        publicKey: this.serverKeys.publicKeyB64,
-        nonce: incrementNonceB64(nonce),
-        version: '2.8.0-modern-gui',
-        success: 'true',
-      });
-      return;
-    }
-
-    const decoded = decryptPayload<Record<string, unknown>>(
-      String(msg.message),
-      nonce,
-      this.clientPubKey!,
-      this.serverKeys.secretKey,
-    );
-
-    if (this.locked && action !== 'associate') {
-      this.emitPush({
-        action,
-        errorCode: KeePassErrorCode.DATABASE_NOT_OPENED,
-        error: 'Database not opened',
-      });
-      return;
-    }
-
-    if (action === 'get-databasehash') {
-      this.replyEncrypted(action, nonce, { hash: this.dbHash, success: 'true' });
-      return;
-    }
-
-    if (action === 'associate') {
-      const id = 'firefox-modern-1';
-      this.storedKeys.set(id, String(decoded.idKey));
-      this.replyEncrypted(action, nonce, { id, hash: this.dbHash, success: 'true' });
-      return;
-    }
-
-    if (action === 'test-associate') {
-      const id = String(decoded.id);
-      const key = String(decoded.key);
-      if (this.storedKeys.get(id) === key) {
-        this.replyEncrypted(action, nonce, { id, hash: this.dbHash, success: 'true' });
-      } else {
-        this.emitPush({
-          action,
-          errorCode: KeePassErrorCode.ASSOCIATION_FAILED,
-          error: 'Association failed',
-        });
-      }
-      return;
-    }
-
-    if (action === 'get-logins') {
-      if (this.logins.length === 0) {
-        this.emitPush({
-          action,
-          errorCode: KeePassErrorCode.NO_LOGINS_FOUND,
-          error: 'No logins found',
-        });
-      } else {
-        this.replyEncrypted(action, nonce, {
-          count: this.logins.length,
-          entries: this.logins,
-          hash: this.dbHash,
-        });
-      }
-      return;
-    }
-
-    if (action === 'get-totp') {
-      this.replyEncrypted(action, nonce, { totp: '123456' });
-      return;
-    }
-
-    if (action === 'get-database-entries') {
-      this.replyEncrypted(action, nonce, {
-        entries: [
-          {
-            uuid: '11111111-1111-1111-1111-111111111111',
-            title: 'GitHub',
-            url: 'https://github.com',
-          },
-        ],
-      });
-      return;
-    }
-  }
-}
+import { MockKeePassServer } from './mock-keepassxc';
 
 describe('KeePassNativeClient self-healing lifecycle', () => {
   it('handshakes, pairs, fetches logins/TOTP, and recovers from unexpected port disconnect', async () => {
@@ -254,6 +89,60 @@ describe('KeePassNativeClient self-healing lifecycle', () => {
     const empty = await client.getLogins('https://unknown.example');
     expect(empty).toEqual([]);
 
+    client.dispose();
+  });
+});
+
+describe('KeePassNativeClient reply validation', () => {
+  async function connect() {
+    const server = new MockKeePassServer();
+    const client = new KeePassNativeClient({
+      connectNative: () => server.createPort(),
+      loadAssociations: async () => ({}),
+      saveAssociation: async () => {},
+      getNativeHostName: () => 'org.keepassxc.keepassxc_modern',
+      healthCheckIntervalMs: 0,
+    });
+    await client.associate();
+    return { server, client };
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+
+  it('does not hand a reply meant for one request to another', async () => {
+    const { server, client } = await connect();
+    server.silent.add('get-logins');
+    let settled = false;
+    const lookup = client.getLogins('https://evil.example').catch((err: Error) => err);
+    void lookup.then(() => (settled = true));
+    await tick();
+
+    const otherRequestNonce = btoa('x'.repeat(24));
+    server.replyEncrypted('get-logins', otherRequestNonce, {
+      entries: [{ uuid: 'u', name: 'Bank', login: 'alice', password: 'secret' }],
+    });
+    await tick();
+    expect(settled).toBe(false);
+
+    client.dispose();
+    expect(await lookup).toBeInstanceOf(Error);
+  });
+
+  it('reports a login KeePassXC refused to save', async () => {
+    const { server, client } = await connect();
+    const login = { url: 'https://example.com/', login: 'alice', password: 'pw' };
+    server.replies['set-login'] = { error: 'error' };
+    await expect(client.setLogin(login)).rejects.toThrow('did not save');
+    server.replies['set-login'] = { error: 'success' };
+    await expect(client.setLogin(login)).resolves.toBeUndefined();
+    client.dispose();
+  });
+
+  it('treats a passkey error inside a reply as a failure', async () => {
+    const { server, client } = await connect();
+    server.replies['passkeys-get'] = { response: { errorCode: 22 } };
+    await expect(client.passkeysGet({}, 'https://example.com', true)).rejects.toMatchObject({
+      code: 22,
+    });
     client.dispose();
   });
 });

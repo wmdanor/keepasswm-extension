@@ -143,15 +143,7 @@ export function ItemDetailView({
             rpc<LoginEntry[]>({ type: 'GET_LOGINS', url: openHref })
               .then((list) => {
                 if (cancelled) return;
-                const exact =
-                  list.find((e) => e.uuid === target.item.uuid) ??
-                  list.find(
-                    (e) =>
-                      target.item.title &&
-                      e.name.toLowerCase() === target.item.title.toLowerCase(),
-                  ) ??
-                  list[0] ??
-                  null;
+                const exact = list.find((e) => e.uuid === target.item.uuid) ?? null;
                 setEntry(exact);
                 if (!exact) {
                   setCredsNote(

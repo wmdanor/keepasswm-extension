@@ -1,3 +1,4 @@
+import { isPasskeyContext, PASSKEY_CHANNEL } from './passkeys-channel';
 import { sendBg } from './rpc';
 
 interface PagePasskeyRequest {
@@ -12,39 +13,42 @@ let installed = false;
 
 export function installPasskeysBridge(): void {
   if (installed) return;
-  if (window.location.protocol !== 'https:' && window.location.hostname !== 'localhost') {
-    return;
-  }
+  if (!isPasskeyContext()) return;
   installed = true;
 
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  const channel = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  // Pages may ask once without a click (sign-in pages that prompt on load), but cannot keep
+  // raising KeePassXC dialogs on their own.
+  let unpromptedRequestUsed = false;
 
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data || typeof event.data !== 'object') return;
     const msg = event.data as Partial<PagePasskeyRequest>;
-    if (msg.channel !== channel || msg.direction !== 'page->ext' || !msg.requestId) return;
+    if (msg.channel !== PASSKEY_CHANNEL || msg.direction !== 'page->ext' || !msg.requestId) return;
 
     void (async () => {
       try {
         const origin = window.location.origin;
+        const userActivated = navigator.userActivation?.isActive ?? false;
+        if (!userActivated) {
+          if (unpromptedRequestUsed) throw new Error('Passkey request needs a user action');
+          unpromptedRequestUsed = true;
+        }
         const data =
           msg.op === 'create'
             ? await sendBg<Record<string, unknown>>({
                 type: 'PASSKEYS_REGISTER',
                 publicKey: msg.publicKey ?? {},
-                origin,
+                userActivated,
               })
             : await sendBg<Record<string, unknown>>({
                 type: 'PASSKEYS_GET',
                 publicKey: msg.publicKey ?? {},
-                origin,
+                userActivated,
               });
 
         window.postMessage(
           {
-            channel,
+            channel: PASSKEY_CHANNEL,
             direction: 'ext->page',
             requestId: msg.requestId,
             ok: true,
@@ -55,7 +59,7 @@ export function installPasskeysBridge(): void {
       } catch (err) {
         window.postMessage(
           {
-            channel,
+            channel: PASSKEY_CHANNEL,
             direction: 'ext->page',
             requestId: msg.requestId,
             ok: false,
@@ -67,13 +71,4 @@ export function installPasskeysBridge(): void {
       }
     })();
   });
-
-  // Inject page-world interceptor script
-  const script = document.createElement('script');
-  script.src = browser.runtime.getURL('passkeys-page.js');
-  script.dataset.channel = channel;
-  script.async = false;
-  script.onload = () => script.remove();
-  script.onerror = () => script.remove();
-  (document.documentElement || document.head || document.body)?.appendChild(script);
 }

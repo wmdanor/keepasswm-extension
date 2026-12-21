@@ -6,22 +6,7 @@ const DIGITS = '0123456789';
 const SYMBOLS = '!@#$%^&*()-_=+[]{}|;:,.<>?';
 const AMBIGUOUS = new Set(['0', 'O', 'o', '1', 'l', 'I', '|']);
 
-const WORDLIST = [
-  'amber', 'anchor', 'apricot', 'atlas', 'aurora', 'bamboo', 'beacon', 'breeze',
-  'canyon', 'cedar', 'cipher', 'cobalt', 'comet', 'coral', 'crimson', 'crystal',
-  'delta', 'drift', 'ember', 'emerald', 'falcon', 'fjord', 'flint', 'forest',
-  'frost', 'galaxy', 'glacier', 'granite', 'harbor', 'hazel', 'horizon', 'indigo',
-  'island', 'ivory', 'jasper', 'juniper', 'kestrel', 'lagoon', 'lantern', 'laurel',
-  'linden', 'lotus', 'magnet', 'maple', 'marble', 'meadow', 'mercury', 'mineral',
-  'monarch', 'nebula', 'nectar', 'obsidian', 'olive', 'onyx', 'opal', 'orbit',
-  'orchid', 'osprey', 'pebble', 'phoenix', 'pine', 'planet', 'plaza', 'prism',
-  'quartz', 'quiver', 'raven', 'redwood', 'ridge', 'ripple', 'river', 'saffron',
-  'sage', 'sapphire', 'sequoia', 'shadow', 'sierra', 'silver', 'solstice', 'sparrow',
-  'spruce', 'summit', 'timber', 'topaz', 'torrent', 'tundra', 'umber', 'valley',
-  'velvet', 'verbena', 'vertex', 'violet', 'voyager', 'walnut', 'willow', 'zephyr',
-];
-
-function randomInt(max: number): number {
+export function randomInt(max: number): number {
   if (max <= 0) return 0;
   const buf = new Uint32Array(1);
   const limit = Math.floor(0x100000000 / max) * max;
@@ -75,17 +60,6 @@ export function generateLocalPassword(opts: PasswordGenOptions): string {
   return chars.join('');
 }
 
-export function generatePassphrase(wordCount = 5, separator = '-'): string {
-  const count = Math.max(3, Math.min(10, Math.floor(wordCount)));
-  const words: string[] = [];
-  for (let i = 0; i < count; i++) {
-    const word = WORDLIST[randomInt(WORDLIST.length)]!;
-    words.push(i === 0 ? word[0]!.toUpperCase() + word.slice(1) : word);
-  }
-  const suffix = randomInt(90) + 10;
-  return `${words.join(separator)}${separator}${suffix}`;
-}
-
 export function evaluatePasswordStrength(password: string): PasswordStrengthResult {
   if (!password) {
     return { quality: 'empty', label: 'Empty', entropyBits: 0, score: 0 };
@@ -100,7 +74,10 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthResu
   const uniqueChars = new Set(password).size;
   const varietyFactor = Math.min(1, uniqueChars / Math.max(1, password.length * 0.65));
   const rawEntropy = password.length * Math.log2(Math.max(2, charsetSize));
-  const entropyBits = Math.round(rawEntropy * (0.6 + 0.4 * varietyFactor));
+  return rateEntropy(Math.round(rawEntropy * (0.6 + 0.4 * varietyFactor)));
+}
+
+export function rateEntropy(entropyBits: number): PasswordStrengthResult {
   const score = Math.min(100, Math.round((entropyBits / 110) * 100));
 
   if (entropyBits < 32) {

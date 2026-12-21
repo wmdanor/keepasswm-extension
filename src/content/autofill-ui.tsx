@@ -5,9 +5,9 @@ import type {
   ConnectionStatus,
   ExtensionSettings,
   LoginEntry,
-  PendingSaveCredential,
+  PendingSavePrompt,
 } from '@shared/types';
-import type { DetectedField } from './form-detector';
+import { isElementOpaque, type DetectedField } from './form-detector';
 import { OVERLAY_CSS } from './overlay-styles';
 
 export interface OverlayState {
@@ -19,7 +19,7 @@ export interface OverlayState {
   entries: LoginEntry[];
   status: ConnectionStatus | null;
   settings: ExtensionSettings;
-  pendingSave: PendingSaveCredential | null;
+  pendingSave: PendingSavePrompt | null;
   savingPending: boolean;
   saveError: string | null;
   activeIndex: number;
@@ -33,7 +33,7 @@ export interface OverlayCallbacks {
   onReconnectClick: () => void;
   onAssociateClick: () => void;
   onClosePopover: () => void;
-  onSavePending: (login: string, password: string) => void;
+  onSavePending: (login: string, password: string | null) => void;
   onDismissPending: () => void;
 }
 
@@ -84,7 +84,7 @@ function OverlayApp({
   );
 
   const [editLogin, setEditLogin] = useState(state.pendingSave?.login ?? '');
-  const [editPassword, setEditPassword] = useState(state.pendingSave?.password ?? '');
+  const [editPassword, setEditPassword] = useState(state.pendingSave?.password ?? null);
   const [showPw, setShowPw] = useState(false);
 
   useEffect(() => {
@@ -353,22 +353,26 @@ function OverlayApp({
 
             <label class="kp-field-label">
               Password
-              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                <input
-                  type={showPw ? 'text' : 'password'}
-                  class="kp-input"
-                  value={editPassword}
-                  onInput={(e) => setEditPassword((e.target as HTMLInputElement).value)}
-                />
-                <button
-                  type="button"
-                  class="kp-btn"
-                  style={{ padding: '0 8px' }}
-                  onClick={() => setShowPw((v) => !v)}
-                >
-                  {showPw ? 'Hide' : 'Show'}
-                </button>
-              </div>
+              {editPassword === null ? (
+                <div class="kp-item-sub">Hidden, because it was typed on another site.</div>
+              ) : (
+                <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                  <input
+                    type={showPw ? 'text' : 'password'}
+                    class="kp-input"
+                    value={editPassword}
+                    onInput={(e) => setEditPassword((e.target as HTMLInputElement).value)}
+                  />
+                  <button
+                    type="button"
+                    class="kp-btn"
+                    style={{ padding: '0 8px' }}
+                    onClick={() => setShowPw((v) => !v)}
+                  >
+                    {showPw ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              )}
             </label>
 
             {state.saveError && (
@@ -407,6 +411,56 @@ function OverlayApp({
   );
 }
 
+/** Inline !important declarations, which page stylesheets cannot override. */
+const HOST_STYLE: Readonly<Record<string, string>> = {
+  display: 'block',
+  position: 'fixed',
+  inset: '0 auto auto 0',
+  width: '0',
+  height: '0',
+  margin: '0',
+  padding: '0',
+  border: '0',
+  overflow: 'visible',
+  background: 'transparent',
+  'z-index': '2147483647',
+  opacity: '1',
+  visibility: 'visible',
+  'pointer-events': 'auto',
+  filter: 'none',
+  'backdrop-filter': 'none',
+  'mix-blend-mode': 'normal',
+  'clip-path': 'none',
+  mask: 'none',
+  transform: 'none',
+  translate: 'none',
+  rotate: 'none',
+  scale: 'none',
+  perspective: 'none',
+  contain: 'none',
+  'content-visibility': 'visible',
+  animation: 'none',
+  transition: 'none',
+};
+
+/** Finds page popovers that let clicks fall through, the way to paint over a top-layer element. */
+function hasClickThroughLayer(host: HTMLElement): boolean {
+  try {
+    return Array.from(document.querySelectorAll<HTMLElement>(':popover-open')).some(
+      (el) => el !== host && window.getComputedStyle(el).pointerEvents === 'none',
+    );
+  } catch {
+    return false; // No Popover API, so no top layer to abuse this way
+  }
+}
+
+function applyHostStyle(host: HTMLElement): void {
+  host.removeAttribute('style');
+  for (const [name, value] of Object.entries(HOST_STYLE)) {
+    host.style.setProperty(name, value, 'important');
+  }
+}
+
 export class ShadowOverlayHost {
   private hostEl: HTMLDivElement | null = null;
   private mountEl: HTMLDivElement | null = null;
@@ -416,12 +470,8 @@ export class ShadowOverlayHost {
     if (!this.hostEl || !this.hostEl.isConnected) {
       const host = document.createElement('div');
       host.setAttribute('data-theme', theme);
-      host.style.position = 'fixed';
-      host.style.top = '0';
-      host.style.left = '0';
-      host.style.width = '0';
-      host.style.height = '0';
-      host.style.zIndex = '2147483647';
+      host.setAttribute('popover', 'manual');
+      applyHostStyle(host);
 
       // Closed shadow root prevents page scripts from reading saved titles/usernames
       // or dispatching synthetic clicks inside the autofill UI.
@@ -438,7 +488,9 @@ export class ShadowOverlayHost {
       this.mountEl = mount;
     } else {
       this.hostEl.setAttribute('data-theme', theme);
+      applyHostStyle(this.hostEl);
     }
+    this.raise(false);
   }
 
   renderState(state: OverlayState, callbacks: OverlayCallbacks): void {
@@ -464,6 +516,42 @@ export class ShadowOverlayHost {
     if (this.mountEl) {
       render(h(OverlayApp, { state, callbacks }), this.mountEl);
     }
+  }
+
+  /** Shows the overlay in the browser's top layer, above anything the page can stack over it. */
+  raise(toFront: boolean): void {
+    const host = this.hostEl;
+    if (!host || typeof host.showPopover !== 'function') return;
+    try {
+      const open = host.matches(':popover-open');
+      if (open && toFront) host.hidePopover();
+      if (!open || toFront) host.showPopover();
+    } catch {
+      // The host left the document in the meantime; the next render mounts it again
+    }
+  }
+
+  /** Whether the user can really see the overlay they are clicking on. */
+  isPresentedToUser(): boolean {
+    const host = this.hostEl;
+    if (!host || host.parentElement !== document.documentElement) return false;
+    if (typeof host.showPopover === 'function' && !host.matches(':popover-open')) return false;
+    for (const [name, value] of Object.entries({
+      opacity: '1',
+      visibility: 'visible',
+      filter: 'none',
+      transform: 'none',
+      'clip-path': 'none',
+    })) {
+      if (
+        host.style.getPropertyValue(name) !== value ||
+        host.style.getPropertyPriority(name) !== 'important'
+      ) {
+        return false;
+      }
+    }
+    if (!isElementOpaque(document.documentElement)) return false;
+    return !hasClickThroughLayer(host);
   }
 
   getHostElement(): HTMLElement | null {

@@ -10,7 +10,18 @@ A ground-up, modern Firefox Manifest V3 extension for [KeePassXC](https://github
 - **1Password-style Shadow DOM overlays**: Inline field icon, floating autofill popover with keyboard navigation (`↑`/`↓`/`Enter`/`Esc`), inline password generator for signup/change-password flows, and non-intrusive Save/Update login cards.
 - **Passkeys (WebAuthn)**: Page-world `navigator.credentials` bridge to KeePassXC (`passkeys-get` / `passkeys-register`) with automatic fallback to browser/hardware authenticators.
 
+## Security model
+
+- The desktop app decides which entries match a site. The background script only looks up the origin the browser reports for a page, never one the page claims.
+- A login goes only to frames on the site shown in the popup, never to embedded third-party frames, and only if the tab is still on that site.
+- Web pages cannot reach the vault list, settings or pairings. Those are limited to the popup and options pages.
+- Saved logins are dropped from open tabs and the popup when the vault locks, and copied secrets are cleared from the clipboard after 30 seconds (configurable).
+
+Found a vulnerability? Please report it privately to the maintainer instead of opening a public issue.
+
 ## Installation
+
+Requires Firefox 128 or later.
 
 ### Option 1: Install from GitHub Releases (Recommended)
 Every release (and every post-merge build on `main` via the rolling **Nightly** prerelease) publishes a ready-to-install `.xpi`, `SHA256SUMS.txt`, and `install-native-host.sh` on the [Releases page](https://github.com/wmdanor/keepassxc-firefox-extension/releases).

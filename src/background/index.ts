@@ -8,10 +8,24 @@ import {
   type BroadcastEvent,
   type ConnectionStatus,
   type ExtensionSettings,
+  type LoginEntry,
   type PendingSaveCredential,
+  type PendingSavePrompt,
   type TabCommand,
 } from '@shared/types';
+import {
+  isAllowedFromContentScript,
+  isExtensionPage,
+  isHttpUrl,
+  lookupUrlFor,
+  originOf,
+  senderOrigin,
+  toSavePrompt,
+  urlForStorage,
+  type Sender,
+} from './access';
 import { updateBadgeForTab } from './badge';
+import { clearCopiedSecret, scheduleClipboardClear } from './clipboard';
 import {
   clearAssociations,
   loadAssociations,
@@ -25,6 +39,8 @@ const PENDING_SAVE_TTL_MS = 90_000;
 let currentSettings: ExtensionSettings = { ...DEFAULT_SETTINGS };
 const pendingSaves = new Map<number, PendingSaveCredential>();
 const tabMatchCounts = new Map<number, number>();
+/** Entries each page origin was given, per tab; it may only ask for the 2FA codes of those. */
+const releasedEntries = new Map<number, Map<string, Set<string>>>();
 
 const client = new KeePassNativeClient({
   connectNative: (hostName) => browser.runtime.connectNative(hostName),
@@ -36,6 +52,7 @@ const client = new KeePassNativeClient({
   },
   onDatabaseLocked: () => {
     tabMatchCounts.clear();
+    releasedEntries.clear();
   },
   onDatabaseUnlocked: () => {
     void refreshActiveTabBadge();
@@ -46,9 +63,14 @@ function broadcast(event: BroadcastEvent): void {
   // Notify popup / options pages (ignore error when no UI page is open)
   void browser.runtime.sendMessage(event).catch(() => {});
 
-  // Notify active tab content scripts asynchronously
+  // Every tab has to drop its cached logins once the vault is no longer available
+  const everyTab =
+    event.type === 'STATUS_CHANGED' &&
+    ['locked', 'unassociated', 'disconnected', 'error'].includes(event.status.phase);
+
+  // Notify content scripts asynchronously
   void browser.tabs
-    .query({ active: true })
+    .query(everyTab ? {} : { active: true })
     .then((tabs) => {
       for (const tab of tabs) {
         if (tab.id !== undefined && isHttpUrl(tab.url)) {
@@ -57,10 +79,6 @@ function broadcast(event: BroadcastEvent): void {
       }
     })
     .catch(() => {});
-}
-
-function isHttpUrl(url?: string): url is string {
-  return typeof url === 'string' && (url.startsWith('http://') || url.startsWith('https://'));
 }
 
 async function handleStatusChanged(status: ConnectionStatus): Promise<void> {
@@ -95,18 +113,18 @@ async function refreshActiveTabBadge(status = client.getStatus()): Promise<void>
 }
 
 async function handleCaptureSubmittedLogin(
-  tabId: number | undefined,
+  sender: Sender,
   req: Extract<BgRequest, { type: 'CAPTURE_SUBMITTED_LOGIN' }>,
 ): Promise<PendingSaveCredential | null> {
+  const tabId = sender.tab?.id;
   if (tabId === undefined || !currentSettings.showSavePrompt) return null;
-  if (!req.password || !isHttpUrl(req.url)) return null;
+  if (!req.password) return null;
+  const url = lookupUrlFor(sender, req.url);
+  const origin = senderOrigin(sender);
+  const frameId = sender.frameId ?? 0;
 
-  let origin = '';
-  try {
-    origin = new URL(req.url).origin;
-  } catch {
-    return null;
-  }
+  // An embedded frame must not replace the login captured from the page itself
+  if (frameId !== 0 && getValidPendingSave(tabId)?.frameId === 0) return null;
 
   let existingUuid: string | undefined;
   let existingName: string | undefined;
@@ -114,7 +132,7 @@ async function handleCaptureSubmittedLogin(
 
   if (client.getStatus().phase === 'ready') {
     try {
-      const existing = await client.getLogins(req.url, req.submitUrl);
+      const existing = await client.getLogins(url, req.submitUrl);
       const exactMatch = existing.find(
         (e) =>
           e.login.toLowerCase() === req.login.toLowerCase() &&
@@ -139,9 +157,11 @@ async function handleCaptureSubmittedLogin(
   }
 
   const pending: PendingSaveCredential = {
+    id: crypto.randomUUID(),
     tabId,
-    url: req.url,
-    submitUrl: req.submitUrl || req.url,
+    frameId,
+    url: urlForStorage(url),
+    submitUrl: isHttpUrl(req.submitUrl) ? urlForStorage(req.submitUrl) : urlForStorage(url),
     origin,
     login: req.login,
     password: req.password,
@@ -152,7 +172,75 @@ async function handleCaptureSubmittedLogin(
   };
 
   pendingSaves.set(tabId, pending);
+  setTimeout(() => {
+    if (pendingSaves.get(tabId)?.id === pending.id) pendingSaves.delete(tabId);
+  }, PENDING_SAVE_TTL_MS);
   return pending;
+}
+
+/** The tab's pending save, if this sender is the page or the frame it was captured in. */
+function getPendingSaveFor(sender: Sender): PendingSaveCredential | null {
+  const pending = getValidPendingSave(sender.tab?.id);
+  if (!pending) return null;
+  const isTopFrame = sender.frameId === 0;
+  const isSourceFrame =
+    sender.frameId === pending.frameId && senderOrigin(sender) === pending.origin;
+  return isTopFrame || isSourceFrame ? pending : null;
+}
+
+function rememberReleasedEntries(tabId: number, origin: string, entries: LoginEntry[]): void {
+  const byOrigin = releasedEntries.get(tabId) ?? new Map<string, Set<string>>();
+  byOrigin.set(origin, new Set(entries.map((e) => e.uuid)));
+  releasedEntries.set(tabId, byOrigin);
+}
+
+/** WebAuthn is not available to frames embedded by another origin unless that origin allows it. */
+async function assertSameOriginWithAncestors(sender: Sender): Promise<void> {
+  const origin = senderOrigin(sender);
+  let frameId = sender.frameId ?? 0;
+  while (frameId !== 0) {
+    const tabId = sender.tab?.id;
+    const frame =
+      tabId === undefined ? null : await browser.webNavigation.getFrame({ tabId, frameId });
+    const parent =
+      !frame || tabId === undefined
+        ? null
+        : await browser.webNavigation.getFrame({ tabId, frameId: frame.parentFrameId });
+    if (!frame || !parent || originOf(parent.url) !== origin) {
+      throw new Error('Passkeys are not available in embedded third-party frames');
+    }
+    frameId = frame.parentFrameId;
+  }
+}
+
+async function fillInTab(
+  req: Extract<BgRequest, { type: 'FILL_IN_TAB' }>,
+): Promise<boolean> {
+  const tab = await browser.tabs.get(req.tabId);
+  if (!originOf(tab.url) || originOf(tab.url) !== req.expectedOrigin) {
+    throw new Error('The page changed. Reopen the popup and try again.');
+  }
+
+  // Never broadcast to the whole tab: that would hand the login to embedded third-party frames
+  const frames = await browser.webNavigation.getAllFrames({ tabId: req.tabId });
+  const frameIds = (frames ?? [])
+    .filter((f) => originOf(f.url) === req.expectedOrigin)
+    .map((f) => f.frameId)
+    .sort((a, b) => a - b);
+
+  const cmd: TabCommand = {
+    type: 'CMD_FILL_CREDENTIALS',
+    expectedOrigin: req.expectedOrigin,
+    entry: req.entry,
+    mode: req.mode ?? 'credentials',
+  };
+  for (const frameId of frameIds) {
+    const filled = await browser.tabs
+      .sendMessage(req.tabId, cmd, { frameId })
+      .catch(() => false);
+    if (filled === true) return true;
+  }
+  return false;
 }
 
 function getValidPendingSave(tabId: number | undefined): PendingSaveCredential | null {
@@ -168,9 +256,18 @@ function getValidPendingSave(tabId: number | undefined): PendingSaveCredential |
 
 async function handleRequest(
   req: BgRequest,
-  sender: browser.runtime.MessageSender,
+  sender: Sender,
 ): Promise<BgResponse> {
   try {
+    const fromExtensionPage = isExtensionPage(
+      sender,
+      browser.runtime.id,
+      browser.runtime.getURL(''),
+    );
+    if (!fromExtensionPage && !isAllowedFromContentScript(req.type)) {
+      return { ok: false, error: 'Not allowed from a web page' };
+    }
+
     switch (req.type) {
       case 'GET_STATUS':
         return { ok: true, data: client.getStatus() };
@@ -194,17 +291,28 @@ async function handleRequest(
       }
 
       case 'GET_LOGINS': {
-        const entries = await client.getLogins(req.url, req.submitUrl, {
+        const url = fromExtensionPage ? req.url : lookupUrlFor(sender, req.url);
+        const entries = await client.getLogins(url, req.submitUrl, {
           triggerUnlock: req.triggerUnlock,
         });
-        if (sender.tab?.id !== undefined) {
-          tabMatchCounts.set(sender.tab.id, entries.length);
-          void updateBadgeForTab(sender.tab.id, client.getStatus(), entries.length);
+        const tabId = sender.tab?.id;
+        if (!fromExtensionPage && tabId !== undefined) {
+          rememberReleasedEntries(tabId, senderOrigin(sender), entries);
+          if (sender.frameId === 0) {
+            tabMatchCounts.set(tabId, entries.length);
+            void updateBadgeForTab(tabId, client.getStatus(), entries.length);
+          }
         }
         return { ok: true, data: entries };
       }
 
       case 'GET_TOTP': {
+        if (!fromExtensionPage) {
+          const released = releasedEntries.get(sender.tab?.id ?? -1)?.get(senderOrigin(sender));
+          if (!released?.has(req.uuid)) {
+            return { ok: false, error: 'This entry does not belong to this page' };
+          }
+        }
         const totp = await client.getTotp(req.uuid);
         return { ok: true, data: totp };
       }
@@ -244,37 +352,40 @@ async function handleRequest(
         return { ok: true, data: pw };
       }
 
-      case 'SAVE_LOGIN': {
+      case 'SAVE_PENDING': {
+        // Where and what to overwrite comes from our own capture, not from the message
+        const pending = getPendingSaveFor(sender);
+        if (!pending || pending.id !== req.id) {
+          return { ok: false, error: 'This login is no longer waiting to be saved' };
+        }
         await client.setLogin({
-          url: req.url,
-          submitUrl: req.submitUrl,
+          url: pending.url,
+          submitUrl: pending.submitUrl,
           login: req.login,
-          password: req.password,
-          uuid: req.uuid,
-          group: req.group,
-          groupUuid: req.groupUuid,
+          password: req.password ?? pending.password,
+          uuid: pending.isUpdate ? pending.existingUuid : undefined,
         });
-        if (sender.tab?.id !== undefined) {
-          pendingSaves.delete(sender.tab.id);
+        if (pendingSaves.get(pending.tabId)?.id === pending.id) {
+          pendingSaves.delete(pending.tabId);
         }
         void refreshActiveTabBadge();
         return { ok: true, data: true };
       }
 
       case 'CAPTURE_SUBMITTED_LOGIN': {
-        const pending = await handleCaptureSubmittedLogin(sender.tab?.id, req);
-        return { ok: true, data: pending };
+        const pending = await handleCaptureSubmittedLogin(sender, req);
+        const prompt: PendingSavePrompt | null = pending && toSavePrompt(pending, req.url);
+        return { ok: true, data: prompt };
       }
 
       case 'GET_PENDING_SAVE': {
-        const pending = getValidPendingSave(sender.tab?.id);
-        return { ok: true, data: pending };
+        const pending = getPendingSaveFor(sender);
+        return { ok: true, data: pending && toSavePrompt(pending, sender.url ?? '') };
       }
 
       case 'DISMISS_PENDING_SAVE': {
-        if (sender.tab?.id !== undefined) {
-          pendingSaves.delete(sender.tab.id);
-        }
+        const pending = getPendingSaveFor(sender);
+        if (pending) pendingSaves.delete(pending.tabId);
         return { ok: true, data: true };
       }
 
@@ -302,7 +413,12 @@ async function handleRequest(
         if (!currentSettings.enablePasskeys) {
           return { ok: false, error: 'Passkeys disabled in settings' };
         }
-        const response = await client.passkeysGet(req.publicKey, req.origin);
+        await assertSameOriginWithAncestors(sender);
+        const response = await client.passkeysGet(
+          req.publicKey,
+          senderOrigin(sender),
+          req.userActivated === true,
+        );
         return { ok: true, data: response };
       }
 
@@ -310,22 +426,20 @@ async function handleRequest(
         if (!currentSettings.enablePasskeys) {
           return { ok: false, error: 'Passkeys disabled in settings' };
         }
-        const response = await client.passkeysRegister(req.publicKey, req.origin, req.groupName);
+        await assertSameOriginWithAncestors(sender);
+        const response = await client.passkeysRegister(
+          req.publicKey,
+          senderOrigin(sender),
+          req.userActivated === true,
+        );
         return { ok: true, data: response };
       }
 
-      case 'FILL_IN_ACTIVE_TAB': {
-        const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-        const tab = tabs[0];
-        if (!tab || tab.id === undefined) {
-          return { ok: false, error: 'No active tab' };
-        }
-        const cmd: TabCommand = {
-          type: 'CMD_FILL_CREDENTIALS',
-          entry: req.entry,
-          mode: req.mode ?? 'credentials',
-        };
-        await browser.tabs.sendMessage(tab.id, cmd);
+      case 'FILL_IN_TAB':
+        return { ok: true, data: await fillInTab(req) };
+
+      case 'SECRET_COPIED': {
+        await scheduleClipboardClear(req.value, currentSettings.clipboardClearSeconds);
         return { ok: true, data: true };
       }
     }
@@ -346,6 +460,7 @@ browser.runtime.onMessage.addListener((message: unknown, sender) => {
   if (!message || typeof message !== 'object' || !('type' in message)) {
     return undefined;
   }
+  if (sender.id !== browser.runtime.id) return undefined;
   const req = message as BgRequest;
   return handleRequest(req, sender);
 });
@@ -372,7 +487,14 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     const pending = getValidPendingSave(tabId);
     if (pending) {
       void browser.tabs
-        .sendMessage(tabId, { type: 'PENDING_SAVE_READY', pending } satisfies BroadcastEvent)
+        .sendMessage(
+          tabId,
+          {
+            type: 'PENDING_SAVE_READY',
+            pending: toSavePrompt(pending, tab.url),
+          } satisfies BroadcastEvent,
+          { frameId: 0 },
+        )
         .catch(() => {});
     }
   }
@@ -381,6 +503,7 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 browser.tabs.onRemoved.addListener((tabId) => {
   pendingSaves.delete(tabId);
   tabMatchCounts.delete(tabId);
+  releasedEntries.delete(tabId);
 });
 
 browser.windows.onFocusChanged.addListener((windowId) => {
@@ -407,6 +530,8 @@ browser.commands.onCommand.addListener((command) => {
     }
   });
 });
+
+browser.runtime.onSuspend.addListener(() => void clearCopiedSecret());
 
 async function bootstrap(): Promise<void> {
   currentSettings = await loadSettings();
