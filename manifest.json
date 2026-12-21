@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "KeePassXC Modern",
   "short_name": "KeePassXC",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Modern, fast, self-healing Firefox integration for KeePassXC inspired by 1Password and KeePassXC Modern GUI.",
   "icons": {
     "16": "icons/icon-16.svg",
