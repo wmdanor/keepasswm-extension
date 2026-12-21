@@ -4,7 +4,7 @@ import {
   type ConnectionStatus,
   type ExtensionSettings,
   type LoginEntry,
-  type PendingSaveCredential,
+  type PendingSavePrompt,
   type TabCommand,
 } from '@shared/types';
 import {
@@ -14,6 +14,7 @@ import {
 } from './autofill-ui';
 import {
   fillInputValue,
+  isElementVisible,
   isInputAccessibleAtPoint,
   scanDocumentForFields,
   type DetectedCredentialGroup,
@@ -51,9 +52,40 @@ function renderOverlay(): void {
   overlay.renderState(state, callbacks);
 }
 
+/** How long the overlay must be on screen before a click or key press counts as a decision. */
+const MIN_REACTION_MS = 350;
+let popoverChangedAt = 0;
+let saveCardShownAt = 0;
+
 function setState(patch: Partial<OverlayState>): void {
+  const previous = state;
   state = { ...state, ...patch };
+  if (state.status?.phase !== 'ready' && state.entries.length > 0) {
+    // Do not keep logins around, or let the keyboard fill them, once the vault is locked
+    state.entries = [];
+  }
+
+  const opened = state.popoverOpen && !previous.popoverOpen;
+  const hasNewEntries =
+    state.popoverOpen &&
+    state.entries.map((e) => e.uuid).join() !== previous.entries.map((e) => e.uuid).join();
+  if (opened || hasNewEntries || state.activeField?.input !== previous.activeField?.input) {
+    popoverChangedAt = Date.now();
+  }
+  const newSaveCard = state.pendingSave !== null && state.pendingSave.id !== previous.pendingSave?.id;
+  if (newSaveCard) saveCardShownAt = Date.now();
+
   renderOverlay();
+  if (opened || newSaveCard) overlay.raise(true);
+}
+
+function isDeliberate(shownAt: number): boolean {
+  return Date.now() - shownAt >= MIN_REACTION_MS && overlay.isPresentedToUser();
+}
+
+function clearSecrets(): void {
+  entriesFetchedAt = 0;
+  setState({ entries: [], pendingSave: null, popoverOpen: false });
 }
 
 function scheduleScan(): void {
@@ -130,57 +162,43 @@ async function fetchEntriesAsync(force = false, triggerUnlock = false): Promise<
   }
 }
 
+function fillVisible(input: HTMLInputElement | null, value: string | undefined | null): boolean {
+  if (!input || !value || !isElementVisible(input)) return false;
+  fillInputValue(input, value);
+  return true;
+}
+
+/** Fills the visible fields of a login form and reports whether anything was filled. */
 async function fillEntry(
   entry: LoginEntry,
   targetField: DetectedField | null,
   mode: 'credentials' | 'username' | 'password' | 'totp' = 'credentials',
-): Promise<void> {
+): Promise<boolean> {
   const group: DetectedCredentialGroup | null =
     targetField?.group ?? state.fields[0]?.group ?? null;
 
-  if (!group) return;
+  if (!group) return false;
+
+  const fillTotp = async (input: HTMLInputElement | null): Promise<boolean> => {
+    if (!input) return false;
+    const code =
+      entry.totp ||
+      (entry.uuid
+        ? await sendBg<string | null>({ type: 'GET_TOTP', uuid: entry.uuid }).catch(() => null)
+        : null);
+    return fillVisible(input, code);
+  };
 
   if (mode === 'totp' || targetField?.kind === 'totp') {
-    const totpInput = targetField?.kind === 'totp' ? targetField.input : group.totpField;
-    if (totpInput) {
-      let code = entry.totp ?? null;
-      if (!code && entry.uuid) {
-        code = await sendBg<string | null>({ type: 'GET_TOTP', uuid: entry.uuid }).catch(() => null);
-      }
-      if (code) {
-        fillInputValue(totpInput, code);
-      }
-    }
-    return;
+    return fillTotp(targetField?.kind === 'totp' ? targetField.input : group.totpField);
   }
+  if (mode === 'username') return fillVisible(group.usernameField, entry.login);
+  if (mode === 'password') return fillVisible(group.passwordField, entry.password);
 
-  if (mode === 'username') {
-    if (group.usernameField && entry.login) {
-      fillInputValue(group.usernameField, entry.login);
-    }
-    return;
-  }
-
-  if (mode === 'password') {
-    if (group.passwordField && entry.password) {
-      fillInputValue(group.passwordField, entry.password);
-    }
-    return;
-  }
-
-  // Full credentials fill
-  if (group.usernameField && entry.login) {
-    fillInputValue(group.usernameField, entry.login);
-  }
-  if (group.passwordField && entry.password) {
-    fillInputValue(group.passwordField, entry.password);
-  }
-  if (group.totpField && entry.uuid) {
-    const code = entry.totp || (await sendBg<string | null>({ type: 'GET_TOTP', uuid: entry.uuid }).catch(() => null));
-    if (code) {
-      fillInputValue(group.totpField, code);
-    }
-  }
+  const filledUsername = fillVisible(group.usernameField, entry.login);
+  const filledPassword = fillVisible(group.passwordField, entry.password);
+  const filledTotp = await fillTotp(group.totpField);
+  return filledUsername || filledPassword || filledTotp;
 }
 
 function captureCredentialsFromGroup(group: DetectedCredentialGroup): void {
@@ -192,7 +210,7 @@ function captureCredentialsFromGroup(group: DetectedCredentialGroup): void {
       ? group.container.action
       : window.location.href;
 
-  void sendBg<PendingSaveCredential | null>({
+  void sendBg<PendingSavePrompt | null>({
     type: 'CAPTURE_SUBMITTED_LOGIN',
     url: window.location.href,
     submitUrl,
@@ -231,6 +249,7 @@ const callbacks: OverlayCallbacks = {
   },
 
   onSelectEntry: (entry, field) => {
+    if (!isDeliberate(popoverChangedAt)) return;
     setState({ popoverOpen: false });
     if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) {
       return;
@@ -239,6 +258,7 @@ const callbacks: OverlayCallbacks = {
   },
 
   onUseGeneratedPassword: (password, field) => {
+    if (!isDeliberate(popoverChangedAt)) return;
     setState({ popoverOpen: false });
     if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) {
       return;
@@ -300,15 +320,13 @@ const callbacks: OverlayCallbacks = {
 
   onSavePending: (login, password) => {
     const pending = state.pendingSave;
-    if (!pending) return;
+    if (!pending || !isDeliberate(saveCardShownAt)) return;
     setState({ savingPending: true, saveError: null });
     void sendBg({
-      type: 'SAVE_LOGIN',
-      url: pending.url,
-      submitUrl: pending.submitUrl,
+      type: 'SAVE_PENDING',
+      id: pending.id,
       login,
       password,
-      uuid: pending.isUpdate ? pending.existingUuid : undefined,
     })
       .then(() => {
         setState({ pendingSave: null, savingPending: false, saveError: null });
@@ -428,6 +446,8 @@ document.addEventListener(
         });
       } else if (event.key === 'Enter') {
         const chosen = state.entries[state.activeIndex];
+        if (event.composedPath()[0] !== state.activeField?.input) return;
+        if (!isDeliberate(popoverChangedAt)) return;
         if (chosen && state.activeField && isInputAccessibleAtPoint(state.activeField.input, overlay.getHostElement())) {
           event.preventDefault();
           setState({ popoverOpen: false });
@@ -443,6 +463,7 @@ document.addEventListener(
 document.addEventListener(
   'submit',
   (event) => {
+    if (!event.isTrusted) return;
     const form = event.target;
     if (!(form instanceof HTMLFormElement)) return;
     const match = state.fields.find((f) => f.group.container === form || f.input.form === form);
@@ -457,6 +478,7 @@ document.addEventListener(
 document.addEventListener(
   'click',
   (event) => {
+    if (!event.isTrusted) return;
     const target = event.target as HTMLElement | null;
     const btn = target?.closest?.('button, input[type="submit"]');
     if (!btn) return;
@@ -477,9 +499,21 @@ document.addEventListener(
 window.addEventListener('scroll', scheduleReposition, { passive: true, capture: true });
 window.addEventListener('resize', scheduleReposition, { passive: true });
 
+// Do not leave logins behind in pages kept in the back/forward cache
+window.addEventListener('pagehide', clearSecrets);
+
+/** True in the one frame the user is working in, so commands do not run in embedded frames. */
+function isFocusedFrame(): boolean {
+  const active = document.activeElement;
+  return (
+    document.hasFocus() &&
+    !(active instanceof HTMLIFrameElement || active instanceof HTMLFrameElement)
+  );
+}
+
 // Listen for background broadcasts & commands
 browser.runtime.onMessage.addListener((message: unknown) => {
-  if (!message || typeof message !== 'object' || !('type' in message)) return;
+  if (!message || typeof message !== 'object' || !('type' in message)) return undefined;
   const msg = message as BroadcastEvent | TabCommand;
 
   switch (msg.type) {
@@ -496,9 +530,10 @@ browser.runtime.onMessage.addListener((message: unknown) => {
       setState({ pendingSave: msg.pending, saveError: null });
       break;
     case 'CMD_FILL_CREDENTIALS':
-      void fillEntry(msg.entry, state.activeField, msg.mode);
-      break;
+      if (window.origin !== msg.expectedOrigin) return Promise.resolve(false);
+      return fillEntry(msg.entry, state.activeField, msg.mode);
     case 'CMD_TRIGGER_AUTOFILL': {
+      if (!isFocusedFrame()) break;
       const target = state.activeField ?? state.fields[0] ?? null;
       if (target) {
         target.input.focus({ preventScroll: true });
@@ -508,6 +543,7 @@ browser.runtime.onMessage.addListener((message: unknown) => {
       break;
     }
     case 'CMD_OPEN_GENERATOR': {
+      if (!isFocusedFrame()) break;
       const target =
         state.activeField ??
         state.fields.find((f) => f.kind === 'new-password' || f.kind === 'password') ??
@@ -524,6 +560,7 @@ browser.runtime.onMessage.addListener((message: unknown) => {
       break;
     }
   }
+  return undefined;
 });
 
 // ---- Initialization ----
@@ -534,7 +571,7 @@ async function initContent(): Promise<void> {
       sendBg<ExtensionSettings>({ type: 'GET_SETTINGS' }),
       sendBg<ConnectionStatus>({ type: 'GET_STATUS' }),
       window.top === window
-        ? sendBg<PendingSaveCredential | null>({ type: 'GET_PENDING_SAVE' })
+        ? sendBg<PendingSavePrompt | null>({ type: 'GET_PENDING_SAVE' })
         : Promise.resolve(null),
     ]);
     setState({ settings, status, pendingSave: pending });

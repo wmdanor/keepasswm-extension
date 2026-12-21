@@ -64,6 +64,8 @@ export interface DatabaseGroupsResponse {
 }
 
 export interface PendingSaveCredential {
+  id: string;
+  frameId: number;
   tabId: number;
   url: string;
   submitUrl: string;
@@ -71,6 +73,20 @@ export interface PendingSaveCredential {
   login: string;
   password: string;
   existingUuid?: string;
+  existingName?: string;
+  isUpdate: boolean;
+  detectedAt: number;
+}
+
+/**
+ * What a content script gets to see of a captured login. The password is null when the page that
+ * shows the prompt is not on the site the login was captured from.
+ */
+export interface PendingSavePrompt {
+  id: string;
+  origin: string;
+  login: string;
+  password: string | null;
   existingName?: string;
   isUpdate: boolean;
   detectedAt: number;
@@ -148,16 +164,7 @@ export type BgRequest =
   | { type: 'OPEN_ENTRY'; uuid: string }
   | { type: 'GET_GROUPS' }
   | { type: 'GENERATE_PASSWORD'; preferNative?: boolean }
-  | {
-      type: 'SAVE_LOGIN';
-      url: string;
-      submitUrl?: string;
-      login: string;
-      password: string;
-      uuid?: string;
-      group?: string;
-      groupUuid?: string;
-    }
+  | { type: 'SAVE_PENDING'; id: string; login: string; password: string | null }
   | {
       type: 'CAPTURE_SUBMITTED_LOGIN';
       url: string;
@@ -173,19 +180,22 @@ export type BgRequest =
   | {
       type: 'PASSKEYS_GET';
       publicKey: Record<string, unknown>;
-      origin: string;
+      userActivated: boolean;
     }
   | {
       type: 'PASSKEYS_REGISTER';
       publicKey: Record<string, unknown>;
-      origin: string;
-      groupName?: string;
+      userActivated: boolean;
     }
   | {
-      type: 'FILL_IN_ACTIVE_TAB';
+      type: 'FILL_IN_TAB';
+      tabId: number;
+      /** Origin the user was shown when choosing to fill. */
+      expectedOrigin: string;
       entry: LoginEntry;
       mode?: 'credentials' | 'username' | 'password' | 'totp';
-    };
+    }
+  | { type: 'SECRET_COPIED'; value: string };
 
 export type BgResponse<T = unknown> =
   | { ok: true; data: T }
@@ -195,12 +205,13 @@ export type BgResponse<T = unknown> =
 export type BroadcastEvent =
   | { type: 'STATUS_CHANGED'; status: ConnectionStatus }
   | { type: 'SETTINGS_CHANGED'; settings: ExtensionSettings }
-  | { type: 'PENDING_SAVE_READY'; pending: PendingSaveCredential | null };
+  | { type: 'PENDING_SAVE_READY'; pending: PendingSavePrompt | null };
 
 // Background -> Content direct tab commands
 export type TabCommand =
   | {
       type: 'CMD_FILL_CREDENTIALS';
+      expectedOrigin: string;
       entry: LoginEntry;
       mode: 'credentials' | 'username' | 'password' | 'totp';
     }

@@ -3,6 +3,7 @@ import {
   type AssociationRecord,
   type ExtensionSettings,
 } from '@shared/types';
+import { sanitizeSettings } from '@shared/settings';
 
 const KEY_ASSOCIATIONS = 'kpxc_associations_v1';
 const KEY_SETTINGS = 'kpxc_settings_v1';
@@ -29,15 +30,12 @@ export async function clearAssociations(): Promise<void> {
 export async function loadSettings(): Promise<ExtensionSettings> {
   const res = await browser.storage.local.get(KEY_SETTINGS);
   const raw = res[KEY_SETTINGS];
-  if (raw && typeof raw === 'object') {
-    return { ...DEFAULT_SETTINGS, ...(raw as Partial<ExtensionSettings>) };
-  }
-  return { ...DEFAULT_SETTINGS };
+  return { ...DEFAULT_SETTINGS, ...sanitizeSettings(raw) };
 }
 
 export async function saveSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
   const current = await loadSettings();
-  const next: ExtensionSettings = { ...current, ...patch };
+  const next: ExtensionSettings = { ...current, ...sanitizeSettings(patch) };
   await browser.storage.local.set({ [KEY_SETTINGS]: next });
   return next;
 }

@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   evaluatePasswordStrength,
   generateLocalPassword,
-  generatePassphrase,
 } from '@shared/password';
+import { generatePassphrase, passphraseEntropyBits } from '@shared/passphrase';
 
 describe('shared/password', () => {
   it('generates password respecting length and character classes', () => {
@@ -29,6 +29,7 @@ describe('shared/password', () => {
     const parts = phrase.split('-');
     expect(parts).toHaveLength(6);
     expect(/^\d{2}$/.test(parts[5]!)).toBe(true);
+    expect(passphraseEntropyBits(5)).toBeGreaterThanOrEqual(70);
   });
 
   it('evaluates password strength consistently', () => {

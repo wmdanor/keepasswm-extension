@@ -1,8 +1,11 @@
 /**
  * Page-world WebAuthn / Passkeys interceptor.
- * Communicates with the isolated content script via a per-page random channel token
+ * Runs as a MAIN world content script, so pages never see the extension's per-install URL,
+ * talks to the isolated content script with window messages,
  * and gracefully falls back to native browser/hardware WebAuthn when KeePassXC is unavailable.
  */
+
+import { isPasskeyContext, PASSKEY_CHANNEL } from './passkeys-channel';
 
 interface BridgeRequestMsg {
   channel: string;
@@ -132,10 +135,8 @@ function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'cre
 }
 
 (function initPasskeysPageBridge() {
-  const scriptEl = document.currentScript as HTMLScriptElement | null;
-  const rawChannel = scriptEl?.dataset.channel;
-  if (!rawChannel || !navigator.credentials) return;
-  const channel: string = rawChannel;
+  if (!isPasskeyContext() || !navigator.credentials) return;
+  const channel = PASSKEY_CHANNEL;
 
   const credentialsContainer = navigator.credentials;
   const nativeCreate = credentialsContainer.create?.bind(credentialsContainer);
@@ -189,7 +190,8 @@ function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'cre
     credentialsContainer.create = async function (
       options?: CredentialCreationOptions,
     ): Promise<Credential | null> {
-      if (!options?.publicKey) {
+      const mediation = (options as { mediation?: string } | undefined)?.mediation;
+      if (!options?.publicKey || mediation === 'conditional') {
         return nativeCreate(options);
       }
       const serialized = serializePublicKeyOptions(options.publicKey) as Record<string, unknown>;
@@ -205,7 +207,12 @@ function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'cre
     credentialsContainer.get = async function (
       options?: CredentialRequestOptions,
     ): Promise<Credential | null> {
-      if (!options?.publicKey) {
+      // Conditional and silent requests must not show a dialog, which KeePassXC always does
+      if (
+        !options?.publicKey ||
+        options.mediation === 'conditional' ||
+        options.mediation === 'silent'
+      ) {
         return nativeGet(options);
       }
       const serialized = serializePublicKeyOptions(options.publicKey) as Record<string, unknown>;

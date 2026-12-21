@@ -13,20 +13,22 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "keepassxc-modern@wmdanor.dev",
-      "strict_min_version": "115.0"
+      "strict_min_version": "128.0"
     }
   },
   "permissions": [
     "activeTab",
+    "clipboardRead",
     "clipboardWrite",
     "nativeMessaging",
     "storage",
     "tabs",
     "webNavigation"
   ],
-  "host_permissions": [
-    "<all_urls>"
-  ],
+  "host_permissions": ["<all_urls>"],
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  },
   "background": {
     "scripts": ["background.js"]
   },
@@ -48,12 +50,13 @@
       "js": ["content.js"],
       "run_at": "document_start",
       "all_frames": true
-    }
-  ],
-  "web_accessible_resources": [
+    },
     {
-      "resources": ["passkeys-page.js"],
-      "matches": ["http://*/*", "https://*/*"]
+      "matches": ["https://*/*", "http://localhost/*"],
+      "js": ["passkeys-page.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
     }
   ],
   "commands": {

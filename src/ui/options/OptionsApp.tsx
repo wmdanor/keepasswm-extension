@@ -213,6 +213,28 @@ export function OptionsApp() {
 
         <div class="setting-row">
           <div>
+            <div class="setting-title">Clear Clipboard After Copying</div>
+            <div class="setting-desc">
+              Removes a password or 2FA code copied from the popup, unless you copied something else since.
+            </div>
+          </div>
+          <select
+            class="select-input"
+            value={String(settings.clipboardClearSeconds)}
+            onChange={(e) =>
+              void update({ clipboardClearSeconds: Number((e.target as HTMLSelectElement).value) })
+            }
+          >
+            <option value="15">15 seconds</option>
+            <option value="30">30 seconds</option>
+            <option value="60">1 minute</option>
+            <option value="120">2 minutes</option>
+            <option value="0">Never</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
             <div class="setting-title">Passkeys (WebAuthn)</div>
             <div class="setting-desc">
               Use KeePassXC for Passkey sign-in and registration, falling back to browser/hardware keys automatically.

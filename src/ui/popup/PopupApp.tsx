@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   evaluatePasswordStrength,
   generateLocalPassword,
-  generatePassphrase,
+  rateEntropy,
 } from '@shared/password';
+import { generatePassphrase, passphraseEntropyBits } from '@shared/passphrase';
 import {
   DEFAULT_SETTINGS,
   type BgRequest,
@@ -95,6 +96,7 @@ export function PopupApp() {
   const [status, setStatus] = useState<ConnectionStatus | null>(null);
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS);
   const [activeUrl, setActiveUrl] = useState<string>('');
+  const [activeTabId, setActiveTabId] = useState<number | null>(null);
   const [activeHost, setActiveHost] = useState<string>('');
   const [entries, setEntries] = useState<LoginEntry[]>([]);
   const [vaultEntries, setVaultEntries] = useState<VaultEntrySummary[]>([]);
@@ -140,6 +142,9 @@ export function PopupApp() {
     try {
       await navigator.clipboard.writeText(value);
       showToast(`Copied ${label}`);
+      if (label !== 'username' && label !== 'URL') {
+        void rpc({ type: 'SECRET_COPIED', value }).catch(() => {});
+      }
     } catch {
       showToast('Clipboard write failed');
     }
@@ -194,6 +199,7 @@ export function PopupApp() {
 
         const url = tabs[0]?.url ?? '';
         setActiveUrl(url);
+        setActiveTabId(tabs[0]?.id ?? null);
         try {
           setActiveHost(url ? new URL(url).hostname : '');
         } catch {
@@ -226,6 +232,12 @@ export function PopupApp() {
         setStatus(ev.status);
         if (ev.status.phase === 'ready' && activeUrl) {
           void loadSiteEntries(activeUrl);
+        }
+        if (['locked', 'unassociated', 'disconnected', 'error'].includes(ev.status.phase)) {
+          setEntries([]);
+          setVaultEntries([]);
+          setTotpCache({});
+          setSelectedTarget(null);
         }
       } else if (ev.type === 'SETTINGS_CHANGED') {
         setSettings(ev.settings);
@@ -276,7 +288,13 @@ export function PopupApp() {
     regenerate();
   }, [genMode, genLength, genUpper, genLower, genDigits, genSymbols, genWords]);
 
-  const strength = useMemo(() => evaluatePasswordStrength(generatedPw), [generatedPw]);
+  const strength = useMemo(
+    () =>
+      genMode === 'passphrase'
+        ? rateEntropy(passphraseEntropyBits(genWords))
+        : evaluatePasswordStrength(generatedPw),
+    [generatedPw, genMode, genWords],
+  );
 
   const filteredEntries = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -358,11 +376,19 @@ export function PopupApp() {
     mode: 'credentials' | 'username' | 'password' | 'totp' = 'credentials',
   ) => {
     try {
-      await rpc({ type: 'FILL_IN_ACTIVE_TAB', entry, mode });
+      if (activeTabId === null || !activeUrl) throw new Error('Could not fill on this page');
+      const filled = await rpc<boolean>({
+        type: 'FILL_IN_TAB',
+        tabId: activeTabId,
+        expectedOrigin: new URL(activeUrl).origin,
+        entry,
+        mode,
+      });
+      if (!filled) throw new Error('No matching field found on this page');
       showToast(mode === 'credentials' ? 'Filled login' : `Filled ${mode}`);
       window.close();
-    } catch {
-      showToast('Could not fill on this page');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not fill on this page');
     }
   };
 

@@ -29,7 +29,7 @@ cd "$REPO_ROOT"
 
 echo "==> Installing dependencies..."
 if [[ -f package-lock.json ]]; then
-  npm ci
+  npm ci --ignore-scripts
 else
   npm install
 fi

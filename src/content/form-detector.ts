@@ -45,6 +45,21 @@ const ANTI_USERNAME_HINTS =
 
 const MIN_EFFECTIVE_OPACITY = 0.85;
 
+function filterOpacity(filter: string | undefined): number {
+  let opacity = 1;
+  for (const [, value, unit] of (filter ?? '').matchAll(/opacity\(\s*([\d.]+)(%?)\s*\)/g)) {
+    opacity *= Number(value) / (unit ? 100 : 1);
+  }
+  return opacity;
+}
+
+/** Whether this element on its own is painted opaquely enough to be seen. */
+export function isElementOpaque(el: HTMLElement): boolean {
+  const style = window.getComputedStyle(el);
+  const opacity = style.opacity === '' ? 1 : Number(style.opacity);
+  return opacity * filterOpacity(style.filter) >= MIN_EFFECTIVE_OPACITY;
+}
+
 export function isElementVisible(el: HTMLElement): boolean {
   if (!el.isConnected) return false;
   if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
@@ -55,7 +70,7 @@ export function isElementVisible(el: HTMLElement): boolean {
   let effectiveOpacity = 1;
   let cur: HTMLElement | null = el;
 
-  while (cur && cur !== document.documentElement) {
+  while (cur) {
     if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
 
     const style = window.getComputedStyle(cur);
@@ -67,11 +82,10 @@ export function isElementVisible(el: HTMLElement): boolean {
       const op = Number(style.opacity);
       if (Number.isFinite(op)) {
         effectiveOpacity *= op;
-        if (effectiveOpacity < MIN_EFFECTIVE_OPACITY) {
-          return false;
-        }
       }
     }
+    effectiveOpacity *= filterOpacity(style.filter);
+    if (effectiveOpacity < MIN_EFFECTIVE_OPACITY) return false;
 
     const clipPath = (style.clipPath || '').replace(/\s+/g, '');
     if (clipPath === 'inset(100%)' || clipPath === 'circle(0px)' || clipPath === 'circle(0%)') {
@@ -82,7 +96,7 @@ export function isElementVisible(el: HTMLElement): boolean {
       return false;
     }
 
-    if (cur !== el) {
+    if (cur !== el && cur !== document.documentElement) {
       const clipsOverflow =
         style.overflow === 'hidden' ||
         style.overflow === 'clip' ||
@@ -104,7 +118,8 @@ export function isElementVisible(el: HTMLElement): boolean {
       }
     }
 
-    cur = cur.parentElement;
+    const root: Node = cur.getRootNode();
+    cur = cur.parentElement ?? (root instanceof ShadowRoot ? (root.host as HTMLElement) : null);
   }
 
   return true;
@@ -134,17 +149,12 @@ export function isInputAccessibleAtPoint(
       ? root.elementFromPoint(cx, cy)
       : document.elementFromPoint(cx, cy);
 
-  if (!hit || hit === input || hit === ignoreHost || input.contains(hit)) {
+  if (hit === input || (hit && hit === ignoreHost) || (hit && input.contains(hit))) {
     return true;
   }
 
   // Allow associated <label> covering/wrapping the input
   if (hit instanceof HTMLLabelElement && (hit.control === input || hit.contains(input))) {
-    return true;
-  }
-
-  // In non-layout environments (e.g. happy-dom), elementFromPoint returns html/body
-  if (hit === document.documentElement || hit === document.body) {
     return true;
   }
 

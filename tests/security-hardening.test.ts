@@ -140,4 +140,35 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
     expect(isInputAccessibleAtPoint(input)).toBe(true);
     spy.mockRestore();
   });
+
+  it('rejects inputs on a page made transparent at its root or through filters', () => {
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    mockRect(input);
+    expect(isElementVisible(input)).toBe(true);
+
+    document.documentElement.style.opacity = '0.01';
+    expect(isElementVisible(input)).toBe(false);
+    document.documentElement.style.opacity = '';
+
+    document.body.style.filter = 'opacity(1%)';
+    expect(isElementVisible(input)).toBe(false);
+    document.body.style.filter = '';
+  });
+
+  it('notices when the page tampers with the overlay host', () => {
+    const overlay = new ShadowOverlayHost();
+    overlay.ensureMounted('light');
+    const host = overlay.getHostElement()!;
+    expect(overlay.isPresentedToUser()).toBe(true);
+
+    host.style.setProperty('opacity', '0.01', 'important');
+    expect(overlay.isPresentedToUser()).toBe(false);
+    overlay.ensureMounted('light');
+    expect(overlay.isPresentedToUser()).toBe(true);
+
+    document.body.appendChild(host);
+    expect(overlay.isPresentedToUser()).toBe(false);
+    host.remove();
+  });
 });

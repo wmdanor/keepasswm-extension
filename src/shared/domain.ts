@@ -18,54 +18,34 @@ function parseUrlLoose(raw?: string): URL | null {
   }
 }
 
-/**
- * Extracts a conservative registrable base domain (eTLD+1 approximation)
- * so subdomains like accounts.github.com and github.com are treated as matching,
- * while unrelated domains or common multi-part public suffixes (.co.uk, .com.au) stay distinct.
- */
-const TWO_PART_PUBLIC_SUFFIXES = new Set([
-  'co.uk',
-  'org.uk',
-  'gov.uk',
-  'ac.uk',
-  'com.au',
-  'net.au',
-  'org.au',
-  'co.nz',
-  'co.jp',
-  'ne.jp',
-  'or.jp',
-  'com.br',
-  'com.mx',
-  'com.cn',
-  'com.tw',
-  'com.hk',
-  'com.sg',
-  'co.in',
-  'co.za',
-  'co.kr',
-  'com.tr',
-  'com.ar',
-  'com.ua',
-  'com.pl',
-]);
-
 function isIpAddress(host: string): boolean {
   return /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':');
 }
 
-export function getBaseDomain(hostname: string): string {
-  const host = hostname.toLowerCase().replace(/\.$/, '');
-  if (!host || host === 'localhost' || isIpAddress(host)) return host;
+/**
+ * True when `host` is `parent` or one of its subdomains, the same rule KeePassXC applies to entry
+ * URLs. Sibling subdomains do not match: on shared hosts such as github.io they belong to
+ * different people.
+ */
+export function isSameHostOrSubdomain(host: string, parent: string): boolean {
+  const child = host.toLowerCase().replace(/\.$/, '');
+  const base = parent.toLowerCase().replace(/\.$/, '').replace(/^www\.(?=.+\.)/, '');
+  if (!child || !base) return false;
+  if (child === base) return true;
+  return base.includes('.') && !isIpAddress(base) && child.endsWith(`.${base}`);
+}
 
-  const parts = host.split('.');
-  if (parts.length <= 2) return host;
-
-  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
-  if (TWO_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
-    return `${parts[parts.length - 3]}.${lastTwo}`;
+/** Whether a page may be shown a password that was typed on `sourceOrigin`. */
+export function mayRevealToPage(sourceOrigin: string, pageUrl: string): boolean {
+  try {
+    const source = new URL(sourceOrigin);
+    const page = new URL(pageUrl);
+    if (source.origin === page.origin) return true;
+    if (source.protocol === 'https:' && page.protocol !== 'https:') return false;
+    return isSameHostOrSubdomain(page.hostname, source.hostname);
+  } catch {
+    return false;
   }
-  return lastTwo;
 }
 
 export function checkDomainMatch(entryUrl: string | undefined, activeUrl: string | undefined): DomainMatchResult {
@@ -93,10 +73,7 @@ export function checkDomainMatch(entryUrl: string | undefined, activeUrl: string
     };
   }
 
-  const sameSite =
-    entryHost === activeHost || getBaseDomain(entryHost) === getBaseDomain(activeHost);
-
-  if (!sameSite) {
+  if (!isSameHostOrSubdomain(activeHost, entryHost)) {
     return {
       matches: false,
       entryHost,
