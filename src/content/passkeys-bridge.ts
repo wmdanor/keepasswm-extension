@@ -1,5 +1,5 @@
 import { isPasskeyContext, PASSKEY_CHANNEL } from './passkeys-channel';
-import { sendBg } from './rpc';
+import { sendBg } from '@shared/rpc';
 
 interface PagePasskeyRequest {
   channel: string;

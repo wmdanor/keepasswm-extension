@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fillInputValue, scanDocumentForFields } from '@content/form-detector';
+import { fillInputValue, isSideButton, scanDocumentForFields } from '@content/form-detector';
 
 function mockVisibleRect(el: HTMLElement, width = 220, height = 34): void {
   vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
@@ -85,5 +85,30 @@ describe('content/form-detector', () => {
     expect(input.value).toBe('s3cr3t-value');
     expect(onInput).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('finds login fields inside closed shadow roots', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const shadow = host.attachShadow({ mode: 'closed' });
+    shadow.innerHTML = '<form><input type="password"></form>';
+    mockVisibleRect(shadow.querySelector('input')!);
+    expect(scanDocumentForFields(document)).toHaveLength(0);
+
+    // Firefox gives content scripts this property
+    Object.defineProperty(host, 'openOrClosedShadowRoot', { value: shadow });
+    expect(scanDocumentForFields(document)).toHaveLength(1);
+  });
+
+  it('tells side buttons from the ones that send a login', () => {
+    document.body.innerHTML = `
+      <form><button type="button" id="eye"></button><button id="go"></button></form>
+      <form><button type="button" id="script-login"></button></form>
+      <button type="button" id="no-form"></button>`;
+    const isSide = (id: string) => isSideButton(document.getElementById(id) as HTMLButtonElement);
+    expect(isSide('eye')).toBe(true);
+    expect(isSide('go')).toBe(false);
+    expect(isSide('script-login')).toBe(false);
+    expect(isSide('no-form')).toBe(false);
   });
 });
