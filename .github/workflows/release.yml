@@ -44,11 +44,11 @@ jobs:
           mkdir -p release-assets
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
-            XPI_NAME="keepassxc-modern-firefox-${TAG}.xpi"
+            XPI_NAME="keepasswm-firefox-${TAG}.xpi"
           else
-            XPI_NAME="keepassxc-modern-firefox.xpi"
+            XPI_NAME="keepasswm-firefox.xpi"
           fi
-          cp keepassxc-modern-firefox.xpi "release-assets/${XPI_NAME}"
+          cp keepasswm-firefox.xpi "release-assets/${XPI_NAME}"
           cp scripts/install-native-host.sh release-assets/install-native-host.sh
           chmod +x release-assets/install-native-host.sh
           (cd release-assets && sha256sum "${XPI_NAME}" install-native-host.sh > SHA256SUMS.txt)
@@ -57,7 +57,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: keepassxc-modern-firefox-${{ github.ref_name }}
+          name: keepasswm-firefox-${{ github.ref_name }}
           path: release-assets/*
           retention-days: 90
 
@@ -69,7 +69,7 @@ jobs:
           NOTES="Automated post-merge build from \`main\` (\`${GITHUB_SHA::7}\`).
 
           ### Install
-          1. Download \`keepassxc-modern-firefox.xpi\` and \`install-native-host.sh\`.
+          1. Download \`keepasswm-firefox.xpi\` and \`install-native-host.sh\`.
           2. Register the Firefox native messaging host: \`chmod +x install-native-host.sh && ./install-native-host.sh\`
           3. Load the \`.xpi\` in Firefox (Developer Edition / Nightly / LibreWolf with \`xpinstall.signatures.required=false\`, or via \`about:debugging\` → Load Temporary Add-on)."
           if gh release view nightly >/dev/null 2>&1; then
@@ -104,13 +104,13 @@ jobs:
           ${CHANGES}
 
           ## Assets
-          - \`keepassxc-modern-firefox-${TAG}.xpi\` — Packaged Firefox MV3 extension
+          - \`keepasswm-firefox-${TAG}.xpi\` — Packaged Firefox MV3 extension
           - \`install-native-host.sh\` — Firefox native messaging host registration script
           - \`SHA256SUMS.txt\` — SHA-256 checksums"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
-              --title "KeePassXC Modern Firefox ${TAG}" \
+              --title "KeePassWM Firefox ${TAG}" \
               --notes "$NOTES"
           fi

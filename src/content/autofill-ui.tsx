@@ -149,7 +149,7 @@ function OverlayApp({
               class="kp-badge-btn"
               data-state={badgeState}
               style={{ top: `${top}px`, left: `${left}px` }}
-              title="KeePassXC Modern — Click to autofill"
+              title="KeePassWM — Click to autofill"
               onMouseDown={(e) => {
                 if (!e.isTrusted) return;
                 // Keep focus on the target input so blur doesn't immediately close popover
@@ -180,7 +180,7 @@ function OverlayApp({
           <div class="kp-pop-header">
             <span class="kp-brand">
               <span class="kp-dot" data-phase={phase} />
-              <span>KeePassXC</span>
+              <span>KeePassWM</span>
             </span>
             <button
               type="button"
@@ -197,7 +197,7 @@ function OverlayApp({
 
           {phase === 'locked' && (
             <div class="kp-cta-row">
-              <div class="kp-item-sub">Your KeePassXC vault is locked.</div>
+              <div class="kp-item-sub">Your KeePassWM vault is locked.</div>
               <button
                 type="button"
                 class="kp-btn kp-btn-primary"
@@ -206,14 +206,14 @@ function OverlayApp({
                   callbacks.onUnlockClick();
                 }}
               >
-                Unlock KeePassXC
+                Unlock KeePassWM
               </button>
             </div>
           )}
 
           {phase === 'unassociated' && (
             <div class="kp-cta-row">
-              <div class="kp-item-sub">Pair this browser with your open KeePassXC database.</div>
+              <div class="kp-item-sub">Pair this browser with your open KeePassWM database.</div>
               <button
                 type="button"
                 class="kp-btn kp-btn-primary"
@@ -230,7 +230,7 @@ function OverlayApp({
           {(phase === 'disconnected' || phase === 'error') && (
             <div class="kp-cta-row">
               <div class="kp-item-sub">
-                {state.status?.lastError || 'KeePassXC is not reachable.'}
+                {state.status?.lastError || 'KeePassWM is not reachable.'}
               </div>
               <button
                 type="button"
@@ -246,7 +246,7 @@ function OverlayApp({
           )}
 
           {(phase === 'connecting' || phase === 'handshaking') && (
-            <div class="kp-empty">Connecting to KeePassXC…</div>
+            <div class="kp-empty">Connecting to KeePassWM…</div>
           )}
 
           {phase === 'ready' && (
@@ -320,12 +320,12 @@ function OverlayApp({
 
       {/* Non-intrusive 1Password-style Save / Update Card */}
       {state.pendingSave && (
-        <div class="kp-save-card" role="dialog" aria-label="Save login to KeePassXC">
+        <div class="kp-save-card" role="dialog" aria-label="Save login to KeePassWM">
           <div class="kp-pop-header">
             <span class="kp-brand">
               <ShieldKeyIcon size={14} />
               <span>
-                {state.pendingSave.isUpdate ? 'Update login in KeePassXC?' : 'Save login in KeePassXC?'}
+                {state.pendingSave.isUpdate ? 'Update login in KeePassWM?' : 'Save login in KeePassWM?'}
               </span>
             </span>
             <button

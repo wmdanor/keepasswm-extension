@@ -357,7 +357,7 @@ export class KeePassNativeClient {
       throw new KeePassProtocolError(
         'set-login',
         KeePassErrorCode.ACTION_CANCELLED_OR_DENIED,
-        'KeePassXC did not save this login.',
+        'KeePassWM did not save this login.',
       );
     }
   }
@@ -464,7 +464,7 @@ export class KeePassNativeClient {
           phase: 'locked',
           databaseHash: null,
           associationId: null,
-          lastError: 'KeePassXC database is locked.',
+          lastError: 'KeePassWM database is locked.',
           lastErrorCode: KeePassErrorCode.DATABASE_NOT_OPENED,
           reconnectAttempt: 0,
         });
@@ -551,7 +551,7 @@ export class KeePassNativeClient {
         this.teardownPort(lastErr.message);
       }
     }
-    throw lastErr ?? new Error('Unable to connect to KeePassXC native host.');
+    throw lastErr ?? new Error('Unable to connect to KeePassWM native host.');
   }
 
   private async openPortAndHandshake(hostName: string): Promise<void> {
@@ -673,7 +673,7 @@ export class KeePassNativeClient {
     throw new KeePassProtocolError(
       action,
       KeePassErrorCode.CANNOT_DECRYPT_MESSAGE,
-      'KeePassXC sent an unencrypted reply.',
+      'KeePassWM sent an unencrypted reply.',
     );
   }
 
@@ -699,7 +699,7 @@ export class KeePassNativeClient {
           new KeePassProtocolError(
             action,
             KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED,
-            `Timed out waiting for KeePassXC (${action}).`,
+            `Timed out waiting for KeePassWM (${action}).`,
           ),
         );
       }, timeoutMs);
@@ -796,7 +796,7 @@ export class KeePassNativeClient {
 
   private readonly handlePortDisconnect = (port: NativePortLike): void => {
     if (port !== this.port) return;
-    const errMessage = port.error?.message || 'KeePassXC native host disconnected.';
+    const errMessage = port.error?.message || 'KeePassWM native host disconnected.';
     this.teardownPort(errMessage);
     if (!this.disposed) {
       this.updateStatus({
@@ -868,7 +868,7 @@ export class KeePassNativeClient {
         this.teardownPort('Health check failed');
         this.updateStatus({
           phase: 'disconnected',
-          lastError: 'Lost connection to KeePassXC.',
+          lastError: 'Lost connection to KeePassWM.',
           lastErrorCode: KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED,
         });
         this.scheduleReconnect();
@@ -920,7 +920,7 @@ function readPasskeyResponse(
     throw new KeePassProtocolError(
       action,
       code || KeePassErrorCode.EMPTY_MESSAGE_RECEIVED,
-      'KeePassXC did not provide a passkey.',
+      'KeePassWM did not provide a passkey.',
     );
   }
   return response;

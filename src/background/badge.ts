@@ -30,8 +30,8 @@ export async function updateBadgeForTab(
         ...target,
         title:
           matchCount > 0
-            ? `KeePassXC Modern — ${matchCount} matching ${matchCount === 1 ? 'login' : 'logins'}`
-            : 'KeePassXC Modern — Connected',
+            ? `KeePassWM — ${matchCount} matching ${matchCount === 1 ? 'login' : 'logins'}`
+            : 'KeePassWM — Connected',
       });
       break;
     }
@@ -40,7 +40,7 @@ export async function updateBadgeForTab(
       await browser.action.setBadgeBackgroundColor({ ...target, color: COLORS.locked });
       await browser.action.setTitle({
         ...target,
-        title: 'KeePassXC Modern — Database locked (click to unlock)',
+        title: 'KeePassWM — Database locked (click to unlock)',
       });
       break;
     case 'unassociated':
@@ -48,7 +48,7 @@ export async function updateBadgeForTab(
       await browser.action.setBadgeBackgroundColor({ ...target, color: COLORS.unassociated });
       await browser.action.setTitle({
         ...target,
-        title: 'KeePassXC Modern — Click to pair with KeePassXC',
+        title: 'KeePassWM — Click to pair with KeePassWM',
       });
       break;
     case 'connecting':
@@ -57,7 +57,7 @@ export async function updateBadgeForTab(
       await browser.action.setBadgeBackgroundColor({ ...target, color: COLORS.unassociated });
       await browser.action.setTitle({
         ...target,
-        title: 'KeePassXC Modern — Connecting…',
+        title: 'KeePassWM — Connecting…',
       });
       break;
     case 'disconnected':
@@ -66,7 +66,7 @@ export async function updateBadgeForTab(
       await browser.action.setBadgeBackgroundColor({ ...target, color: COLORS.offline });
       await browser.action.setTitle({
         ...target,
-        title: `KeePassXC Modern — Disconnected${status.lastError ? `: ${status.lastError}` : ''}`,
+        title: `KeePassWM — Disconnected${status.lastError ? `: ${status.lastError}` : ''}`,
       });
       break;
   }

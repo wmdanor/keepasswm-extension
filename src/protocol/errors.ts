@@ -50,29 +50,29 @@ export class KeePassProtocolError extends Error {
 export function getKeePassErrorMessage(code: number): string {
   switch (code) {
     case KeePassErrorCode.DATABASE_NOT_OPENED:
-      return 'KeePassXC database is locked or not opened.';
+      return 'KeePassWM database is locked or not opened.';
     case KeePassErrorCode.DATABASE_HASH_NOT_RECEIVED:
-      return 'Could not read database hash from KeePassXC.';
+      return 'Could not read database hash from KeePassWM.';
     case KeePassErrorCode.CLIENT_PUBLIC_KEY_NOT_RECEIVED:
       return 'Public key handshake failed.';
     case KeePassErrorCode.CANNOT_DECRYPT_MESSAGE:
       return 'Session encryption out of sync; reconnecting.';
     case KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED:
-      return 'KeePassXC is not responding or not running.';
+      return 'KeePassWM is not responding or not running.';
     case KeePassErrorCode.ACTION_CANCELLED_OR_DENIED:
-      return 'Action was cancelled or denied in KeePassXC.';
+      return 'Action was cancelled or denied in KeePassWM.';
     case KeePassErrorCode.ASSOCIATION_FAILED:
-      return 'Extension is not paired with this KeePassXC database.';
+      return 'Extension is not paired with this KeePassWM database.';
     case KeePassErrorCode.NO_LOGINS_FOUND:
       return 'No matching logins found.';
     case KeePassErrorCode.ACCESS_TO_ALL_ENTRIES_DENIED:
-      return 'In KeePassXC, open Settings → Browser Integration → Advanced and enable "Allow limited access to all entries in connected databases".';
+      return 'In KeePassWM, open Settings → Browser Integration → Advanced and enable "Allow limited access to all entries in connected databases".';
     case KeePassErrorCode.PASSKEYS_REQUEST_CANCELED:
       return 'Passkey request was cancelled.';
     case KeePassErrorCode.PASSKEYS_ORIGIN_NOT_ALLOWED:
     case KeePassErrorCode.PASSKEYS_DOMAIN_RPID_MISMATCH:
       return 'Passkey origin or domain mismatch.';
     default:
-      return `KeePassXC error (${code}).`;
+      return `KeePassWM error (${code}).`;
   }
 }

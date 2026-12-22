@@ -113,7 +113,7 @@ export interface ExtensionSettings {
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   theme: 'system',
-  nativeHostName: 'org.keepassxc.keepassxc_modern',
+  nativeHostName: 'io.github.wmdanor.keepasswm',
   autoWakeOnFocus: true,
   autoFillSingleMatch: false,
   showInlineIcon: true,

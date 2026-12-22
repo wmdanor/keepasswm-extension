@@ -1,9 +1,9 @@
 {
-  "name": "keepassxc-modern-firefox",
+  "name": "keepasswm-firefox",
   "version": "0.2.0",
   "private": true,
   "license": "GPL-3.0-only",
-  "description": "Modern, 1Password-inspired Firefox extension for KeePassXC with self-healing auto-wake native messaging.",
+  "description": "Modern, 1Password-inspired Firefox extension for KeePassWM with self-healing auto-wake native messaging.",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "package": "npm run build && (cd dist && zip -r ../keepassxc-modern-firefox.xpi .)"
+    "package": "npm run build && (cd dist && zip -r ../keepasswm-firefox.xpi .)"
   },
   "dependencies": {
     "preact": "^10.25.4",

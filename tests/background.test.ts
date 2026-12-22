@@ -2,7 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BgRequest, BgResponse, LoginEntry, PendingSavePrompt } from '@shared/types';
 import { MockKeePassServer } from './mock-keepassxc';
 
-const EXT_ID = 'keepassxc-modern@wmdanor.dev';
+const EXT_ID = 'keepasswm@wmdanor.dev';
 const EXT_URL = 'moz-extension://uuid/';
 const BANK = 'https://bank.example';
 const ADS = 'https://ads.example';

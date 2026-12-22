@@ -75,7 +75,7 @@ export function OptionsApp() {
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div>
           <h1 style={{ margin: 0, fontSize: '20px', letterSpacing: '-0.02em' }}>
-            KeePassXC Modern Settings
+            KeePassWM Settings
           </h1>
           <div style={{ color: 'var(--kp-text-info)', marginTop: '4px', fontSize: '12.5px' }}>
             Firefox extension · Self-healing native messaging &amp; ModernTheme UI
@@ -92,7 +92,7 @@ export function OptionsApp() {
             <div class="setting-title">Connection Status</div>
             <div class="setting-desc">
               Phase: <strong>{status?.phase ?? 'unknown'}</strong>
-              {status?.keepassxcVersion ? ` · KeePassXC ${status.keepassxcVersion}` : ''}
+              {status?.keepassxcVersion ? ` · KeePassWM ${status.keepassxcVersion}` : ''}
               {status?.latencyMs !== null && status?.latencyMs !== undefined ? ` · ${status.latencyMs}ms` : ''}
             </div>
             {status?.lastError && (
@@ -110,7 +110,7 @@ export function OptionsApp() {
           <div>
             <div class="setting-title">Native Messaging Host Name</div>
             <div class="setting-desc">
-              Default is <code class="mono">org.keepassxc.keepassxc_modern</code> (auto-falls back to{' '}
+              Default is <code class="mono">io.github.wmdanor.keepasswm</code> (auto-falls back to{' '}
               <code class="mono">org.keepassxc.keepassxc_browser</code>).
             </div>
           </div>
@@ -129,7 +129,7 @@ export function OptionsApp() {
           <div>
             <div class="setting-title">Database Pairings</div>
             <div class="setting-desc">
-              Clear stored NaCl pairing keys if you want to re-associate with KeePassXC from scratch.
+              Clear stored NaCl pairing keys if you want to re-associate with KeePassWM from scratch.
             </div>
           </div>
           <button type="button" class="btn btn-danger" disabled={saving} onClick={() => void resetPairings()}>
@@ -141,7 +141,7 @@ export function OptionsApp() {
           <div>
             <div class="setting-title">Tip: Avoid Per-Entry Approval Popups &amp; Extra Vault Syncs</div>
             <div class="setting-desc">
-              In KeePassXC, open <strong>Settings → Browser Integration → Advanced</strong> and enable{' '}
+              In KeePassWM, open <strong>Settings → Browser Integration → Advanced</strong> and enable{' '}
               <strong>"Never ask before accessing credentials"</strong> so autofill and Vault lookup never
               prompt or mutate your <code>.kdbx</code> file.
             </div>
@@ -156,7 +156,7 @@ export function OptionsApp() {
         <div class="setting-row">
           <div>
             <div class="setting-title">Theme</div>
-            <div class="setting-desc">Matches KeePassXC Modern GUI Light &amp; Dark palettes.</div>
+            <div class="setting-desc">Matches KeePassWM Light &amp; Dark palettes.</div>
           </div>
           <select
             class="select-input"
@@ -175,7 +175,7 @@ export function OptionsApp() {
           <div>
             <div class="setting-title">Auto-Wake on Input Focus</div>
             <div class="setting-desc">
-              Automatically reconnect to KeePassXC when focusing a login field if the connection dropped.
+              Automatically reconnect to KeePassWM when focusing a login field if the connection dropped.
             </div>
           </div>
           <input
@@ -188,7 +188,7 @@ export function OptionsApp() {
         <div class="setting-row">
           <div>
             <div class="setting-title">Inline Field Icon</div>
-            <div class="setting-desc">Show the KeePassXC shield button inside detected login inputs.</div>
+            <div class="setting-desc">Show the KeePassWM shield button inside detected login inputs.</div>
           </div>
           <input
             type="checkbox"
@@ -237,7 +237,7 @@ export function OptionsApp() {
           <div>
             <div class="setting-title">Passkeys (WebAuthn)</div>
             <div class="setting-desc">
-              Use KeePassXC for Passkey sign-in and registration, falling back to browser/hardware keys automatically.
+              Use KeePassWM for Passkey sign-in and registration, falling back to browser/hardware keys automatically.
             </div>
           </div>
           <input
@@ -291,13 +291,13 @@ export function OptionsApp() {
 
       {/* Desktop & Wayland Integration Guide */}
       <section class="card">
-        <div class="site-header">KeePassXC &amp; Desktop Setup</div>
+        <div class="site-header">KeePassWM &amp; Desktop Setup</div>
 
         <div class="setting-row">
           <div>
-            <div class="setting-title">Recommended KeePassXC Settings</div>
+            <div class="setting-title">Recommended KeePassWM Settings</div>
             <div class="setting-desc">
-              In <strong>KeePassXC → Settings → Browser Integration → Advanced</strong>:
+              In <strong>KeePassWM → Settings → Browser Integration → Advanced</strong>:
               <br />• Enable <strong>"Allow limited access to all entries in connected databases"</strong> to browse &amp; search the Vault tab.
               <br />• Enable <strong>"Never ask before accessing credentials"</strong> to stop per-entry approval popups and unnecessary <code>.kdbx</code> syncs.
             </div>
@@ -309,9 +309,9 @@ export function OptionsApp() {
             <div class="setting-title">KDE Plasma (Wayland / X11) — Allow Window Raise</div>
             <div class="setting-desc">
               Wayland blocks background apps from raising over Firefox. To make{' '}
-              <strong>Open in KeePassXC</strong> and <strong>Unlock</strong> pop to the front, open{' '}
+              <strong>Open in KeePassWM</strong> and <strong>Unlock</strong> pop to the front, open{' '}
               <strong>System Settings → Window Management → Window Rules → Add New…</strong>, match{' '}
-              <strong>Window class (application)</strong> containing <code>keepassxc</code>, and add{' '}
+              <strong>Window class (application)</strong> containing <code>keepasswm</code>, and add{' '}
               <strong>Focus stealing prevention → Force → None</strong>.
             </div>
           </div>
@@ -323,7 +323,7 @@ export function OptionsApp() {
             <div class="setting-desc">
               Install the <strong>Grand Theft Focus</strong> or{' '}
               <strong>Window Is Ready - Notification Remover</strong> GNOME Shell extension so
-              background activation requests raise KeePassXC immediately.
+              background activation requests raise KeePassWM immediately.
             </div>
           </div>
         </div>

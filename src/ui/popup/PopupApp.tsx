@@ -347,7 +347,7 @@ export function PopupApp() {
     try {
       const next = await rpc<ConnectionStatus>({ type: 'ASSOCIATE' });
       setStatus(next);
-      showToast('Paired with KeePassXC');
+      showToast('Paired with KeePassWM');
       if (next.phase === 'ready' && activeUrl) {
         await loadSiteEntries(activeUrl);
       }
@@ -425,7 +425,7 @@ export function PopupApp() {
               <path d="M12 12.7v3.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
             </svg>
           </div>
-          <span class="brand-title">KeePassXC</span>
+          <span class="brand-title">KeePassWM</span>
           <button
             type="button"
             class="status-pill"
@@ -442,7 +442,7 @@ export function PopupApp() {
             <button
               type="button"
               class="icon-btn"
-              title="Lock KeePassXC database"
+              title="Lock KeePassWM database"
               disabled={busyAction}
               onClick={() => void handleLock()}
             >
@@ -494,7 +494,7 @@ export function PopupApp() {
             <strong>Host:</strong> <span class="mono">{status.nativeHost}</span>
           </div>
           <div>
-            <strong>KeePassXC:</strong> {status.keepassxcVersion || '—'}
+            <strong>KeePassWM:</strong> {status.keepassxcVersion || '—'}
             {status.latencyMs !== null ? ` · ${status.latencyMs}ms` : ''}
           </div>
           {status.associationId && (
@@ -747,9 +747,9 @@ export function PopupApp() {
           </div>
         ) : phase === 'locked' ? (
           <div class="card state-card">
-            <div class="state-title">KeePassXC is Locked</div>
+            <div class="state-title">KeePassWM is Locked</div>
             <div class="state-desc">
-              Unlock your database in KeePassXC to autofill credentials, 2FA codes, and passkeys.
+              Unlock your database in KeePassWM to autofill credentials, 2FA codes, and passkeys.
             </div>
             <button
               type="button"
@@ -757,14 +757,14 @@ export function PopupApp() {
               disabled={busyAction}
               onClick={() => void handleWake(true)}
             >
-              {busyAction ? 'Waiting for KeePassXC…' : 'Unlock KeePassXC'}
+              {busyAction ? 'Waiting for KeePassWM…' : 'Unlock KeePassWM'}
             </button>
           </div>
         ) : phase === 'unassociated' ? (
           <div class="card state-card">
-            <div class="state-title">Pair with KeePassXC</div>
+            <div class="state-title">Pair with KeePassWM</div>
             <div class="state-desc">
-              KeePassXC is open and ready. Approve the connection prompt in KeePassXC to pair this
+              KeePassWM is open and ready. Approve the connection prompt in KeePassWM to pair this
               database.
             </div>
             <button
@@ -778,10 +778,10 @@ export function PopupApp() {
           </div>
         ) : phase === 'disconnected' || phase === 'error' ? (
           <div class="card state-card">
-            <div class="state-title">KeePassXC Not Reachable</div>
+            <div class="state-title">KeePassWM Not Reachable</div>
             <div class="state-desc">
               {status?.lastError ||
-                'Make sure KeePassXC is running with Browser Integration enabled and the native messaging host is installed.'}
+                'Make sure KeePassWM is running with Browser Integration enabled and the native messaging host is installed.'}
             </div>
             <div style={{ display: 'flex', gap: '8px' }}>
               <button
@@ -816,7 +816,7 @@ export function PopupApp() {
               <div class="card state-card">
                 <div class="state-title">No Matching Logins</div>
                 <div class="state-desc">
-                  No KeePassXC entries matched {activeHost || 'this page'}.
+                  No KeePassWM entries matched {activeHost || 'this page'}.
                 </div>
               </div>
             ) : (

@@ -14,7 +14,7 @@ describe('KeePassNativeClient self-healing lifecycle', () => {
       saveAssociation: async (rec) => {
         persisted[rec.hash] = rec;
       },
-      getNativeHostName: () => 'org.keepassxc.keepassxc_modern',
+      getNativeHostName: () => 'io.github.wmdanor.keepasswm',
       healthCheckIntervalMs: 0,
     });
 
@@ -66,7 +66,7 @@ describe('KeePassNativeClient self-healing lifecycle', () => {
       saveAssociation: async (rec) => {
         persisted[rec.hash] = rec;
       },
-      getNativeHostName: () => 'org.keepassxc.keepassxc_modern',
+      getNativeHostName: () => 'io.github.wmdanor.keepasswm',
       healthCheckIntervalMs: 0,
     });
 
@@ -100,7 +100,7 @@ describe('KeePassNativeClient reply validation', () => {
       connectNative: () => server.createPort(),
       loadAssociations: async () => ({}),
       saveAssociation: async () => {},
-      getNativeHostName: () => 'org.keepassxc.keepassxc_modern',
+      getNativeHostName: () => 'io.github.wmdanor.keepasswm',
       healthCheckIntervalMs: 0,
     });
     await client.associate();
