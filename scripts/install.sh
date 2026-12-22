@@ -1,21 +1,30 @@
 #!/usr/bin/env bash
+# One command to install or update the extension from a clone of the repository.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-PROXY_ARGS=()
+INSTALL_ARGS=()
+PULL=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --proxy)
-      PROXY_ARGS=(--proxy "${2:?--proxy needs a path}")
+      INSTALL_ARGS=(--proxy "${2:?--proxy needs a path}")
       shift 2
       ;;
+    --no-pull)
+      PULL=0
+      shift
+      ;;
     -h|--help)
-      echo "Usage: $0 [--proxy /path/to/keepassxc-proxy]"
+      echo "Usage: $0 [--proxy /path/to/keepassxc-proxy] [--no-pull]"
       echo ""
-      echo "Builds the Firefox extension, packages keepasswm-firefox.xpi,"
-      echo "and registers the Firefox native messaging host for KeePassWM."
+      echo "Pulls the current branch, builds the Firefox extension, connects it to"
+      echo "KeePassWM and installs it. Run it again to update."
+      echo ""
+      echo "  --proxy PATH   Use this keepassxc-proxy or KeePassWM AppImage"
+      echo "  --no-pull      Build the code as it is"
       exit 0
       ;;
     *)
@@ -27,26 +36,43 @@ done
 
 cd "$REPO_ROOT"
 
-echo "==> Installing dependencies..."
-if [[ -f package-lock.json ]]; then
-  npm ci --ignore-scripts
-else
-  npm install
+for tool in npm zip; do
+  if ! command -v "$tool" >/dev/null; then
+    echo "Error: '$tool' is needed but not installed." >&2
+    exit 1
+  fi
+done
+
+if [[ "$PULL" -eq 1 ]]; then
+  echo "==> Getting the latest version..."
+  if ! git pull --ff-only; then
+    echo "Error: could not update this clone, so nothing was installed." >&2
+    echo "  If this branch was already merged, run: git -C '$REPO_ROOT' switch main" >&2
+    echo "  To install the code as it is, add --no-pull." >&2
+    exit 1
+  fi
+  # The pull may have changed this script, so continue with the new one
+  exec "$SCRIPT_DIR/install.sh" --no-pull ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
 fi
 
-echo "==> Building & packaging Firefox extension..."
+echo "==> Building the extension..."
+npm ci --ignore-scripts --no-audit --no-fund
 npm run package
 
+if "$SCRIPT_DIR/install-unsigned.sh" --check 2>/dev/null; then
+  echo "==> Installing in Firefox..."
+  exec "$SCRIPT_DIR/install-unsigned.sh" --xpi "$REPO_ROOT/keepasswm-firefox.xpi" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
+fi
+
 echo "==> Registering Firefox native messaging host..."
-"$SCRIPT_DIR/install-native-host.sh" ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"}
+"$SCRIPT_DIR/install-native-host.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
 
 echo ""
-echo "Build & native host registration complete!"
-echo "  Unpacked manifest: $REPO_ROOT/dist/manifest.json"
-echo "  Packaged XPI:      $REPO_ROOT/keepasswm-firefox.xpi"
+echo "The extension is built, but this Firefox cannot keep an unsigned one by itself:"
+"$SCRIPT_DIR/install-unsigned.sh" --check || true
 echo ""
-echo "Next step — install in Firefox:"
-echo "  • Temporary (any Firefox): about:debugging#/runtime/this-firefox -> Load Temporary Add-on -> dist/manifest.json"
+echo "Install it by hand:"
+echo "  • Temporary (any Firefox): about:debugging#/runtime/this-firefox -> Load Temporary Add-on -> $REPO_ROOT/dist/manifest.json"
 echo "  • Persistent (Firefox Dev Edition / Nightly / LibreWolf / Waterfox):"
 echo "      1. Set xpinstall.signatures.required = false in about:config"
-echo "      2. Open about:addons -> gear icon -> Install Add-on From File... -> keepasswm-firefox.xpi"
+echo "      2. Open about:addons -> gear icon -> Install Add-on From File... -> $REPO_ROOT/keepasswm-firefox.xpi"

@@ -76,6 +76,7 @@ jobs:
         run: |
           bash -n scripts/install-native-host.sh
           bash -n scripts/install.sh
+          bash -n scripts/install-unsigned.sh
 
       - name: Package XPI artifact
         run: npm run package

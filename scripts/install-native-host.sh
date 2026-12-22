@@ -42,9 +42,23 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   exit 0
 fi
 
+# The newest KeePassWM AppImage in the usual folders. The AppImage also acts as the proxy.
+newest_appimage() {
+  local file newest=""
+  shopt -s nullglob nocaseglob
+  for file in "$HOME"/{Programs/AppImages,Programs,Applications,AppImages,Downloads}/keepasswm*.appimage; do
+    if [[ -x "$file" && ( -z "$newest" || "$file" -nt "$newest" ) ]]; then
+      newest="$file"
+    fi
+  done
+  shopt -u nullglob nocaseglob
+  printf '%s' "$newest"
+}
+
 if [[ -z "$PROXY_PATH" ]]; then
   for candidate in \
     "$HOME/.local/opt/keepasswm/bin/keepassxc-proxy" \
+    "$(newest_appimage)" \
     "$HOME/.local/opt/keepassxc-modern/bin/keepassxc-proxy" \
     "$(command -v keepassxc-proxy 2>/dev/null || true)" \
     "/usr/bin/keepassxc-proxy" \

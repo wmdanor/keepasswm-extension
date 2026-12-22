@@ -43,18 +43,35 @@ Every release (and every post-merge build on `main` via the rolling **Nightly** 
 3. Install the `.xpi` in Firefox:
    - **Firefox Developer Edition / Nightly / LibreWolf / Waterfox (persistent install)**:
      Set `xpinstall.signatures.required = false` in `about:config`, then open `about:addons` → gear icon → **Install Add-on From File…** → select the `.xpi`.
+   - **Firefox from Fedora's own packages (persistent install)**:
+     Download `install-unsigned.sh` into the same folder, then run it as your normal user:
+     ```bash
+     bash install-unsigned.sh --xpi keepasswm-firefox-*.xpi
+     ```
+     It also does step 2 if needed; add `--proxy /path/to/keepassxc-proxy` for a custom build. See [Unsigned install on Linux](#unsigned-install-on-linux).
    - **Standard Firefox Release (temporary load)**:
      Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select the `.xpi` (or `dist/manifest.json` when building from source).
 
-### Option 2: One-Command Build & Setup from Source
+### Option 2: One Command from a Clone
 ```bash
 git clone https://github.com/wmdanor/keepassxc-firefox-extension.git
-cd keepassxc-firefox-extension
-./scripts/install.sh
+keepassxc-firefox-extension/scripts/install.sh
 ```
-*(Pass `--proxy /path/to/keepassxc-proxy` if your `keepassxc-proxy` is in a custom location.)*
+Run the same script again to update. It pulls the current branch, builds the extension (needs Node.js with npm), finds KeePassWM and installs the extension, so it also works as an alias:
+```bash
+alias keepasswm-firefox='/path/to/keepassxc-firefox-extension/scripts/install.sh'
+```
+In Fedora's Firefox the extension stays installed. In other builds the script ends with the steps to load it by hand. It finds KeePassWM in the usual places, including AppImages in `~/Programs/AppImages`, `~/Applications` and `~/Downloads`. Pass `--proxy /path/to/keepassxc-proxy` for anything else.
 
 Ensure **Enable browser integration** is enabled in KeePassWM's settings.
+
+### Unsigned install on Linux
+`install-unsigned.sh` copies the `.xpi` into `/usr/share/mozilla/extensions`, where Firefox does not require a signature. Only root can write there, and it leaves signature checks on for everything else.
+
+- **Works with** Firefox builds that allow system-wide extensions, such as Fedora's `firefox` package. The script checks this first and stops if yours does not. Mozilla's own release build, Flatpak and image-based systems with a read-only `/usr` are not supported.
+- **Applies to** every user and Firefox profile on the computer.
+- **Update:** run the script again with the newer `.xpi`, then restart Firefox. This build does not update itself.
+- **Remove:** run `install-unsigned.sh --uninstall`, then restart Firefox. Do this before installing a signed version.
 
 ## Recommended KeePassWM Settings
 
