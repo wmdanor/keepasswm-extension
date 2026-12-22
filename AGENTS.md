@@ -1,0 +1,55 @@
+# Agent Development Guide
+
+A Firefox Manifest V3 extension for KeePassXC, written in TypeScript with Preact. It handles passwords, so security comes first. These rules apply to every AI agent and contributor.
+
+## Use Built-In and Proven Code First
+
+If a problem is already solved by the language's standard library, the platform, or a well-reviewed library already in this repository, **use that. Do not write your own version.** That code has been reviewed and attacked by far more people than ours ever will be. This applies to every change, including tests, scripts, and small helpers, and matters most for anything that touches untrusted input or secrets.
+
+Choose in this order:
+1. The standard library or the platform.
+2. What this repository already depends on: `preact` and `tweetnacl`.
+3. A new dependency, only when 1 and 2 cannot do the job and writing it by hand would be risky. It must be widely used, actively maintained, and license-compatible. Justify it in the PR description. Do not add a dependency for something a few clear lines can do.
+4. Hand-written code, only when none of the above fits. Say why in the PR description and cover edge cases and malformed input with tests.
+
+**Never hand-write these:**
+
+| Need | Use |
+| :--- | :--- |
+| URLs, hosts, origins, query strings | `URL`, `URL.origin`, `URLSearchParams` |
+| Encryption for the KeePassXC protocol | `tweetnacl` (the protocol needs NaCl `box`, which Web Crypto does not offer) |
+| Other cryptography and hashes | Web Crypto (`crypto.subtle`) |
+| Random values for secrets, tokens, or IDs | `crypto.getRandomValues()`, `crypto.randomUUID()`, never `Math.random()` |
+| Text encoding, Base64 | `TextEncoder` / `TextDecoder`, `btoa` / `atob` |
+| JSON, HTML | `JSON.parse` / `JSON.stringify`, `DOMParser`, Preact rendering or `textContent`, never `innerHTML` with outside data |
+| Extension APIs | `browser.*` instead of page-level workarounds |
+
+- Do not take structured formats apart with `split`, `indexOf`, `substring`, or a regex when a parser exists. Reject what the parser rejects instead of falling back to string handling.
+- Check that a built-in exists in the `strict_min_version` set in `manifest.json` before using it.
+- When you touch code that breaks this rule, replace the hand-written part if it is in scope. Otherwise mention it in the PR description.
+- When reviewing or auditing, treat a hand-written version of any of the above as a finding.
+
+---
+
+## Quick Commands
+
+| Task | Command |
+| :--- | :--- |
+| Install dependencies | `npm ci --ignore-scripts` |
+| Type check | `npm run typecheck` |
+| Run tests | `npm test` |
+| Build into `dist/` | `npm run build` |
+
+---
+
+## Security Model
+
+Read [Security model](README.md#security-model) in the README before changing `src/background/`, `src/content/`, or `src/protocol/`, and keep its guarantees intact. Do not publish details of an unfixed vulnerability in an issue, PR, or commit message. Report it privately to the maintainer.
+
+---
+
+## Definition of Done
+
+- [ ] Nothing hand-written duplicates a built-in or already-used library (see [Use Built-In and Proven Code First](#use-built-in-and-proven-code-first)); any exception or new dependency is justified in the PR description.
+- [ ] Changes are on a branch with a PR into `main`.
+- [ ] `npm run typecheck`, `npm test`, and `npm run build` pass, with matching tests for any logic change.
