@@ -45,19 +45,14 @@ const ANTI_USERNAME_HINTS =
 
 const MIN_EFFECTIVE_OPACITY = 0.85;
 
-function filterOpacity(filter: string | undefined): number {
-  let opacity = 1;
-  for (const [, value, unit] of (filter ?? '').matchAll(/opacity\(\s*([\d.]+)(%?)\s*\)/g)) {
-    opacity *= Number(value) / (unit ? 100 : 1);
-  }
-  return opacity;
-}
-
-/** Whether this element on its own is painted opaquely enough to be seen. */
-export function isElementOpaque(el: HTMLElement): boolean {
+/**
+ * Whether this element on its own is painted as is. Any filter counts as hidden, because many of
+ * them can make content invisible and only the browser can tell what one ends up looking like.
+ */
+export function isElementUnaltered(el: HTMLElement): boolean {
   const style = window.getComputedStyle(el);
   const opacity = style.opacity === '' ? 1 : Number(style.opacity);
-  return opacity * filterOpacity(style.filter) >= MIN_EFFECTIVE_OPACITY;
+  return opacity >= MIN_EFFECTIVE_OPACITY && (!style.filter || style.filter === 'none');
 }
 
 export function isElementVisible(el: HTMLElement): boolean {
@@ -84,7 +79,8 @@ export function isElementVisible(el: HTMLElement): boolean {
         effectiveOpacity *= op;
       }
     }
-    effectiveOpacity *= filterOpacity(style.filter);
+    // Shadows and similar filters are common around login forms, so only refuse the fading one
+    if (style.filter?.includes('opacity(')) return false;
     if (effectiveOpacity < MIN_EFFECTIVE_OPACITY) return false;
 
     const clipPath = (style.clipPath || '').replace(/\s+/g, '');

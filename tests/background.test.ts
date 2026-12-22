@@ -30,9 +30,9 @@ function fakeBrowser() {
       connectNative: () => server.createPort(),
       sendMessage: async () => {},
       onMessage: { addListener: (cb: typeof onMessage) => (onMessage = cb) },
-      onSuspend: event(),
     },
     storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+    alarms: { onAlarm: event() },
     tabs: {
       query: async () => [],
       get: async () => ({ id: TAB, url: tabUrl }),
@@ -113,6 +113,16 @@ describe('background request handling', () => {
     const sandboxed = page(`${BANK}/user-content`, 4, 'null');
     expect((await send({ type: 'GET_LOGINS', url: sandboxed.url }, sandboxed)).ok).toBe(false);
     expect(server.received).toHaveLength(0);
+  });
+
+  it('sends KeePassXC the URLs it checked, not the text it was given', async () => {
+    const tricky = 'https://bank.example\\@ads.example/';
+    await send({ type: 'GET_LOGINS', url: tricky, submitUrl: tricky }, page(`${BANK}/`));
+    const normalized = `${BANK}/@ads.example/`;
+    expect(server.received.at(-1)).toMatchObject({ url: normalized, submitUrl: normalized });
+
+    await send({ type: 'GET_LOGINS', url: BANK, submitUrl: 'javascript:void 0' }, page(`${BANK}/`));
+    expect(server.received.at(-1)).not.toHaveProperty('submitUrl');
   });
 
   it('gives a page 2FA codes only for entries it was given', async () => {

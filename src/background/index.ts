@@ -18,6 +18,7 @@ import {
   isExtensionPage,
   isHttpUrl,
   lookupUrlFor,
+  normalizeHttpUrl,
   originOf,
   senderOrigin,
   toSavePrompt,
@@ -25,7 +26,7 @@ import {
   type Sender,
 } from './access';
 import { updateBadgeForTab } from './badge';
-import { clearCopiedSecret, scheduleClipboardClear } from './clipboard';
+import { CLIPBOARD_ALARM, clearCopiedSecret, scheduleClipboardClear } from './clipboard';
 import {
   clearAssociations,
   loadAssociations,
@@ -120,6 +121,7 @@ async function handleCaptureSubmittedLogin(
   if (tabId === undefined || !currentSettings.showSavePrompt) return null;
   if (!req.password) return null;
   const url = lookupUrlFor(sender, req.url);
+  const submitUrl = normalizeHttpUrl(req.submitUrl);
   const origin = senderOrigin(sender);
   const frameId = sender.frameId ?? 0;
 
@@ -132,7 +134,7 @@ async function handleCaptureSubmittedLogin(
 
   if (client.getStatus().phase === 'ready') {
     try {
-      const existing = await client.getLogins(url, req.submitUrl);
+      const existing = await client.getLogins(url, submitUrl);
       const exactMatch = existing.find(
         (e) =>
           e.login.toLowerCase() === req.login.toLowerCase() &&
@@ -161,7 +163,7 @@ async function handleCaptureSubmittedLogin(
     tabId,
     frameId,
     url: urlForStorage(url),
-    submitUrl: isHttpUrl(req.submitUrl) ? urlForStorage(req.submitUrl) : urlForStorage(url),
+    submitUrl: urlForStorage(submitUrl ?? url),
     origin,
     login: req.login,
     password: req.password,
@@ -292,7 +294,7 @@ async function handleRequest(
 
       case 'GET_LOGINS': {
         const url = fromExtensionPage ? req.url : lookupUrlFor(sender, req.url);
-        const entries = await client.getLogins(url, req.submitUrl, {
+        const entries = await client.getLogins(url, normalizeHttpUrl(req.submitUrl), {
           triggerUnlock: req.triggerUnlock,
         });
         const tabId = sender.tab?.id;
@@ -531,7 +533,10 @@ browser.commands.onCommand.addListener((command) => {
   });
 });
 
-browser.runtime.onSuspend.addListener(() => void clearCopiedSecret());
+// Fires even if Firefox has stopped this background script in the meantime
+browser.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === CLIPBOARD_ALARM) void clearCopiedSecret();
+});
 
 async function bootstrap(): Promise<void> {
   currentSettings = await loadSettings();

@@ -7,7 +7,7 @@ import type {
   LoginEntry,
   PendingSavePrompt,
 } from '@shared/types';
-import { isElementOpaque, type DetectedField } from './form-detector';
+import { isElementUnaltered, type DetectedField } from './form-detector';
 import { OVERLAY_CSS } from './overlay-styles';
 
 export interface OverlayState {
@@ -354,7 +354,7 @@ function OverlayApp({
             <label class="kp-field-label">
               Password
               {editPassword === null ? (
-                <div class="kp-item-sub">Hidden, because it was typed on another site.</div>
+                <div class="kp-item-sub">Hidden, because it was typed on another page address.</div>
               ) : (
                 <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
                   <input
@@ -443,15 +443,35 @@ const HOST_STYLE: Readonly<Record<string, string>> = {
   transition: 'none',
 };
 
-/** Finds page popovers that let clicks fall through, the way to paint over a top-layer element. */
-function hasClickThroughLayer(host: HTMLElement): boolean {
-  try {
-    return Array.from(document.querySelectorAll<HTMLElement>(':popover-open')).some(
-      (el) => el !== host && window.getComputedStyle(el).pointerEvents === 'none',
-    );
-  } catch {
-    return false; // No Popover API, so no top layer to abuse this way
+/** Every shadow root under `root`, including closed ones, which only extensions can open. */
+function* shadowRootsUnder(root: Document | ShadowRoot): Generator<ShadowRoot> {
+  for (const el of root.querySelectorAll('*')) {
+    const shadow =
+      (el as Element & { openOrClosedShadowRoot?: ShadowRoot | null }).openOrClosedShadowRoot ??
+      el.shadowRoot;
+    if (shadow) {
+      yield shadow;
+      yield* shadowRootsUnder(shadow);
+    }
   }
+}
+
+/**
+ * Whether the page has something of its own in the top layer, where it may be painted over ours
+ * while letting clicks through. The browser does not say what is on top, so any of it counts.
+ */
+function pageUsesTopLayer(host: HTMLElement): boolean {
+  if (document.fullscreenElement && document.fullscreenElement !== document.documentElement) {
+    return true;
+  }
+  if (typeof host.showPopover !== 'function') return false;
+  const hasOpenPopover = (root: Document | ShadowRoot) =>
+    Array.from(root.querySelectorAll(':popover-open')).some((el) => el !== host);
+  if (hasOpenPopover(document)) return true;
+  for (const shadow of shadowRootsUnder(document)) {
+    if (hasOpenPopover(shadow)) return true;
+  }
+  return false;
 }
 
 function applyHostStyle(host: HTMLElement): void {
@@ -550,8 +570,8 @@ export class ShadowOverlayHost {
         return false;
       }
     }
-    if (!isElementOpaque(document.documentElement)) return false;
-    return !hasClickThroughLayer(host);
+    if (!isElementUnaltered(document.documentElement)) return false;
+    return !pageUsesTopLayer(host);
   }
 
   getHostElement(): HTMLElement | null {

@@ -320,7 +320,11 @@ const callbacks: OverlayCallbacks = {
 
   onSavePending: (login, password) => {
     const pending = state.pendingSave;
-    if (!pending || !isDeliberate(saveCardShownAt)) return;
+    if (!pending || Date.now() - saveCardShownAt < MIN_REACTION_MS) return;
+    if (!overlay.isPresentedToUser()) {
+      setState({ saveError: 'This page may be covering this prompt. Close its pop-ups and try again.' });
+      return;
+    }
     setState({ savingPending: true, saveError: null });
     void sendBg({
       type: 'SAVE_PENDING',
