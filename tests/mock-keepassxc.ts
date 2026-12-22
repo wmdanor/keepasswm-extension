@@ -27,6 +27,7 @@ export class MockKeePassServer {
   readonly replies: Record<string, Record<string, unknown>> = {};
   /** Actions that never get an answer. */
   readonly silent = new Set<string>();
+  private readonly silentNonces = new Map<string, string>();
 
   createPort(): NativePortLike {
     this.msgListeners = [];
@@ -76,6 +77,11 @@ export class MockKeePassServer {
     this.emitPush({ action, message: encrypted, nonce: respNonceB64 });
   }
 
+  /** Answers the last request that `silent` left open. */
+  answerSilent(action: string, body: Record<string, unknown>): void {
+    this.replyEncrypted(action, this.silentNonces.get(action)!, body);
+  }
+
   private handleIncoming(msg: Record<string, unknown>): void {
     const action = String(msg.action ?? '');
     const nonce = String(msg.nonce ?? '');
@@ -100,7 +106,10 @@ export class MockKeePassServer {
     );
 
     this.received.push(decoded);
-    if (this.silent.has(action)) return;
+    if (this.silent.has(action)) {
+      this.silentNonces.set(action, nonce);
+      return;
+    }
     if (this.replies[action]) {
       this.replyEncrypted(action, nonce, this.replies[action]);
       return;
