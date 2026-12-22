@@ -607,6 +607,7 @@ export class KeePassNativeClient {
     payload: Record<string, unknown>,
     options?: { timeoutMs?: number; triggerUnlock?: boolean; retryAfterTimeout?: boolean },
   ): Promise<Record<string, unknown>> {
+    const port = this.port;
     try {
       return await this.sendEncrypted(action, payload, options);
     } catch (err) {
@@ -617,7 +618,8 @@ export class KeePassNativeClient {
           (err.code === KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED &&
             options?.retryAfterTimeout !== false))
       ) {
-        const recovered = await this.wake({ forceReconnect: true });
+        // Another failed request may already be reconnecting; starting over would cut that off
+        const recovered = await this.wake({ forceReconnect: this.port === port });
         if (recovered.phase === 'ready') {
           return this.sendEncrypted(action, payload, options);
         }
