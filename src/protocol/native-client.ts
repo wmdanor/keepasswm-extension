@@ -9,7 +9,7 @@ import {
   toBase64,
   type KeyPairB64,
 } from './crypto';
-import { KeePassErrorCode, KeePassProtocolError } from './errors';
+import { KeePassErrorCode, KeePassProtocolError, KeePassTimeoutError } from './errors';
 import type {
   AssociationRecord,
   ConnectionPhase,
@@ -67,6 +67,8 @@ export class KeePassNativeClient {
   private serverPublicKey: Uint8Array | null = null;
   private pending = new Map<string, PendingRequest>();
   private wakeInFlight: Promise<ConnectionStatus> | null = null;
+  private requestQueue: Promise<unknown> = Promise.resolve();
+  private loginLookups = new Map<string, Promise<LoginEntry[]>>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private healthTimer: ReturnType<typeof setInterval> | null = null;
   private associations: Record<string, AssociationRecord> = {};
@@ -228,6 +230,17 @@ export class KeePassNativeClient {
       );
     }
 
+    // The page load and the focused field both ask, and each lookup can show an access prompt
+    const lookupKey = JSON.stringify([url, submitUrl ?? '']);
+    let lookup = this.loginLookups.get(lookupKey);
+    if (!lookup) {
+      lookup = this.lookUpLogins(url, submitUrl).finally(() => this.loginLookups.delete(lookupKey));
+      this.loginLookups.set(lookupKey, lookup);
+    }
+    return lookup;
+  }
+
+  private async lookUpLogins(url: string, submitUrl?: string): Promise<LoginEntry[]> {
     const keys = Object.values(this.associations).map((a) => ({ id: a.id, key: a.idKey }));
     const payload: Record<string, unknown> = {
       action: 'get-logins',
@@ -237,7 +250,11 @@ export class KeePassNativeClient {
     if (submitUrl) payload.submitUrl = submitUrl;
 
     try {
-      const res = await this.sendEncryptedWithAutoHeal('get-logins', payload);
+      const res = await this.sendEncryptedWithAutoHeal('get-logins', payload, {
+        timeoutMs: INTERACTIVE_TIMEOUT_MS,
+        retryAfterTimeout: false,
+        retryAfterDisconnect: true,
+      });
       const rawEntries = Array.isArray(res.entries) ? res.entries : [];
       return rawEntries as LoginEntry[];
     } catch (err) {
@@ -605,8 +622,17 @@ export class KeePassNativeClient {
   private async sendEncryptedWithAutoHeal(
     action: string,
     payload: Record<string, unknown>,
-    options?: { timeoutMs?: number; triggerUnlock?: boolean; retryAfterTimeout?: boolean },
+    options?: {
+      timeoutMs?: number;
+      triggerUnlock?: boolean;
+      retryAfterTimeout?: boolean;
+      /** Defaults to `retryAfterTimeout`. */
+      retryAfterDisconnect?: boolean;
+    },
   ): Promise<Record<string, unknown>> {
+    const port = this.port;
+    const retryAfterTimeout = options?.retryAfterTimeout ?? true;
+    const retryAfterDisconnect = options?.retryAfterDisconnect ?? retryAfterTimeout;
     try {
       return await this.sendEncrypted(action, payload, options);
     } catch (err) {
@@ -615,9 +641,10 @@ export class KeePassNativeClient {
         (err.code === KeePassErrorCode.CANNOT_DECRYPT_MESSAGE ||
           err.code === KeePassErrorCode.KEY_CHANGE_FAILED ||
           (err.code === KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED &&
-            options?.retryAfterTimeout !== false))
+            (err instanceof KeePassTimeoutError ? retryAfterTimeout : retryAfterDisconnect)))
       ) {
-        const recovered = await this.wake({ forceReconnect: true });
+        // Another failed request may already be reconnecting; starting over would cut that off
+        const recovered = await this.wake({ forceReconnect: this.port === port });
         if (recovered.phase === 'ready') {
           return this.sendEncrypted(action, payload, options);
         }
@@ -626,7 +653,21 @@ export class KeePassNativeClient {
     }
   }
 
-  private async sendEncrypted(
+  /**
+   * Sends one request at a time. While KeePassWM shows a prompt it leaves later requests unread, and they would
+   * time out and drop the connection.
+   */
+  private sendEncrypted(
+    action: string,
+    payload: Record<string, unknown>,
+    options?: { timeoutMs?: number; triggerUnlock?: boolean },
+  ): Promise<Record<string, unknown>> {
+    const run = this.requestQueue.then(() => this.sendEncryptedNow(action, payload, options));
+    this.requestQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async sendEncryptedNow(
     action: string,
     payload: Record<string, unknown>,
     options?: { timeoutMs?: number; triggerUnlock?: boolean },
@@ -695,13 +736,7 @@ export class KeePassNativeClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key);
-        reject(
-          new KeePassProtocolError(
-            action,
-            KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED,
-            `Timed out waiting for KeePassWM (${action}).`,
-          ),
-        );
+        reject(new KeePassTimeoutError(action));
       }, timeoutMs);
 
       this.pending.set(key, {

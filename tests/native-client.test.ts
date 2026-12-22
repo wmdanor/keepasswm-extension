@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { KeePassNativeClient } from '@protocol/native-client';
 import type { AssociationRecord } from '@shared/types';
 import { MockKeePassServer } from './mock-keepassxc';
@@ -144,5 +144,88 @@ describe('KeePassNativeClient reply validation', () => {
       code: 22,
     });
     client.dispose();
+  });
+
+  it('asks once when a page looks up the same logins twice', async () => {
+    const { server, client } = await connect();
+    const [first, second] = await Promise.all([
+      client.getLogins('https://github.com/login'),
+      client.getLogins('https://github.com/login'),
+    ]);
+    expect(first).toHaveLength(1);
+    expect(second).toEqual(first);
+    expect(server.received.filter((m) => m.action === 'get-logins')).toHaveLength(1);
+
+    await client.getLogins('https://github.com/login');
+    expect(server.received.filter((m) => m.action === 'get-logins')).toHaveLength(2);
+    client.dispose();
+  });
+
+  it('waits for an open access prompt before it sends the next request', async () => {
+    const { server, client } = await connect();
+    vi.useFakeTimers();
+    try {
+      server.silent.add('get-logins');
+      const lookup = client.getLogins('https://github.com/login');
+      const totp = client.getTotp('11111111-1111-1111-1111-111111111111');
+      await vi.advanceTimersByTimeAsync(30_000); // the user takes their time
+      expect(client.getStatus().phase).toBe('ready');
+      expect(server.received.map((m) => m.action)).not.toContain('get-totp');
+
+      server.answerSilent('get-logins', { entries: server.logins });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await lookup).toHaveLength(1);
+      expect(await totp).toBe('123456');
+    } finally {
+      vi.useRealTimers();
+      client.dispose();
+    }
+  });
+
+  it('keeps sending requests after one fails', async () => {
+    const { server, client } = await connect();
+    server.replies['set-login'] = { error: 'error' };
+    const login = { url: 'https://example.com/', login: 'alice', password: 'pw' };
+    const save = client.setLogin(login).catch((err: Error) => err);
+    const lookup = client.getLogins('https://github.com/login');
+    expect(await save).toBeInstanceOf(Error);
+    expect(await lookup).toHaveLength(1);
+    client.dispose();
+  });
+
+  it('looks up logins again after a dropped connection, but not after an unanswered prompt', async () => {
+    const server = new MockKeePassServer();
+    const persisted: Record<string, AssociationRecord> = {};
+    const client = new KeePassNativeClient({
+      connectNative: () => server.createPort(),
+      loadAssociations: async () => ({ ...persisted }),
+      saveAssociation: async (rec) => {
+        persisted[rec.hash] = rec;
+      },
+      getNativeHostName: () => 'io.github.wmdanor.keepasswm',
+      healthCheckIntervalMs: 0,
+    });
+    await client.associate();
+    const lookups = () => server.received.filter((m) => m.action === 'get-logins').length;
+
+    server.silent.add('get-logins');
+    const dropped = client.getLogins('https://github.com/login');
+    await vi.waitFor(() => expect(lookups()).toBe(1));
+    server.silent.clear();
+    server.simulateCrash();
+    expect(await dropped).toHaveLength(1);
+    expect(lookups()).toBe(2);
+
+    vi.useFakeTimers();
+    try {
+      server.silent.add('get-logins');
+      const unanswered = client.getLogins('https://github.com/login').catch((err: Error) => err);
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(await unanswered).toBeInstanceOf(Error);
+      expect(lookups()).toBe(3);
+    } finally {
+      vi.useRealTimers();
+      client.dispose();
+    }
   });
 });

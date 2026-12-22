@@ -93,7 +93,9 @@ export function PopupApp() {
   const [entries, setEntries] = useState<LoginEntry[]>([]);
   const [vaultEntries, setVaultEntries] = useState<VaultEntrySummary[]>([]);
   const [vaultError, setVaultError] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [siteLoading, setSiteLoading] = useState<boolean>(true);
+  const [siteError, setSiteError] = useState<string | null>(null);
+  const [vaultLoading, setVaultLoading] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<boolean>(false);
   const [query, setQuery] = useState<string>('');
   const [showDiag, setShowDiag] = useState<boolean>(false);
@@ -122,6 +124,9 @@ export function PopupApp() {
   );
 
   const searchRef = useRef<HTMLInputElement | null>(null);
+  /** The active page, for the message listener, which only sees the state of the first render. */
+  const siteUrlRef = useRef<string>('');
+  const siteRequestRef = useRef<number>(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showToast = (msg: string) => {
@@ -142,26 +147,40 @@ export function PopupApp() {
     }
   };
 
-  const loadSiteEntries = async (url: string) => {
-    if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
+  const loadSiteEntries = async () => {
+    const url = siteUrlRef.current;
+    const request = ++siteRequestRef.current;
+    setSiteError(null);
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
       setEntries([]);
-      setLoading(false);
+      setSiteLoading(false);
       return;
     }
-    setLoading(true);
+    setSiteLoading(true);
+    let list: LoginEntry[] = [];
+    let error: string | null = null;
     try {
-      const list = await rpc<LoginEntry[]>({ type: 'GET_LOGINS', url });
-      setEntries(list);
-    } catch {
-      setEntries([]);
-    } finally {
-      setLoading(false);
+      list = await rpc<LoginEntry[]>({ type: 'GET_LOGINS', url });
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
     }
+    // A reconnect or a lock in the meantime makes this answer out of date
+    if (request !== siteRequestRef.current) return;
+    setEntries(list);
+    setSiteError(error);
+    setSiteLoading(false);
+  };
+
+  const forgetSiteEntries = () => {
+    siteRequestRef.current++;
+    setEntries([]);
+    setSiteError(null);
+    setSiteLoading(false);
   };
 
   const loadAllVaultEntries = async () => {
     setVaultError(null);
-    setLoading(true);
+    setVaultLoading(true);
     try {
       const list = await rpc<VaultEntrySummary[]>({ type: 'GET_ALL_ENTRIES' });
       setVaultEntries(list);
@@ -169,7 +188,7 @@ export function PopupApp() {
       setVaultEntries([]);
       setVaultError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      setVaultLoading(false);
     }
   };
 
@@ -190,6 +209,7 @@ export function PopupApp() {
         setStatus(st);
 
         const url = tabs[0]?.url ?? '';
+        siteUrlRef.current = url;
         setActiveUrl(url);
         setActiveTabId(tabs[0]?.id ?? null);
         try {
@@ -203,17 +223,17 @@ export function PopupApp() {
           const woken = await rpc<ConnectionStatus>({ type: 'WAKE', triggerUnlock: false });
           setStatus(woken);
           if (woken.phase === 'ready') {
-            await loadSiteEntries(url);
+            await loadSiteEntries();
           } else {
-            setLoading(false);
+            setSiteLoading(false);
           }
         } else if (st.phase === 'ready') {
-          await loadSiteEntries(url);
+          await loadSiteEntries();
         } else {
-          setLoading(false);
+          setSiteLoading(false);
         }
       } catch {
-        setLoading(false);
+        setSiteLoading(false);
       }
     })();
 
@@ -222,11 +242,11 @@ export function PopupApp() {
       const ev = msg as BroadcastEvent;
       if (ev.type === 'STATUS_CHANGED') {
         setStatus(ev.status);
-        if (ev.status.phase === 'ready' && activeUrl) {
-          void loadSiteEntries(activeUrl);
+        if (ev.status.phase === 'ready' && siteUrlRef.current) {
+          void loadSiteEntries();
         }
         if (['locked', 'unassociated', 'disconnected', 'error'].includes(ev.status.phase)) {
-          setEntries([]);
+          forgetSiteEntries();
           setVaultEntries([]);
           setTotpCache({});
           setSelectedTarget(null);
@@ -323,7 +343,7 @@ export function PopupApp() {
       const next = await rpc<ConnectionStatus>({ type: 'WAKE', triggerUnlock });
       setStatus(next);
       if (next.phase === 'ready' && activeUrl) {
-        await loadSiteEntries(activeUrl);
+        await loadSiteEntries();
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Wake failed');
@@ -339,7 +359,7 @@ export function PopupApp() {
       setStatus(next);
       showToast('Paired with KeePassWM');
       if (next.phase === 'ready' && activeUrl) {
-        await loadSiteEntries(activeUrl);
+        await loadSiteEntries();
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Pairing failed');
@@ -353,7 +373,7 @@ export function PopupApp() {
     try {
       const next = await rpc<ConnectionStatus>({ type: 'LOCK_DATABASE' });
       setStatus(next);
-      setEntries([]);
+      forgetSiteEntries();
       setVaultEntries([]);
       showToast('Database locked');
     } finally {
@@ -798,9 +818,17 @@ export function PopupApp() {
               <span>{filteredEntries.length} matched</span>
             </div>
 
-            {loading ? (
+            {siteLoading || phase === 'connecting' || phase === 'handshaking' ? (
               <div class="card state-card">
                 <div class="state-desc">Loading matching logins…</div>
+              </div>
+            ) : siteError ? (
+              <div class="card state-card">
+                <div class="state-title">Could Not Load Logins</div>
+                <div class="state-desc">{siteError}</div>
+                <button type="button" class="btn" onClick={() => void loadSiteEntries()}>
+                  Retry
+                </button>
               </div>
             ) : filteredEntries.length === 0 ? (
               <div class="card state-card">
@@ -918,7 +946,7 @@ export function PopupApp() {
                   Retry
                 </button>
               </div>
-            ) : loading ? (
+            ) : vaultLoading ? (
               <div class="card state-card">
                 <div class="state-desc">Loading vault items…</div>
               </div>
