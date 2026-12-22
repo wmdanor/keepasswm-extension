@@ -19,15 +19,13 @@ it('reconnects once when several requests lose the connection together', async (
   await client.associate();
   connectNative.mockClear();
 
-  server.silent.add('get-logins');
-  const requests = ['https://github.com/login', 'https://github.com/', 'https://gist.github.com/'].map(
-    (url) => client.getLogins(url),
-  );
-  await vi.waitFor(() => expect(server.received.at(-1)?.action).toBe('get-logins'));
+  server.silent.add('get-totp');
+  const requests = ['u1', 'u2', 'u3'].map((uuid) => client.getTotp(uuid));
+  await vi.waitFor(() => expect(server.received.at(-1)?.action).toBe('get-totp'));
 
   server.silent.clear();
   server.simulateCrash();
-  for (const entries of await Promise.all(requests)) expect(entries).toHaveLength(1);
+  expect(await Promise.all(requests)).toEqual(['123456', '123456', '123456']);
   expect(connectNative).toHaveBeenCalledTimes(1);
   client.dispose();
 });
