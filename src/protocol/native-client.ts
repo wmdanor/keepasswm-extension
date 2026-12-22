@@ -9,7 +9,7 @@ import {
   toBase64,
   type KeyPairB64,
 } from './crypto';
-import { KeePassErrorCode, KeePassProtocolError } from './errors';
+import { KeePassErrorCode, KeePassProtocolError, KeePassTimeoutError } from './errors';
 import type {
   AssociationRecord,
   ConnectionPhase,
@@ -253,6 +253,7 @@ export class KeePassNativeClient {
       const res = await this.sendEncryptedWithAutoHeal('get-logins', payload, {
         timeoutMs: INTERACTIVE_TIMEOUT_MS,
         retryAfterTimeout: false,
+        retryAfterDisconnect: true,
       });
       const rawEntries = Array.isArray(res.entries) ? res.entries : [];
       return rawEntries as LoginEntry[];
@@ -621,9 +622,17 @@ export class KeePassNativeClient {
   private async sendEncryptedWithAutoHeal(
     action: string,
     payload: Record<string, unknown>,
-    options?: { timeoutMs?: number; triggerUnlock?: boolean; retryAfterTimeout?: boolean },
+    options?: {
+      timeoutMs?: number;
+      triggerUnlock?: boolean;
+      retryAfterTimeout?: boolean;
+      /** Defaults to `retryAfterTimeout`. */
+      retryAfterDisconnect?: boolean;
+    },
   ): Promise<Record<string, unknown>> {
     const port = this.port;
+    const retryAfterTimeout = options?.retryAfterTimeout ?? true;
+    const retryAfterDisconnect = options?.retryAfterDisconnect ?? retryAfterTimeout;
     try {
       return await this.sendEncrypted(action, payload, options);
     } catch (err) {
@@ -632,7 +641,7 @@ export class KeePassNativeClient {
         (err.code === KeePassErrorCode.CANNOT_DECRYPT_MESSAGE ||
           err.code === KeePassErrorCode.KEY_CHANGE_FAILED ||
           (err.code === KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED &&
-            options?.retryAfterTimeout !== false))
+            (err instanceof KeePassTimeoutError ? retryAfterTimeout : retryAfterDisconnect)))
       ) {
         // Another failed request may already be reconnecting; starting over would cut that off
         const recovered = await this.wake({ forceReconnect: this.port === port });
@@ -727,13 +736,7 @@ export class KeePassNativeClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key);
-        reject(
-          new KeePassProtocolError(
-            action,
-            KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED,
-            `Timed out waiting for KeePassWM (${action}).`,
-          ),
-        );
+        reject(new KeePassTimeoutError(action));
       }, timeoutMs);
 
       this.pending.set(key, {

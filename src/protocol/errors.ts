@@ -47,6 +47,17 @@ export class KeePassProtocolError extends Error {
   }
 }
 
+/** The connection stayed up, but no answer came in time. */
+export class KeePassTimeoutError extends KeePassProtocolError {
+  constructor(action: string) {
+    super(
+      action,
+      KeePassErrorCode.TIMEOUT_OR_NOT_CONNECTED,
+      `Timed out waiting for KeePassWM (${action}).`,
+    );
+  }
+}
+
 export function getKeePassErrorMessage(code: number): string {
   switch (code) {
     case KeePassErrorCode.DATABASE_NOT_OPENED:

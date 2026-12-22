@@ -192,4 +192,40 @@ describe('KeePassNativeClient reply validation', () => {
     expect(await lookup).toHaveLength(1);
     client.dispose();
   });
+
+  it('looks up logins again after a dropped connection, but not after an unanswered prompt', async () => {
+    const server = new MockKeePassServer();
+    const persisted: Record<string, AssociationRecord> = {};
+    const client = new KeePassNativeClient({
+      connectNative: () => server.createPort(),
+      loadAssociations: async () => ({ ...persisted }),
+      saveAssociation: async (rec) => {
+        persisted[rec.hash] = rec;
+      },
+      getNativeHostName: () => 'io.github.wmdanor.keepasswm',
+      healthCheckIntervalMs: 0,
+    });
+    await client.associate();
+    const lookups = () => server.received.filter((m) => m.action === 'get-logins').length;
+
+    server.silent.add('get-logins');
+    const dropped = client.getLogins('https://github.com/login');
+    await vi.waitFor(() => expect(lookups()).toBe(1));
+    server.silent.clear();
+    server.simulateCrash();
+    expect(await dropped).toHaveLength(1);
+    expect(lookups()).toBe(2);
+
+    vi.useFakeTimers();
+    try {
+      server.silent.add('get-logins');
+      const unanswered = client.getLogins('https://github.com/login').catch((err: Error) => err);
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(await unanswered).toBeInstanceOf(Error);
+      expect(lookups()).toBe(3);
+    } finally {
+      vi.useRealTimers();
+      client.dispose();
+    }
+  });
 });
