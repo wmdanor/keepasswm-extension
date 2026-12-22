@@ -45,6 +45,24 @@ const ANTI_USERNAME_HINTS =
 
 const MIN_EFFECTIVE_OPACITY = 0.85;
 
+/** The shadow root of an element, including a closed one, which only extensions can open. */
+function shadowRootOf(el: Element): ShadowRoot | null {
+  return (
+    (el as Element & { openOrClosedShadowRoot?: ShadowRoot | null }).openOrClosedShadowRoot ??
+    el.shadowRoot
+  );
+}
+
+export function* shadowRootsUnder(root: Document | ShadowRoot): Generator<ShadowRoot> {
+  for (const el of root.querySelectorAll('*')) {
+    const shadow = shadowRootOf(el);
+    if (shadow) {
+      yield shadow;
+      yield* shadowRootsUnder(shadow);
+    }
+  }
+}
+
 /**
  * Whether this element on its own is painted as is. Any filter counts as hidden, because many of
  * them can make content invisible and only the browser can tell what one ends up looking like.
@@ -56,8 +74,8 @@ export function isElementUnaltered(el: HTMLElement): boolean {
 }
 
 export function isElementVisible(el: HTMLElement): boolean {
-  if (!el.isConnected) return false;
-  if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+  if (!el.isConnected || !el.checkVisibility({ visibilityProperty: true })) return false;
+  if (el.getAttribute('aria-hidden') === 'true') return false;
 
   const rect = el.getBoundingClientRect();
   if (rect.width < 20 || rect.height < 14) return false;
@@ -66,13 +84,9 @@ export function isElementVisible(el: HTMLElement): boolean {
   let cur: HTMLElement | null = el;
 
   while (cur) {
-    if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
+    if (cur.getAttribute('aria-hidden') === 'true') return false;
 
     const style = window.getComputedStyle(cur);
-    if (style.display === 'none' || style.visibility === 'hidden') {
-      return false;
-    }
-
     if (style.opacity !== '') {
       const op = Number(style.opacity);
       if (Number.isFinite(op)) {
@@ -168,18 +182,8 @@ function getFieldTextSignals(input: HTMLInputElement): string {
   ];
 
   // Check associated <label>
-  if (input.labels && input.labels.length > 0) {
-    for (const label of Array.from(input.labels)) {
-      parts.push(label.textContent ?? '');
-    }
-  } else if (input.id) {
-    const root = input.getRootNode() as Document | ShadowRoot;
-    try {
-      const lbl = root.querySelector(`label[for="${CSS.escape(input.id)}"]`);
-      if (lbl) parts.push(lbl.textContent ?? '');
-    } catch {
-      // Ignore invalid selector
-    }
+  for (const label of input.labels ?? []) {
+    parts.push(label.textContent ?? '');
   }
 
   return parts.join(' ').trim();
@@ -237,9 +241,8 @@ function collectVisibleInputs(root: Document | ShadowRoot): HTMLInputElement[] {
       continue;
     }
 
-    if (node instanceof Element && node.shadowRoot) {
-      stack.push(node.shadowRoot);
-    }
+    const shadow = node instanceof Element ? shadowRootOf(node) : null;
+    if (shadow) stack.push(shadow);
 
     const children = node.children;
     for (let i = children.length - 1; i >= 0; i--) {
@@ -382,6 +385,14 @@ export function scanDocumentForFields(root: Document = document): DetectedField[
   }
 
   return detected;
+}
+
+/** Whether a button does something else, such as "show password", in a form with its own submit. */
+export function isSideButton(btn: HTMLButtonElement | HTMLInputElement): boolean {
+  return (
+    btn.type !== 'submit' &&
+    Array.from(btn.form?.elements ?? []).some((el) => 'type' in el && el.type === 'submit')
+  );
 }
 
 /**

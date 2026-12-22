@@ -8,7 +8,7 @@ PROXY_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --proxy)
-      PROXY_ARGS=(--proxy "${2:-}")
+      PROXY_ARGS=(--proxy "${2:?--proxy needs a path}")
       shift 2
       ;;
     -h|--help)
@@ -38,7 +38,7 @@ echo "==> Building & packaging Firefox extension..."
 npm run package
 
 echo "==> Registering Firefox native messaging host..."
-"$SCRIPT_DIR/install-native-host.sh" "${PROXY_ARGS[@]}"
+"$SCRIPT_DIR/install-native-host.sh" ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"}
 
 echo ""
 echo "Build & native host registration complete!"

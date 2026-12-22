@@ -5,7 +5,8 @@ export interface DomainMatchResult {
   reason?: 'different-domain' | 'different-port' | 'no-entry-url' | 'scheme-downgrade' | 'non-http-tab';
 }
 
-function parseUrlLoose(raw?: string): URL | null {
+/** Reads the URL field of an entry, where people often leave out the scheme. */
+export function parseEntryUrl(raw?: string): URL | null {
   if (!raw || !raw.trim()) return null;
   const trimmed = raw.trim();
   try {
@@ -36,19 +37,19 @@ export function mayRevealToPage(sourceOrigin: string, pageUrl: string): boolean 
 }
 
 export function checkDomainMatch(entryUrl: string | undefined, activeUrl: string | undefined): DomainMatchResult {
-  const activeParsed = parseUrlLoose(activeUrl);
+  const activeParsed = parseEntryUrl(activeUrl);
   const activeHost = activeParsed?.hostname ?? '';
 
   if (!activeParsed || (activeParsed.protocol !== 'http:' && activeParsed.protocol !== 'https:')) {
     return {
       matches: false,
-      entryHost: parseUrlLoose(entryUrl)?.hostname ?? '',
+      entryHost: parseEntryUrl(entryUrl)?.hostname ?? '',
       activeHost,
       reason: 'non-http-tab',
     };
   }
 
-  const entryParsed = parseUrlLoose(entryUrl);
+  const entryParsed = parseEntryUrl(entryUrl);
   const entryHost = entryParsed?.hostname ?? '';
 
   if (!entryParsed || !entryHost) {

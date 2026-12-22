@@ -23,18 +23,22 @@ function filterAmbiguous(chars: string, exclude: boolean): string {
   return [...chars].filter((ch) => !AMBIGUOUS.has(ch)).join('');
 }
 
-export function generateLocalPassword(opts: PasswordGenOptions): string {
-  const length = Math.max(8, Math.min(128, Math.floor(opts.length)));
+function clampLength(length: number): number {
+  return Math.max(8, Math.min(128, Math.floor(length)));
+}
+
+function characterPools(opts: PasswordGenOptions): string[] {
   const pools: string[] = [];
   if (opts.lowercase) pools.push(filterAmbiguous(LOWER, opts.excludeAmbiguous));
   if (opts.uppercase) pools.push(filterAmbiguous(UPPER, opts.excludeAmbiguous));
   if (opts.digits) pools.push(filterAmbiguous(DIGITS, opts.excludeAmbiguous));
   if (opts.symbols) pools.push(filterAmbiguous(SYMBOLS, opts.excludeAmbiguous));
+  return pools.length > 0 ? pools : [LOWER, UPPER, DIGITS];
+}
 
-  if (pools.length === 0) {
-    pools.push(LOWER, UPPER, DIGITS);
-  }
-
+export function generateLocalPassword(opts: PasswordGenOptions): string {
+  const length = clampLength(opts.length);
+  const pools = characterPools(opts);
   const combined = pools.join('');
   const chars: string[] = [];
 
@@ -60,21 +64,12 @@ export function generateLocalPassword(opts: PasswordGenOptions): string {
   return chars.join('');
 }
 
-export function evaluatePasswordStrength(password: string): PasswordStrengthResult {
-  if (!password) {
-    return { quality: 'empty', label: 'Empty', entropyBits: 0, score: 0 };
-  }
-
-  let charsetSize = 0;
-  if (/[a-z]/.test(password)) charsetSize += 26;
-  if (/[A-Z]/.test(password)) charsetSize += 26;
-  if (/[0-9]/.test(password)) charsetSize += 10;
-  if (/[^a-zA-Z0-9]/.test(password)) charsetSize += 32;
-
-  const uniqueChars = new Set(password).size;
-  const varietyFactor = Math.min(1, uniqueChars / Math.max(1, password.length * 0.65));
-  const rawEntropy = password.length * Math.log2(Math.max(2, charsetSize));
-  return rateEntropy(Math.round(rawEntropy * (0.6 + 0.4 * varietyFactor)));
+/**
+ * Entropy of the random choices made. This cannot be worked out from a password someone chose:
+ * rating those takes a dictionary, which KeePassXC has and shows for every entry.
+ */
+export function passwordEntropyBits(opts: PasswordGenOptions): number {
+  return Math.floor(clampLength(opts.length) * Math.log2(characterPools(opts).join('').length));
 }
 
 export function rateEntropy(entropyBits: number): PasswordStrengthResult {

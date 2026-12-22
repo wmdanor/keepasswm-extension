@@ -5,6 +5,7 @@
  * and gracefully falls back to native browser/hardware WebAuthn when KeePassXC is unavailable.
  */
 
+import { fromBase64, toBase64 } from '@shared/base64';
 import { isPasskeyContext, PASSKEY_CHANNEL } from './passkeys-channel';
 
 interface BridgeRequestMsg {
@@ -25,31 +26,25 @@ interface BridgeResponseMsg {
   error?: string;
 }
 
+/** Unlike `instanceof`, also recognizes buffers created in another frame. */
+function isBufferSource(value: unknown): value is BufferSource {
+  return ArrayBuffer.isView(value) || Object.prototype.toString.call(value) === '[object ArrayBuffer]';
+}
+
 function bytesToBase64Url(input: BufferSource): string {
-  const view =
-    input instanceof ArrayBuffer
-      ? new Uint8Array(input)
-      : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  let binary = '';
-  for (let i = 0; i < view.length; i++) {
-    binary += String.fromCharCode(view[i]!);
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const bytes = ArrayBuffer.isView(input)
+    ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+    : new Uint8Array(input);
+  return toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function base64UrlToArrayBuffer(b64url: string): ArrayBuffer {
-  const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64url.length + 3) % 4);
-  const binary = atob(padded);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer;
+  return fromBase64(b64url.replace(/-/g, '+').replace(/_/g, '/')).buffer as ArrayBuffer;
 }
 
 function serializePublicKeyOptions(value: unknown): unknown {
-  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
-    return bytesToBase64Url(value as BufferSource);
+  if (isBufferSource(value)) {
+    return bytesToBase64Url(value);
   }
   if (Array.isArray(value)) {
     return value.map(serializePublicKeyOptions);
@@ -158,9 +153,14 @@ function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'cre
     waiter.resolve(msg);
   });
 
-  function callExtension(op: 'get' | 'create', publicKey: Record<string, unknown>): Promise<BridgeResponseMsg> {
-    const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    return new Promise((resolve) => {
+  function callExtension(
+    op: 'get' | 'create',
+    publicKey: Record<string, unknown>,
+    signal?: AbortSignal | null,
+  ): Promise<BridgeResponseMsg> {
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
       const timer = setTimeout(() => {
         pending.delete(requestId);
         resolve({
@@ -174,6 +174,14 @@ function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'cre
       }, 65_000);
 
       pending.set(requestId, { resolve, timer });
+      signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          if (pending.delete(requestId)) reject(signal.reason);
+        },
+        { once: true },
+      );
 
       const payload: BridgeRequestMsg = {
         channel,
@@ -195,7 +203,7 @@ function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'cre
         return nativeCreate(options);
       }
       const serialized = serializePublicKeyOptions(options.publicKey) as Record<string, unknown>;
-      const res = await callExtension('create', serialized);
+      const res = await callExtension('create', serialized, options.signal);
       if (res.ok && res.data && Object.keys(res.data).length > 0) {
         return buildPublicKeyCredential(res.data, 'create');
       }
@@ -216,7 +224,7 @@ function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'cre
         return nativeGet(options);
       }
       const serialized = serializePublicKeyOptions(options.publicKey) as Record<string, unknown>;
-      const res = await callExtension('get', serialized);
+      const res = await callExtension('get', serialized, options.signal);
       if (res.ok && res.data && Object.keys(res.data).length > 0) {
         return buildPublicKeyCredential(res.data, 'get');
       }
