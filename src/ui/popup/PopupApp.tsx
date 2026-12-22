@@ -1,14 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
-  evaluatePasswordStrength,
   generateLocalPassword,
+  passwordEntropyBits,
   rateEntropy,
 } from '@shared/password';
+import { parseEntryUrl } from '@shared/domain';
 import { generatePassphrase, passphraseEntropyBits } from '@shared/passphrase';
 import {
   DEFAULT_SETTINGS,
-  type BgRequest,
-  type BgResponse,
   type BroadcastEvent,
   type ConnectionStatus,
   type ExtensionSettings,
@@ -16,17 +15,10 @@ import {
   type PasswordStrengthQuality,
   type VaultEntrySummary,
 } from '@shared/types';
+import { sendBg as rpc } from '@shared/rpc';
 import { ItemDetailView, type InspectTarget } from './ItemDetailView';
 
 type PopupTab = 'suggestions' | 'vault' | 'generator';
-
-async function rpc<T>(req: BgRequest): Promise<T> {
-  const res = (await browser.runtime.sendMessage(req)) as BgResponse<T>;
-  if (!res || !res.ok) {
-    throw new Error(res?.error || 'Request failed');
-  }
-  return res.data;
-}
 
 function phaseLabel(phase: ConnectionStatus['phase']): string {
   switch (phase) {
@@ -267,33 +259,31 @@ export function PopupApp() {
     }
   }, [tab, status?.phase]);
 
-  const regenerate = (mode = genMode) => {
-    if (mode === 'passphrase') {
-      setGeneratedPw(generatePassphrase(genWords));
-    } else {
-      setGeneratedPw(
-        generateLocalPassword({
-          length: genLength,
-          uppercase: genUpper,
-          lowercase: genLower,
-          digits: genDigits,
-          symbols: genSymbols,
-          excludeAmbiguous: settings.excludeAmbiguous,
-        }),
-      );
-    }
+  const generatorOptions = {
+    length: genLength,
+    uppercase: genUpper,
+    lowercase: genLower,
+    digits: genDigits,
+    symbols: genSymbols,
+    excludeAmbiguous: settings.excludeAmbiguous,
+  };
+
+  const regenerate = () => {
+    setGeneratedPw(
+      genMode === 'passphrase'
+        ? generatePassphrase(genWords)
+        : generateLocalPassword(generatorOptions),
+    );
   };
 
   useEffect(() => {
     regenerate();
   }, [genMode, genLength, genUpper, genLower, genDigits, genSymbols, genWords]);
 
-  const strength = useMemo(
-    () =>
-      genMode === 'passphrase'
-        ? rateEntropy(passphraseEntropyBits(genWords))
-        : evaluatePasswordStrength(generatedPw),
-    [generatedPw, genMode, genWords],
+  const strength = rateEntropy(
+    genMode === 'passphrase'
+      ? passphraseEntropyBits(genWords)
+      : passwordEntropyBits(generatorOptions),
   );
 
   const filteredEntries = useMemo(() => {
@@ -938,17 +928,7 @@ export function PopupApp() {
               </div>
             ) : (
               filteredVault.map((item) => {
-                let displayHost = '';
-                if (item.url) {
-                  try {
-                    const normalized = /^https?:\/\//i.test(item.url)
-                      ? item.url
-                      : `https://${item.url}`;
-                    displayHost = new URL(normalized).hostname;
-                  } catch {
-                    displayHost = item.url;
-                  }
-                }
+                const displayHost = parseEntryUrl(item.url)?.hostname || item.url || '';
                 const displayTitle = item.title || displayHost || 'Untitled';
                 const subtitle = [item.login, displayHost, item.group].filter(Boolean).join(' · ');
                 const initial = (displayTitle[0] ?? '?').toUpperCase();

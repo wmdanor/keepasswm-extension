@@ -9,7 +9,7 @@ UNINSTALL=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --proxy)
-      PROXY_PATH="${2:-}"
+      PROXY_PATH="${2:?--proxy needs a path}"
       shift 2
       ;;
     --uninstall)
@@ -62,6 +62,13 @@ fi
 if [[ -z "$PROXY_PATH" || ! -x "$PROXY_PATH" ]]; then
   echo "Error: Could not find executable 'keepassxc-proxy'." >&2
   echo "Pass it explicitly with: $0 --proxy /path/to/keepassxc-proxy" >&2
+  exit 1
+fi
+
+# Firefox needs an absolute path, and it is written into JSON below
+PROXY_PATH="$(cd "$(dirname "$PROXY_PATH")" && pwd)/$(basename "$PROXY_PATH")"
+if [[ "$PROXY_PATH" == *[\"\\[:cntrl:]]* ]]; then
+  echo "Error: the path to keepassxc-proxy must not contain quotes, backslashes or control characters." >&2
   exit 1
 fi
 

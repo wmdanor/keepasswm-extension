@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkDomainMatch, mayRevealToPage } from '@shared/domain';
+import { checkDomainMatch, parseEntryUrl, mayRevealToPage } from '@shared/domain';
 
 describe('shared/domain', () => {
   it('matches the entry host and its subdomains', () => {
@@ -61,5 +61,12 @@ describe('shared/domain', () => {
     const res = checkDomainMatch(undefined, 'https://example.com');
     expect(res.matches).toBe(false);
     expect(res.reason).toBe('no-entry-url');
+  });
+
+  it('reads entry URLs with and without a scheme', () => {
+    expect(parseEntryUrl('example.com:8080/x')?.href).toBe('https://example.com:8080/x');
+    expect(parseEntryUrl('ftp://files.example.com')?.hostname).toBe('files.example.com');
+    expect(parseEntryUrl('javascript:alert(1)')).toBeNull();
+    expect(parseEntryUrl(' ')).toBeNull();
   });
 });

@@ -16,12 +16,13 @@ import {
   fillInputValue,
   isElementVisible,
   isInputAccessibleAtPoint,
+  isSideButton,
   scanDocumentForFields,
   type DetectedCredentialGroup,
   type DetectedField,
 } from './form-detector';
 import { installPasskeysBridge } from './passkeys-bridge';
-import { sendBg } from './rpc';
+import { sendBg } from '@shared/rpc';
 
 // Install Passkeys bridge immediately at document_start before page scripts capture navigator.credentials
 installPasskeysBridge();
@@ -369,6 +370,11 @@ function hasRecentTrustedGesture(): boolean {
   return Date.now() - lastTrustedGestureAt <= TRUSTED_GESTURE_WINDOW_MS;
 }
 
+/** The element inside a shadow root that got the event, where `target` names only its host. */
+function innerTarget(event: Event): EventTarget | null {
+  return event.composedPath()[0] ?? event.target;
+}
+
 function findFieldForTarget(target: EventTarget | null): DetectedField | null {
   if (!(target instanceof HTMLInputElement)) return null;
   return state.fields.find((f) => f.input === target) ?? null;
@@ -377,7 +383,7 @@ function findFieldForTarget(target: EventTarget | null): DetectedField | null {
 document.addEventListener(
   'focusin',
   (event) => {
-    const field = findFieldForTarget(event.target);
+    const field = findFieldForTarget(innerTarget(event));
     if (!field) {
       if (state.popoverOpen && !overlay.containsTarget(event.target)) {
         setState({ popoverOpen: false });
@@ -411,7 +417,7 @@ document.addEventListener(
   (event) => {
     if (!state.popoverOpen) return;
     if (overlay.containsTarget(event.target)) return;
-    if (state.activeField && event.target === state.activeField.input) return;
+    if (state.activeField && innerTarget(event) === state.activeField.input) return;
     setState({ popoverOpen: false });
   },
   true,
@@ -424,8 +430,8 @@ document.addEventListener(
 
     if (!state.popoverOpen) {
       // Detect Enter inside password input for SPA forms without <form> submit
-      if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
-        const field = findFieldForTarget(event.target);
+      if (event.key === 'Enter') {
+        const field = findFieldForTarget(innerTarget(event));
         if (field && (field.kind === 'password' || field.kind === 'new-password')) {
           captureCredentialsFromGroup(field.group);
         }
@@ -483,9 +489,12 @@ document.addEventListener(
   'click',
   (event) => {
     if (!event.isTrusted) return;
-    const target = event.target as HTMLElement | null;
-    const btn = target?.closest?.('button, input[type="submit"]');
-    if (!btn) return;
+    const target = innerTarget(event);
+    const btn =
+      target instanceof Element
+        ? target.closest<HTMLButtonElement | HTMLInputElement>('button, input[type="submit"]')
+        : null;
+    if (!btn || isSideButton(btn)) return;
     for (const f of state.fields) {
       if (
         (f.kind === 'password' || f.kind === 'new-password') &&

@@ -1,13 +1,11 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
-import { checkDomainMatch } from '@shared/domain';
-import { evaluatePasswordStrength } from '@shared/password';
+import { KeePassErrorCode } from '@protocol/errors';
+import { checkDomainMatch, parseEntryUrl } from '@shared/domain';
 import type {
-  BgRequest,
-  BgResponse,
   LoginEntry,
-  PasswordStrengthQuality,
   VaultEntrySummary,
 } from '@shared/types';
+import { BgError, sendBg as rpc } from '@shared/rpc';
 
 export type InspectTarget =
   | { kind: 'vault'; item: VaultEntrySummary }
@@ -29,39 +27,11 @@ interface ItemDetailViewProps {
   onFill: (entry: LoginEntry, mode: FillMode) => Promise<void>;
 }
 
-async function rpc<T>(req: BgRequest): Promise<T> {
-  const res = (await browser.runtime.sendMessage(req)) as BgResponse<T>;
-  if (!res || !res.ok) {
-    throw new Error(res?.error || 'Request failed');
-  }
-  return res.data;
-}
-
-function normalizeUrl(raw?: string): { href: string; host: string } {
-  if (!raw) return { href: '', host: '' };
-  try {
-    const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
-    const parsed = new URL(withScheme);
-    return { href: parsed.href, host: parsed.hostname };
-  } catch {
-    return { href: '', host: raw };
-  }
-}
-
-function strengthColorVar(quality: PasswordStrengthQuality): string {
-  switch (quality) {
-    case 'bad':
-    case 'poor':
-      return 'var(--kp-strength-bad)';
-    case 'weak':
-      return 'var(--kp-strength-weak)';
-    case 'good':
-      return 'var(--kp-strength-good)';
-    case 'excellent':
-      return 'var(--kp-strength-excellent)';
-    default:
-      return 'var(--kp-text-info)';
-  }
+/** `href` is empty unless the address can be opened as a website. */
+function describeUrl(raw?: string): { href: string; host: string } {
+  const parsed = parseEntryUrl(raw);
+  const isWeb = parsed?.protocol === 'https:' || parsed?.protocol === 'http:';
+  return { href: isWeb ? parsed.href : '', host: parsed?.hostname || raw || '' };
 }
 
 function TotpRing({ secondsLeft }: { secondsLeft: number }) {
@@ -105,7 +75,7 @@ export function ItemDetailView({
   const initialEntry = target.kind === 'login' ? target.entry : null;
   const rawUrl = target.kind === 'vault' ? target.item.url : target.url;
   const uuid = target.kind === 'vault' ? target.item.uuid : target.entry.uuid;
-  const { href: openHref, host: displayHost } = useMemo(() => normalizeUrl(rawUrl), [rawUrl]);
+  const { href: openHref, host: displayHost } = useMemo(() => describeUrl(rawUrl), [rawUrl]);
   const domainMatch = useMemo(
     () => checkDomainMatch(rawUrl, activeUrl),
     [rawUrl, activeUrl],
@@ -166,7 +136,7 @@ export function ItemDetailView({
           setEntry(null);
           setLoadingCreds(false);
           setCredsNote(
-            'This entry has no URL. KeePassWM browser integration only exposes username/password for entries with a URL — 2FA codes still work below if configured.',
+            'This entry has no website address. KeePassWM browser integration only exposes username/password for entries with one — 2FA codes still work below if configured.',
           );
         }
       }
@@ -207,11 +177,6 @@ export function ItemDetailView({
     'Untitled';
   const initial = (title[0] ?? '?').toUpperCase();
   const groupName = entry?.group || (target.kind === 'vault' ? target.item.group : undefined);
-  const strength = useMemo(
-    () => (entry?.password ? evaluatePasswordStrength(entry.password) : null),
-    [entry?.password],
-  );
-
   const customFields = useMemo(() => {
     if (!entry?.stringFields || !Array.isArray(entry.stringFields)) return [];
     const out: Array<{ key: string; value: string }> = [];
@@ -368,7 +333,7 @@ export function ItemDetailView({
             void rpc({ type: 'OPEN_ENTRY', uuid }).catch((err) => {
               const msg = err instanceof Error ? err.message : String(err);
               setCredsNote(
-                msg.includes('12') || msg.toLowerCase().includes('incorrect')
+                err instanceof BgError && err.code === KeePassErrorCode.INCORRECT_ACTION
                   ? 'Your current KeePassWM desktop build does not support "open-entry" yet. Add the open-entry handler in wmdanor/keepassxc to jump straight to this item.'
                   : msg,
               );
@@ -425,17 +390,6 @@ export function ItemDetailView({
             <div class="field-item">
               <div class="field-head">
                 <span class="field-label">Password</span>
-                {strength && (
-                  <span
-                    class="strength-pill"
-                    style={{
-                      color: strengthColorVar(strength.quality),
-                      background: 'var(--kp-pill-bg)',
-                    }}
-                  >
-                    {strength.label}
-                  </span>
-                )}
               </div>
               <div class="field-value-row">
                 <div class="field-value mono">

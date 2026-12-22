@@ -1,20 +1,11 @@
 import { useEffect, useState } from 'preact/hooks';
 import {
   DEFAULT_SETTINGS,
-  type BgRequest,
-  type BgResponse,
   type ConnectionStatus,
   type ExtensionSettings,
   type ThemePreference,
 } from '@shared/types';
-
-async function rpc<T>(req: BgRequest): Promise<T> {
-  const res = (await browser.runtime.sendMessage(req)) as BgResponse<T>;
-  if (!res || !res.ok) {
-    throw new Error(res?.error || 'Request failed');
-  }
-  return res.data;
-}
+import { sendBg as rpc } from '@shared/rpc';
 
 export function OptionsApp() {
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS);

@@ -1,13 +1,13 @@
 import { h, render } from 'preact';
-import { useEffect, useMemo, useState } from 'preact/hooks';
-import { evaluatePasswordStrength, generateLocalPassword } from '@shared/password';
+import { useEffect, useState } from 'preact/hooks';
+import { generateLocalPassword, passwordEntropyBits, rateEntropy } from '@shared/password';
 import type {
   ConnectionStatus,
   ExtensionSettings,
   LoginEntry,
   PendingSavePrompt,
 } from '@shared/types';
-import { isElementUnaltered, type DetectedField } from './form-detector';
+import { isElementUnaltered, shadowRootsUnder, type DetectedField } from './form-detector';
 import { OVERLAY_CSS } from './overlay-styles';
 
 export interface OverlayState {
@@ -72,15 +72,16 @@ function OverlayApp({
   state: OverlayState;
   callbacks: OverlayCallbacks;
 }) {
+  const generatorOptions = {
+    length: state.settings.defaultPasswordLength,
+    uppercase: state.settings.includeUppercase,
+    lowercase: state.settings.includeLowercase,
+    digits: state.settings.includeDigits,
+    symbols: state.settings.includeSymbols,
+    excludeAmbiguous: state.settings.excludeAmbiguous,
+  };
   const [suggestedPw, setSuggestedPw] = useState<string>(() =>
-    generateLocalPassword({
-      length: state.settings.defaultPasswordLength,
-      uppercase: state.settings.includeUppercase,
-      lowercase: state.settings.includeLowercase,
-      digits: state.settings.includeDigits,
-      symbols: state.settings.includeSymbols,
-      excludeAmbiguous: state.settings.excludeAmbiguous,
-    }),
+    generateLocalPassword(generatorOptions),
   );
 
   const [editLogin, setEditLogin] = useState(state.pendingSave?.login ?? '');
@@ -95,20 +96,9 @@ function OverlayApp({
     }
   }, [state.pendingSave?.detectedAt]);
 
-  const strength = useMemo(() => evaluatePasswordStrength(suggestedPw), [suggestedPw]);
+  const strength = rateEntropy(passwordEntropyBits(generatorOptions));
 
-  const regenerate = () => {
-    setSuggestedPw(
-      generateLocalPassword({
-        length: state.settings.defaultPasswordLength,
-        uppercase: state.settings.includeUppercase,
-        lowercase: state.settings.includeLowercase,
-        digits: state.settings.includeDigits,
-        symbols: state.settings.includeSymbols,
-        excludeAmbiguous: state.settings.excludeAmbiguous,
-      }),
-    );
-  };
+  const regenerate = () => setSuggestedPw(generateLocalPassword(generatorOptions));
 
   const phase = state.status?.phase ?? 'disconnected';
   const badgeState =
@@ -442,19 +432,6 @@ const HOST_STYLE: Readonly<Record<string, string>> = {
   animation: 'none',
   transition: 'none',
 };
-
-/** Every shadow root under `root`, including closed ones, which only extensions can open. */
-function* shadowRootsUnder(root: Document | ShadowRoot): Generator<ShadowRoot> {
-  for (const el of root.querySelectorAll('*')) {
-    const shadow =
-      (el as Element & { openOrClosedShadowRoot?: ShadowRoot | null }).openOrClosedShadowRoot ??
-      el.shadowRoot;
-    if (shadow) {
-      yield shadow;
-      yield* shadowRootsUnder(shadow);
-    }
-  }
-}
 
 /**
  * Whether the page has something of its own in the top layer, where it may be painted over ours

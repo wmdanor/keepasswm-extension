@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  evaluatePasswordStrength,
   generateLocalPassword,
+  passwordEntropyBits,
+  rateEntropy,
 } from '@shared/password';
 import { generatePassphrase, passphraseEntropyBits } from '@shared/passphrase';
 
@@ -32,19 +33,13 @@ describe('shared/password', () => {
     expect(passphraseEntropyBits(5)).toBeGreaterThanOrEqual(70);
   });
 
-  it('evaluates password strength consistently', () => {
-    expect(evaluatePasswordStrength('').quality).toBe('empty');
-    expect(evaluatePasswordStrength('1234').quality).toBe('bad');
-    const generated = generateLocalPassword({
-      length: 22,
-      uppercase: true,
-      lowercase: true,
-      digits: true,
-      symbols: true,
-      excludeAmbiguous: false,
-    });
-    const strong = evaluatePasswordStrength(generated);
-    expect(['good', 'excellent']).toContain(strong.quality);
-    expect(strong.score).toBeGreaterThanOrEqual(80);
+  it('rates generated passwords by the choices that made them', () => {
+    const all = { uppercase: true, lowercase: true, digits: true, symbols: true };
+    const opts = { ...all, length: 20, excludeAmbiguous: false };
+    expect(passwordEntropyBits(opts)).toBe(Math.floor(20 * Math.log2(62 + 26)));
+    expect(rateEntropy(passwordEntropyBits(opts)).quality).toBe('excellent');
+
+    const digitsOnly = { length: 8, uppercase: false, lowercase: false, digits: true, symbols: false };
+    expect(rateEntropy(passwordEntropyBits({ ...digitsOnly, excludeAmbiguous: false })).quality).toBe('bad');
   });
 });
