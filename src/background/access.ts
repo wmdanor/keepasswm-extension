@@ -21,17 +21,29 @@ const CONTENT_SCRIPT_REQUESTS: ReadonlySet<BgRequest['type']> = new Set<BgReques
   'PASSKEYS_REGISTER',
 ]);
 
-export function isHttpUrl(url?: string): url is string {
-  return typeof url === 'string' && (url.startsWith('http://') || url.startsWith('https://'));
-}
-
-export function originOf(url?: string): string | null {
-  if (!isHttpUrl(url)) return null;
+function parseHttpUrl(url?: string): URL | null {
   try {
-    return new URL(url).origin;
+    const parsed = new URL(url ?? '');
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : null;
   } catch {
     return null;
   }
+}
+
+export function isHttpUrl(url?: string): url is string {
+  return parseHttpUrl(url) !== null;
+}
+
+export function originOf(url?: string): string | null {
+  return parseHttpUrl(url)?.origin ?? null;
+}
+
+/**
+ * The URL as our own parser understood it. KeePassXC parses URLs again with Qt, which can read a
+ * different host out of text that has not been normalized.
+ */
+export function normalizeHttpUrl(url?: string): string | undefined {
+  return parseHttpUrl(url)?.href;
 }
 
 export function isExtensionPage(sender: Sender, extensionId: string, baseUrl: string): boolean {
@@ -56,10 +68,11 @@ export function senderOrigin(sender: Sender): string {
 
 /** Page URL to look up, kept only if it is on the sender's own origin. */
 export function lookupUrlFor(sender: Sender, claimedUrl: string): string {
-  if (originOf(claimedUrl) !== senderOrigin(sender)) {
+  const url = parseHttpUrl(claimedUrl);
+  if (!url || url.origin !== senderOrigin(sender)) {
     throw new Error('Request does not match the page it came from');
   }
-  return claimedUrl;
+  return url.href;
 }
 
 /** Drops the query and fragment, which can carry one-time tokens, before a URL is stored. */

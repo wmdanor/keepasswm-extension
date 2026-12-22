@@ -18,6 +18,7 @@
   },
   "permissions": [
     "activeTab",
+    "alarms",
     "clipboardRead",
     "clipboardWrite",
     "nativeMessaging",

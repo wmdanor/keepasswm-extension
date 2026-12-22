@@ -156,6 +156,18 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
     document.body.style.filter = '';
   });
 
+  it('does not trust filters or page popovers to leave the overlay visible', () => {
+    const overlay = new ShadowOverlayHost();
+    overlay.ensureMounted('light');
+    for (const filter of ['opacity(1e-7)', 'contrast(0)', 'blur(50px)']) {
+      document.documentElement.style.filter = filter;
+      expect(overlay.isPresentedToUser()).toBe(false);
+    }
+    document.documentElement.style.filter = '';
+    expect(overlay.isPresentedToUser()).toBe(true);
+    overlay.getHostElement()!.remove();
+  });
+
   it('notices when the page tampers with the overlay host', () => {
     const overlay = new ShadowOverlayHost();
     overlay.ensureMounted('light');

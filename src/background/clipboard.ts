@@ -1,5 +1,7 @@
-let clearTimer: ReturnType<typeof setTimeout> | null = null;
-let copiedDigest: string | null = null;
+export const CLIPBOARD_ALARM = 'clear-clipboard';
+
+// Kept in memory by Firefox, never on disk, and still there after the background script stops
+const KEY_COPIED_DIGEST = 'copied_digest';
 
 async function digest(value: string): Promise<string> {
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
@@ -8,10 +10,8 @@ async function digest(value: string): Promise<string> {
 
 /** Empties the clipboard if it still holds the last secret copied from the popup. */
 export async function clearCopiedSecret(): Promise<void> {
-  if (clearTimer) clearTimeout(clearTimer);
-  clearTimer = null;
-  const expected = copiedDigest;
-  copiedDigest = null;
+  const expected = (await browser.storage.session.get(KEY_COPIED_DIGEST))[KEY_COPIED_DIGEST];
+  await browser.storage.session.remove(KEY_COPIED_DIGEST);
   if (!expected) return;
   try {
     if ((await digest(await navigator.clipboard.readText())) === expected) {
@@ -23,12 +23,9 @@ export async function clearCopiedSecret(): Promise<void> {
 }
 
 export async function scheduleClipboardClear(value: string, seconds: number): Promise<void> {
-  if (clearTimer) clearTimeout(clearTimer);
-  clearTimer = null;
-  copiedDigest = null;
+  await browser.alarms.clear(CLIPBOARD_ALARM);
+  await browser.storage.session.remove(KEY_COPIED_DIGEST);
   if (seconds <= 0 || !value) return;
-  const next = await digest(value);
-  if (clearTimer) clearTimeout(clearTimer);
-  copiedDigest = next;
-  clearTimer = setTimeout(() => void clearCopiedSecret(), seconds * 1000);
+  await browser.storage.session.set({ [KEY_COPIED_DIGEST]: await digest(value) });
+  browser.alarms.create(CLIPBOARD_ALARM, { when: Date.now() + seconds * 1000 });
 }
