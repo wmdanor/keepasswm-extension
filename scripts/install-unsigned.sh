@@ -15,6 +15,7 @@ XPI=""
 FIREFOX_DIR=""
 PROXY_ARGS=()
 UNINSTALL=0
+CHECK=0
 
 usage() {
   cat <<USAGE
@@ -30,6 +31,7 @@ Run it again with a newer .xpi to update.
                    (default: keep the current connection, or find one)
   --firefox DIR    Firefox program folder (default: /usr/lib64/firefox or
                    /usr/lib/firefox)
+  --check          Only check whether this Firefox can keep an unsigned extension
   --uninstall      Remove the extension
 USAGE
 }
@@ -57,6 +59,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --uninstall)
       UNINSTALL=1
+      shift
+      ;;
+    --check)
+      CHECK=1
       shift
       ;;
     -h|--help)
@@ -118,6 +124,8 @@ if ! grep -Eq 'MOZ_ALLOW_ADDON_SIDELOAD: *true' <<<"$CONSTANTS"; then
     "Otherwise, load the extension temporarily from about:debugging."
 fi
 
+[[ "$CHECK" -eq 0 ]] || exit 0
+
 if [[ -z "$XPI" ]]; then
   for candidate in "$SCRIPT_DIR/keepasswm-firefox.xpi" "$SCRIPT_DIR/../keepasswm-firefox.xpi"; do
     if [[ -f "$candidate" ]]; then
@@ -138,24 +146,33 @@ if manifest["browser_specific_settings"]["gecko"]["id"] != sys.argv[1]:
 print(manifest["version"])
 ' "$EXT_ID" 2>/dev/null)" || die "$XPI is not the KeePassWM extension ($EXT_ID)."
 
-if [[ ${#PROXY_ARGS[@]} -gt 0 || ! -f "$HOST_FILE" ]]; then
+# Keep a working connection, but replace one whose program is gone, such as a deleted AppImage
+CURRENT_PROXY=""
+if [[ -f "$HOST_FILE" ]]; then
+  CURRENT_PROXY="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["path"])' "$HOST_FILE" 2>/dev/null || true)"
+fi
+if [[ ${#PROXY_ARGS[@]} -gt 0 || ! -x "$CURRENT_PROXY" ]]; then
   "$SCRIPT_DIR/install-native-host.sh" ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"}
   echo ""
 else
-  echo "Keeping the current connection to KeePassWM: $HOST_FILE"
+  echo "Keeping the current connection to KeePassWM: $CURRENT_PROXY"
 fi
+
+FIRST_INSTALL=1
+[[ ! -e "$TARGET" ]] || FIRST_INSTALL=0
 
 echo "Installing KeePassWM $VERSION for all users of this computer (needs sudo)..."
 sudo install -D -m 644 -- "$XPI" "$TARGET" \
   || die "Could not write $TARGET" \
     "On image-based systems such as Fedora Silverblue, /usr is read-only and this cannot work."
 
+echo ""
+if [[ "$FIRST_INSTALL" -eq 0 ]]; then
+  echo "Updated to KeePassWM $VERSION. Restart Firefox to use it."
+  exit 0
+fi
 cat <<DONE
-Installed: $TARGET
-
-Quit Firefox completely and start it again. If KeePassWM is not on yet, turn it on
-under about:addons > Extensions. You only do that once.
-
-This build does not update itself. To update, run this script again with a newer .xpi.
+Installed KeePassWM $VERSION. Restart Firefox, then click the KeePassWM icon and pair it.
+If the icon is missing, turn KeePassWM on under about:addons > Extensions.
 Before you install a signed version, run: $0 --uninstall
 DONE

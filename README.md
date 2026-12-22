@@ -52,15 +52,16 @@ Every release (and every post-merge build on `main` via the rolling **Nightly** 
    - **Standard Firefox Release (temporary load)**:
      Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select the `.xpi` (or `dist/manifest.json` when building from source).
 
-### Option 2: One-Command Build & Setup from Source
+### Option 2: One Command from a Clone
 ```bash
 git clone https://github.com/wmdanor/keepassxc-firefox-extension.git
-cd keepassxc-firefox-extension
-./scripts/install.sh
+keepassxc-firefox-extension/scripts/install.sh
 ```
-*(Pass `--proxy /path/to/keepassxc-proxy` if your `keepassxc-proxy` is in a custom location.)*
-
-To keep the build installed in Fedora's Firefox, run `./scripts/install-unsigned.sh` afterwards.
+Run the same script again to update. It pulls the current branch, builds the extension (needs Node.js with npm), finds KeePassWM and installs the extension, so it also works as an alias:
+```bash
+alias keepasswm-firefox='/path/to/keepassxc-firefox-extension/scripts/install.sh'
+```
+In Fedora's Firefox the extension stays installed. In other builds the script ends with the steps to load it by hand. It finds KeePassWM in the usual places, including AppImages in `~/Programs/AppImages`, `~/Applications` and `~/Downloads`. Pass `--proxy /path/to/keepassxc-proxy` for anything else.
 
 Ensure **Enable browser integration** is enabled in KeePassWM's settings.
 
