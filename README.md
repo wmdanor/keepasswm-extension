@@ -43,6 +43,12 @@ Every release (and every post-merge build on `main` via the rolling **Nightly** 
 3. Install the `.xpi` in Firefox:
    - **Firefox Developer Edition / Nightly / LibreWolf / Waterfox (persistent install)**:
      Set `xpinstall.signatures.required = false` in `about:config`, then open `about:addons` → gear icon → **Install Add-on From File…** → select the `.xpi`.
+   - **Firefox from Fedora's own packages (persistent install)**:
+     Download `install-unsigned.sh` into the same folder, then run it as your normal user:
+     ```bash
+     bash install-unsigned.sh --xpi keepasswm-firefox-*.xpi
+     ```
+     It also does step 2 if needed; add `--proxy /path/to/keepassxc-proxy` for a custom build. See [Unsigned install on Linux](#unsigned-install-on-linux).
    - **Standard Firefox Release (temporary load)**:
      Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select the `.xpi` (or `dist/manifest.json` when building from source).
 
@@ -54,7 +60,17 @@ cd keepassxc-firefox-extension
 ```
 *(Pass `--proxy /path/to/keepassxc-proxy` if your `keepassxc-proxy` is in a custom location.)*
 
+To keep the build installed in Fedora's Firefox, run `./scripts/install-unsigned.sh` afterwards.
+
 Ensure **Enable browser integration** is enabled in KeePassWM's settings.
+
+### Unsigned install on Linux
+`install-unsigned.sh` copies the `.xpi` into `/usr/share/mozilla/extensions`, where Firefox does not require a signature. Only root can write there, and it leaves signature checks on for everything else.
+
+- **Works with** Firefox builds that allow system-wide extensions, such as Fedora's `firefox` package. The script checks this first and stops if yours does not. Mozilla's own release build, Flatpak and image-based systems with a read-only `/usr` are not supported.
+- **Applies to** every user and Firefox profile on the computer.
+- **Update:** run the script again with the newer `.xpi`, then restart Firefox. This build does not update itself.
+- **Remove:** run `install-unsigned.sh --uninstall`, then restart Firefox. Do this before installing a signed version.
 
 ## Recommended KeePassWM Settings
 
