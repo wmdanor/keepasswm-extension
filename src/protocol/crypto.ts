@@ -68,7 +68,7 @@ export function decryptPayload<T = Record<string, unknown>>(
   const nonce = fromBase64(nonceB64);
   const opened = nacl.box.open(ciphertext, nonce, serverPublicKey, clientSecretKey);
   if (!opened) {
-    throw new Error('Failed to decrypt message from KeePassXC');
+    throw new Error('Failed to decrypt message from KeePassWM');
   }
   return JSON.parse(textDecoder.decode(opened)) as T;
 }

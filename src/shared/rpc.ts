@@ -13,7 +13,7 @@ export class BgError extends Error {
 
 export async function sendBg<T>(req: BgRequest): Promise<T> {
   const res = (await browser.runtime.sendMessage(req)) as BgResponse<T> | undefined;
-  if (!res) throw new BgError('No response from KeePassXC Modern background');
+  if (!res) throw new BgError('No response from KeePassWM background');
   if (!res.ok) throw new BgError(res.error || 'Request failed', res.errorCode);
   return res.data;
 }

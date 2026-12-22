@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "KeePassXC Modern",
-  "short_name": "KeePassXC",
+  "name": "KeePassWM",
+  "short_name": "KeePassWM",
   "version": "0.2.0",
-  "description": "Modern, fast, self-healing Firefox integration for KeePassXC inspired by 1Password and KeePassXC Modern GUI.",
+  "description": "Modern, fast, self-healing Firefox integration for KeePassWM inspired by 1Password.",
   "icons": {
     "16": "icons/icon-16.svg",
     "32": "icons/icon-32.svg",
@@ -12,7 +12,7 @@
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "keepassxc-modern@wmdanor.dev",
+      "id": "keepasswm@wmdanor.dev",
       "strict_min_version": "128.0"
     }
   },
@@ -34,7 +34,7 @@
     "scripts": ["background.js"]
   },
   "action": {
-    "default_title": "KeePassXC Modern",
+    "default_title": "KeePassWM",
     "default_popup": "popup/index.html",
     "default_icon": {
       "16": "icons/icon-16.svg",
@@ -65,7 +65,7 @@
       "suggested_key": {
         "default": "Alt+Shift+K"
       },
-      "description": "Open KeePassXC Modern popup"
+      "description": "Open KeePassWM popup"
     },
     "autofill-active": {
       "suggested_key": {

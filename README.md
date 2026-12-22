@@ -1,6 +1,8 @@
-# KeePassXC Modern — Firefox Extension
+# KeePassWM — Firefox Extension
 
-A ground-up, modern Firefox Manifest V3 extension for [KeePassXC](https://github.com/wmdanor/keepassxc) inspired by 1Password's clean UX and `wmdanor/keepassxc`'s `ModernTheme` design system.
+A ground-up, modern Firefox Manifest V3 extension for the [KeePassWM](https://github.com/wmdanor/keepassxc) desktop app, inspired by 1Password's clean UX.
+
+KeePassWM is an independent fork of [KeePassXC](https://keepassxc.org) and speaks the KeePassXC browser protocol. It is not made or endorsed by the KeePassXC team.
 
 ## Why from scratch?
 
@@ -8,7 +10,7 @@ A ground-up, modern Firefox Manifest V3 extension for [KeePassXC](https://github
 - **100% async, non-blocking UI**: Instant popup cold-start, live connection diagnostics, optimistic/progressive loading, never freezes on dead native ports.
 - **Smart form & SPA detection**: Works across traditional `<form>`s, React/Vue/Angular/Svelte SPAs, multi-step logins, Shadow DOM inputs, and TOTP fields, with framework-safe value filling.
 - **1Password-style Shadow DOM overlays**: Inline field icon, floating autofill popover with keyboard navigation (`↑`/`↓`/`Enter`/`Esc`), inline password generator for signup/change-password flows, and non-intrusive Save/Update login cards.
-- **Passkeys (WebAuthn)**: Page-world `navigator.credentials` bridge to KeePassXC (`passkeys-get` / `passkeys-register`) with automatic fallback to browser/hardware authenticators.
+- **Passkeys (WebAuthn)**: Page-world `navigator.credentials` bridge to KeePassWM (`passkeys-get` / `passkeys-register`) with automatic fallback to browser/hardware authenticators.
 
 ## Security model
 
@@ -19,6 +21,10 @@ A ground-up, modern Firefox Manifest V3 extension for [KeePassXC](https://github
 
 Found a vulnerability? Please report it privately to the maintainer instead of opening a public issue.
 
+## Moving from KeePassXC Modern
+
+Firefox treats this as a new extension, so settings and pairings from KeePassXC Modern do not carry over. Install KeePassWM, run `install-native-host.sh`, pair it with your database, then remove the old extension. The renamed extension needs the new native messaging host, but works with `keepassxc-proxy` from either desktop build.
+
 ## Installation
 
 Requires Firefox 128 or later.
@@ -26,12 +32,12 @@ Requires Firefox 128 or later.
 ### Option 1: Install from GitHub Releases (Recommended)
 Every release (and every post-merge build on `main` via the rolling **Nightly** prerelease) publishes a ready-to-install `.xpi`, `SHA256SUMS.txt`, and `install-native-host.sh` on the [Releases page](https://github.com/wmdanor/keepassxc-firefox-extension/releases).
 
-1. Download `keepassxc-modern-firefox-*.xpi` and `install-native-host.sh` from the latest release.
-2. Register the Firefox native messaging host once so Firefox allows `keepassxc-modern@wmdanor.dev` to talk to `keepassxc-proxy`:
+1. Download `keepasswm-firefox-*.xpi` and `install-native-host.sh` from the latest release.
+2. Register the Firefox native messaging host once so Firefox allows `keepasswm@wmdanor.dev` to talk to `keepassxc-proxy`:
    ```bash
    chmod +x install-native-host.sh
    ./install-native-host.sh
-   # Or specify a custom side-by-side KeePassXC build:
+   # Or specify a custom side-by-side KeePassWM build:
    ./install-native-host.sh --proxy /path/to/keepassxc-proxy
    ```
 3. Install the `.xpi` in Firefox:
@@ -48,21 +54,21 @@ cd keepassxc-firefox-extension
 ```
 *(Pass `--proxy /path/to/keepassxc-proxy` if your `keepassxc-proxy` is in a custom location.)*
 
-Ensure **Enable browser integration** is enabled in KeePassXC's settings.
+Ensure **Enable browser integration** is enabled in KeePassWM's settings.
 
-## Recommended KeePassXC Settings
+## Recommended KeePassWM Settings
 
-In **KeePassXC → Settings → Browser Integration → Advanced**:
+In **KeePassWM → Settings → Browser Integration → Advanced**:
 - **Allow limited access to all entries in connected databases** — enables browsing and searching the **Vault** tab.
-- **Never ask before accessing credentials** — avoids per-entry confirmation popups and prevents KeePassXC from modifying your `.kdbx` file on every autofill.
+- **Never ask before accessing credentials** — avoids per-entry confirmation popups and prevents KeePassWM from modifying your `.kdbx` file on every autofill.
 
-## Linux Wayland — Raising KeePassXC Window
+## Linux Wayland — Raising KeePassWM Window
 
-Wayland compositors block background apps from stealing focus over Firefox, which can cause **Open in KeePassXC** and **Unlock KeePassXC** to only highlight the taskbar entry.
+Wayland compositors block background apps from stealing focus over Firefox, which can cause **Open in KeePassWM** and **Unlock KeePassWM** to only highlight the taskbar entry.
 
 ### KDE Plasma (Wayland / X11)
 1. Open **System Settings → Window Management → Window Rules → Add New…**
-2. Match **Window class (application)**: `keepassxc` (Substring match, or use **Detect Window Properties**).
+2. Match **Window class (application)**: `keepasswm` (Substring match, or use **Detect Window Properties**).
 3. Click **Add Property…** → **Focus stealing prevention** → **Force** → **None**, then **Apply**.
 
 ### GNOME (Wayland)
@@ -70,7 +76,7 @@ Install the **Grand Theft Focus** or **Window Is Ready - Notification Remover** 
 
 ## Keyboard Shortcuts
 
-- `Alt+Shift+K`: Open KeePassXC Modern popup
+- `Alt+Shift+K`: Open KeePassWM popup
 - `Alt+Shift+L`: Trigger inline autofill on the active page
 - `Alt+Shift+G`: Open inline password generator
 

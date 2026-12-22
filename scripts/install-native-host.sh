@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HOST_NAME="org.keepassxc.keepassxc_modern"
-EXT_ID="keepassxc-modern@wmdanor.dev"
+HOST_NAME="io.github.wmdanor.keepasswm"
+EXT_ID="keepasswm@wmdanor.dev"
 PROXY_PATH=""
 UNINSTALL=0
 
@@ -44,6 +44,7 @@ fi
 
 if [[ -z "$PROXY_PATH" ]]; then
   for candidate in \
+    "$HOME/.local/opt/keepasswm/bin/keepassxc-proxy" \
     "$HOME/.local/opt/keepassxc-modern/bin/keepassxc-proxy" \
     "$(command -v keepassxc-proxy 2>/dev/null || true)" \
     "/usr/bin/keepassxc-proxy" \
@@ -76,7 +77,7 @@ mkdir -p "$TARGET_DIR"
 cat > "$MANIFEST_FILE" <<EOF
 {
   "name": "$HOST_NAME",
-  "description": "KeePassXC Modern integration with native messaging support",
+  "description": "KeePassWM integration with native messaging support",
   "path": "$PROXY_PATH",
   "type": "stdio",
   "allowed_extensions": [
@@ -90,4 +91,4 @@ echo "  Manifest: $MANIFEST_FILE"
 echo "  Proxy:    $PROXY_PATH"
 echo "  Ext ID:   $EXT_ID"
 echo ""
-echo "Make sure 'Enable browser integration' is turned on in KeePassXC settings."
+echo "Make sure 'Enable browser integration' is turned on in KeePassWM settings."

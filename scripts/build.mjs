@@ -61,7 +61,7 @@ async function runBuild() {
       sourcemap: isWatch,
       lib: {
         entry: resolve(root, 'src/background/index.ts'),
-        name: 'KeePassXCModernBackground',
+        name: 'KeePassWMBackground',
         formats: ['iife'],
         fileName: () => 'background.js',
       },
@@ -86,7 +86,7 @@ async function runBuild() {
       sourcemap: isWatch,
       lib: {
         entry: resolve(root, 'src/content/index.ts'),
-        name: 'KeePassXCModernContent',
+        name: 'KeePassWMContent',
         formats: ['iife'],
         fileName: () => 'content.js',
       },
@@ -110,7 +110,7 @@ async function runBuild() {
       sourcemap: isWatch,
       lib: {
         entry: resolve(root, 'src/content/passkeys-page.ts'),
-        name: 'KeePassXCModernPasskeys',
+        name: 'KeePassWMPasskeys',
         formats: ['iife'],
         fileName: () => 'passkeys-page.js',
       },

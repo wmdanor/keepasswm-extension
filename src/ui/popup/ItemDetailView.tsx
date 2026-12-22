@@ -117,7 +117,7 @@ export function ItemDetailView({
                 setEntry(exact);
                 if (!exact) {
                   setCredsNote(
-                    'KeePassXC did not return credentials for this URL (it may be expired, excluded from browser access, or require confirmation).',
+                    'KeePassWM did not return credentials for this URL (it may be expired, excluded from browser access, or require confirmation).',
                   );
                 }
               })
@@ -125,7 +125,7 @@ export function ItemDetailView({
                 if (cancelled) return;
                 setEntry(null);
                 setCredsNote(
-                  err instanceof Error ? err.message : 'Could not load credentials from KeePassXC.',
+                  err instanceof Error ? err.message : 'Could not load credentials from KeePassWM.',
                 );
               })
               .finally(() => {
@@ -136,7 +136,7 @@ export function ItemDetailView({
           setEntry(null);
           setLoadingCreds(false);
           setCredsNote(
-            'This entry has no website address. KeePassXC browser integration only exposes username/password for entries with one — 2FA codes still work below if configured.',
+            'This entry has no website address. KeePassWM browser integration only exposes username/password for entries with one — 2FA codes still work below if configured.',
           );
         }
       }
@@ -334,13 +334,13 @@ export function ItemDetailView({
               const msg = err instanceof Error ? err.message : String(err);
               setCredsNote(
                 err instanceof BgError && err.code === KeePassErrorCode.INCORRECT_ACTION
-                  ? 'Your current KeePassXC desktop build does not support "open-entry" yet. Add the open-entry handler in wmdanor/keepassxc to jump straight to this item.'
+                  ? 'Your current KeePassWM desktop build does not support "open-entry" yet. Add the open-entry handler in wmdanor/keepassxc to jump straight to this item.'
                   : msg,
               );
             });
           }}
         >
-          Open in KeePassXC
+          Open in KeePassWM
         </button>
       )}
 

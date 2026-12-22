@@ -1,6 +1,6 @@
 # Agent Development Guide
 
-A Firefox Manifest V3 extension for KeePassXC, written in TypeScript with Preact. It handles passwords, so security comes first. These rules apply to every AI agent and contributor.
+A Firefox Manifest V3 extension for KeePassWM, written in TypeScript with Preact. It handles passwords, so security comes first. These rules apply to every AI agent and contributor.
 
 ## Use Built-In and Proven Code First
 

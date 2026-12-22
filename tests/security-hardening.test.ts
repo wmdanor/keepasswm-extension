@@ -66,7 +66,7 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
         keepassxcVersion: '2.8.0',
         databaseHash: 'hash',
         associationId: 'id',
-        nativeHost: 'org.keepassxc.keepassxc_modern',
+        nativeHost: 'io.github.wmdanor.keepasswm',
         lastError: null,
         lastErrorCode: null,
         lastConnectedAt: Date.now(),

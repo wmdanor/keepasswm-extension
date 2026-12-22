@@ -14,8 +14,8 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       echo "Usage: $0 [--proxy /path/to/keepassxc-proxy]"
       echo ""
-      echo "Builds the Firefox extension, packages keepassxc-modern-firefox.xpi,"
-      echo "and registers the Firefox native messaging host for KeePassXC."
+      echo "Builds the Firefox extension, packages keepasswm-firefox.xpi,"
+      echo "and registers the Firefox native messaging host for KeePassWM."
       exit 0
       ;;
     *)
@@ -43,10 +43,10 @@ echo "==> Registering Firefox native messaging host..."
 echo ""
 echo "Build & native host registration complete!"
 echo "  Unpacked manifest: $REPO_ROOT/dist/manifest.json"
-echo "  Packaged XPI:      $REPO_ROOT/keepassxc-modern-firefox.xpi"
+echo "  Packaged XPI:      $REPO_ROOT/keepasswm-firefox.xpi"
 echo ""
 echo "Next step — install in Firefox:"
 echo "  • Temporary (any Firefox): about:debugging#/runtime/this-firefox -> Load Temporary Add-on -> dist/manifest.json"
 echo "  • Persistent (Firefox Dev Edition / Nightly / LibreWolf / Waterfox):"
 echo "      1. Set xpinstall.signatures.required = false in about:config"
-echo "      2. Open about:addons -> gear icon -> Install Add-on From File... -> keepassxc-modern-firefox.xpi"
+echo "      2. Open about:addons -> gear icon -> Install Add-on From File... -> keepasswm-firefox.xpi"
