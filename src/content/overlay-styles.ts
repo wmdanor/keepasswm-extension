@@ -5,7 +5,10 @@
 export const OVERLAY_CSS = `
 :host {
   all: initial;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Ubuntu, sans-serif;
+  font-family: system-ui, "Segoe UI", Inter, Roboto, Ubuntu, sans-serif;
+  color-scheme: light;
+  scrollbar-width: thin;
+  scrollbar-color: var(--kp-text-subtle) transparent;
   --kp-bg: #ffffff;
   --kp-bg-elevated: #f6f8fa;
   --kp-border: rgba(15, 23, 42, 0.14);
@@ -31,6 +34,7 @@ export const OVERLAY_CSS = `
 @media (prefers-color-scheme: dark) {
   :host([data-theme="system"]),
   :host(:not([data-theme])) {
+    color-scheme: dark;
     --kp-bg: #1e2228;
     --kp-bg-elevated: #262b33;
     --kp-border: rgba(255, 255, 255, 0.14);
@@ -51,6 +55,7 @@ export const OVERLAY_CSS = `
 }
 
 :host([data-theme="dark"]) {
+  color-scheme: dark;
   --kp-bg: #1e2228;
   --kp-bg-elevated: #262b33;
   --kp-border: rgba(255, 255, 255, 0.14);
@@ -71,6 +76,12 @@ export const OVERLAY_CSS = `
 
 * {
   box-sizing: border-box;
+}
+
+/* Browsers give form controls a font of their own, in Chromium one that may not be installed */
+button,
+input {
+  font-family: inherit;
 }
 
 .kp-badge-btn {
@@ -308,6 +319,9 @@ export const OVERLAY_CSS = `
   background: var(--kp-bg);
   border: 1px solid var(--kp-border);
   border-radius: var(--kp-radius-control);
+}
+
+.kp-gen-preview > span {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
   word-break: break-all;
@@ -319,6 +333,7 @@ export const OVERLAY_CSS = `
   justify-content: center;
   width: 24px;
   height: 24px;
+  padding: 0;
   border: none;
   border-radius: var(--kp-radius-item);
   background: transparent;

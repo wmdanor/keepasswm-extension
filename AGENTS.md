@@ -1,6 +1,6 @@
 # Agent Development Guide
 
-A Firefox Manifest V3 extension for KeePassWM, written in TypeScript with Preact. It handles passwords, so security comes first. These rules apply to every AI agent and contributor.
+A Manifest V3 extension for KeePassWM for Firefox and Chromium-based browsers, written in TypeScript with Preact. It handles passwords, so security comes first. These rules apply to every AI agent and contributor.
 
 This repository is [`wmdanor/keepasswm-extension`](https://github.com/wmdanor/keepasswm-extension), before `wmdanor/keepassxc-firefox-extension`. It works with the desktop app in [`wmdanor/keepasswm-desktop`](https://github.com/wmdanor/keepasswm-desktop). The Android app is in [`wmdanor/keepasswm-android`](https://github.com/wmdanor/keepasswm-android).
 
@@ -30,7 +30,7 @@ Choose in this order:
 | Extension APIs | `browser.*` instead of page-level workarounds |
 
 - Do not take structured formats apart with `split`, `indexOf`, `substring`, or a regex when a parser exists. Reject what the parser rejects instead of falling back to string handling.
-- Check that a built-in exists in the `strict_min_version` set in `manifest.json` before using it.
+- Check that a built-in exists in the oldest supported browsers, `strict_min_version` and `minimum_chrome_version` in `scripts/manifest.mjs`, before using it.
 - When you touch code that breaks this rule, replace the hand-written part if it is in scope. Otherwise mention it in the PR description.
 - When reviewing or auditing, treat a hand-written version of any of the above as a finding.
 
@@ -43,7 +43,29 @@ Choose in this order:
 | Install dependencies | `npm ci --ignore-scripts` |
 | Type check | `npm run typecheck` |
 | Run tests | `npm test` |
-| Build into `dist/` | `npm run build` |
+| Build into `dist/firefox/` and `dist/chromium/` | `npm run build` |
+
+---
+
+## Two Browsers, One Codebase
+
+Both builds contain the same code. Keep it that way:
+
+- Use the `browser.*` namespace, never `chrome.*`. Chromium has it from version 148.
+- Put shared manifest keys in `manifest.json`, and keys or permissions for one browser in `scripts/manifest.mjs`.
+- Where the browsers differ, check for the API at run time, not for the browser's name.
+- The background script is an event page in Firefox and a service worker in Chromium. It has no `document` or `window`, and the browser can stop it when idle, so do not rely on variables to outlive an event.
+- Never change the `key` in `scripts/manifest.mjs`. It sets the extension ID, which the desktop app allows by name.
+
+### Expected differences in appearance
+
+The browser draws these parts, so they differ between Firefox and Chromium. Do not report them as bugs or try to work around them:
+
+- **Outer corners and frame of the toolbar popup.** Firefox rounds every extension popup (24px in Firefox 162) and Chromium keeps them square. Rounding our page inside the popup only leaves dark triangles in Chromium's corners.
+- **Details of native controls:** slider handles, arrows in select and number fields, and the shape of scrollbars. Our CSS sets only their colors and the scrollbar width.
+- **The interface font,** which follows the desktop's font through `system-ui`.
+
+Everything else should match. Browsers give buttons and fields their own font, color and padding, so set these explicitly, and compare the real popup in both browsers after a change to the styles.
 
 ---
 

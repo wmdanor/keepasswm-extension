@@ -20,8 +20,9 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       echo "Usage: $0 [--proxy /path/to/keepassxc-proxy] [--no-pull]"
       echo ""
-      echo "Pulls the current branch, builds the Firefox extension, connects it to"
-      echo "KeePassWM and installs it. Run it again to update."
+      echo "Pulls the current branch, builds the extension, connects it to"
+      echo "KeePassWM and installs it in Firefox. Chromium-based browsers get the released"
+      echo "extension and update it themselves. Run it again to update."
       echo ""
       echo "  --proxy PATH   Use this keepassxc-proxy or KeePassWM AppImage"
       echo "  --no-pull      Build the code as it is"
@@ -59,20 +60,31 @@ echo "==> Building the extension..."
 npm ci --ignore-scripts --no-audit --no-fund
 npm run package
 
+echo "==> Connecting Chromium-based browsers..."
+CHROMIUM_ARGS=(--keep)
+[[ ${#INSTALL_ARGS[@]} -eq 0 ]] || CHROMIUM_ARGS=("${INSTALL_ARGS[@]}")
+[[ "$(uname -s)" != "Linux" ]] || CHROMIUM_ARGS+=(--extension)
+"$SCRIPT_DIR/install-native-host.sh" --browser chromium "${CHROMIUM_ARGS[@]}" \
+  || echo "Chromium-based browsers are not connected to KeePassWM." >&2
+echo ""
+echo "Chromium-based browsers install the released extension at their next start and update it themselves."
+echo "To test your own build there instead, see 'Development & Tests' in the README."
+echo ""
+
 if "$SCRIPT_DIR/install-unsigned.sh" --check 2>/dev/null; then
   echo "==> Installing in Firefox..."
   exec "$SCRIPT_DIR/install-unsigned.sh" --xpi "$REPO_ROOT/keepasswm-firefox.xpi" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
 fi
 
 echo "==> Registering Firefox native messaging host..."
-"$SCRIPT_DIR/install-native-host.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
+"$SCRIPT_DIR/install-native-host.sh" --browser firefox ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
 
 echo ""
 echo "The extension is built, but this Firefox cannot keep an unsigned one by itself:"
 "$SCRIPT_DIR/install-unsigned.sh" --check || true
 echo ""
 echo "Install it by hand:"
-echo "  • Temporary (any Firefox): about:debugging#/runtime/this-firefox -> Load Temporary Add-on -> $REPO_ROOT/dist/manifest.json"
+echo "  • Temporary (any Firefox): about:debugging#/runtime/this-firefox -> Load Temporary Add-on -> $REPO_ROOT/dist/firefox/manifest.json"
 echo "  • Persistent (Firefox Dev Edition / Nightly / LibreWolf / Waterfox):"
 echo "      1. Set xpinstall.signatures.required = false in about:config"
 echo "      2. Open about:addons -> gear icon -> Install Add-on From File... -> $REPO_ROOT/keepasswm-firefox.xpi"

@@ -43,9 +43,19 @@ const tabMatchCounts = new Map<number, number>();
 /** Entries each page origin was given, per tab; it may only ask for the 2FA codes of those. */
 const releasedEntries = new Map<number, Map<string, Set<string>>>();
 
+// The browser stops this script when it is idle, and an event can restart it before the settings are back
+const settingsLoaded = loadSettings().then((settings) => {
+  currentSettings = settings;
+});
+
 const client = new KeePassNativeClient({
   connectNative: (hostName) => browser.runtime.connectNative(hostName),
-  loadAssociations,
+  getDisconnectError: () => browser.runtime.lastError?.message,
+  // The client asks for this before it connects, and the host name is a setting
+  loadAssociations: async () => {
+    await settingsLoaded;
+    return loadAssociations();
+  },
   saveAssociation,
   getNativeHostName: () => currentSettings.nativeHostName,
   onStatusChange: (status) => {
@@ -269,6 +279,8 @@ async function handleRequest(
     if (!fromExtensionPage && !isAllowedFromContentScript(req.type)) {
       return { ok: false, error: 'Not allowed from a web page' };
     }
+
+    await settingsLoaded;
 
     switch (req.type) {
       case 'GET_STATUS':
@@ -533,14 +545,9 @@ browser.commands.onCommand.addListener((command) => {
   });
 });
 
-// Fires even if Firefox has stopped this background script in the meantime
+// Fires even if the browser has stopped this background script in the meantime
 browser.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === CLIPBOARD_ALARM) void clearCopiedSecret();
 });
 
-async function bootstrap(): Promise<void> {
-  currentSettings = await loadSettings();
-  client.start();
-}
-
-void bootstrap();
+client.start();

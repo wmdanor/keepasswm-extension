@@ -1,11 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const session = new Map<string, unknown>();
 const createAlarm = vi.fn();
 const clearAlarm = vi.fn(async () => true);
 let clipboard = '';
+const offscreen = { createDocument: vi.fn(async () => {}), closeDocument: vi.fn(async () => {}) };
+const sendToOffscreen = vi.fn(async (_message: unknown) => true);
 
-vi.stubGlobal('browser', {
+const browserApi = {
   storage: {
     session: {
       get: async (key: string) => (session.has(key) ? { [key]: session.get(key) } : {}),
@@ -15,13 +17,13 @@ vi.stubGlobal('browser', {
     },
   },
   alarms: { create: createAlarm, clear: clearAlarm },
-});
+  runtime: { sendMessage: sendToOffscreen },
+};
+
+const readText = vi.fn(async () => clipboard);
 Object.defineProperty(navigator, 'clipboard', {
   configurable: true,
-  value: {
-    readText: async () => clipboard,
-    writeText: async (text: string) => void (clipboard = text),
-  },
+  value: { readText, writeText: async (text: string) => void (clipboard = text) },
 });
 
 /** Imports the module afresh, as Firefox does after it stopped an idle background script. */
@@ -34,8 +36,12 @@ describe('background/clipboard', () => {
   beforeEach(() => {
     session.clear();
     vi.clearAllMocks();
+    readText.mockImplementation(async () => clipboard);
     clipboard = 'secret';
+    vi.stubGlobal('browser', browserApi);
   });
+
+  afterEach(() => vi.useRealTimers());
 
   it('clears the secret even if the background script was stopped in between', async () => {
     const before = await startBackground();
@@ -64,5 +70,35 @@ describe('background/clipboard', () => {
     expect(createAlarm).not.toHaveBeenCalled();
     await clearCopiedSecret();
     expect(clipboard).toBe('secret');
+  });
+
+  it('uses an offscreen page in Chromium, where the background script cannot read the clipboard', async () => {
+    vi.stubGlobal('browser', { ...browserApi, offscreen });
+    readText.mockRejectedValue(new Error('Read not supported in Worker'));
+    const { scheduleClipboardClear, clearCopiedSecret } = await startBackground();
+    await scheduleClipboardClear('secret', 60);
+    sendToOffscreen.mockRejectedValueOnce(new Error('page crashed'));
+    await clearCopiedSecret();
+    expect(sendToOffscreen).toHaveBeenCalledWith({
+      type: 'OFFSCREEN_CLEAR_CLIPBOARD',
+      digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    expect(offscreen.closeDocument).toHaveBeenCalledOnce();
+
+    await clearCopiedSecret();
+    expect(offscreen.createDocument).toHaveBeenCalledOnce();
+  });
+
+  it('does not wait for the alarm when Chromium would delay it, and restarts for a new copy', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { scheduleClipboardClear } = await startBackground();
+    await scheduleClipboardClear('first', 15);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await scheduleClipboardClear('secret', 15);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(clipboard).toBe('secret');
+    await vi.advanceTimersByTimeAsync(5_000);
+    vi.useRealTimers();
+    await vi.waitFor(() => expect(clipboard).toBe(''));
   });
 });

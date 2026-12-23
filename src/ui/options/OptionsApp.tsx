@@ -69,7 +69,7 @@ export function OptionsApp() {
             KeePassWM Settings
           </h1>
           <div style={{ color: 'var(--kp-text-info)', marginTop: '4px', fontSize: '12.5px' }}>
-            Firefox extension · Self-healing native messaging &amp; ModernTheme UI
+            Browser extension · Self-healing native messaging &amp; ModernTheme UI
           </div>
         </div>
         {notice && <span class="strength-pill" style={{ background: 'var(--kp-accent-soft)', color: 'var(--kp-accent)' }}>{notice}</span>}
@@ -299,7 +299,7 @@ export function OptionsApp() {
           <div>
             <div class="setting-title">KDE Plasma (Wayland / X11) — Allow Window Raise</div>
             <div class="setting-desc">
-              Wayland blocks background apps from raising over Firefox. To make{' '}
+              Wayland blocks background apps from raising over the browser. To make{' '}
               <strong>Open in KeePassWM</strong> and <strong>Unlock</strong> pop to the front, open{' '}
               <strong>System Settings → Window Management → Window Rules → Add New…</strong>, match{' '}
               <strong>Window class (application)</strong> containing <code>keepasswm</code>, and add{' '}

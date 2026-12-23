@@ -38,38 +38,40 @@ jobs:
       - name: Run unit and integration tests
         run: npm test
 
-      - name: Build Firefox extension
+      - name: Build extension for Firefox and Chromium
         run: npm run build
 
       - name: Verify extension bundle and manifest
         run: |
           node -e '
             const fs = require("node:fs");
-            const required = [
-              "dist/manifest.json",
-              "dist/background.js",
-              "dist/content.js",
-              "dist/passkeys-page.js",
-              "dist/popup/index.html",
-              "dist/options/index.html",
-              "dist/icons/icon-16.svg",
-              "dist/icons/icon-32.svg",
-              "dist/icons/icon-48.svg",
-              "dist/icons/icon-128.svg",
-            ];
-            for (const file of required) {
-              if (!fs.existsSync(file)) {
-                throw new Error("Missing required build output: " + file);
+            const pages = {
+              firefox: ["popup", "options"],
+              chromium: ["popup", "options", "offscreen"],
+            };
+            for (const [browser, names] of Object.entries(pages)) {
+              const dist = `dist/${browser}/`;
+              const manifest = JSON.parse(fs.readFileSync(`${dist}manifest.json`, "utf8"));
+              const required = [
+                "background.js",
+                "content.js",
+                "passkeys-page.js",
+                ...names.map((name) => `${name}/index.html`),
+                ...Object.values(manifest.icons),
+              ];
+              for (const file of required) {
+                if (!fs.existsSync(dist + file)) {
+                  throw new Error("Missing required build output: " + dist + file);
+                }
               }
+              if (manifest.manifest_version !== 3) {
+                throw new Error("Expected manifest_version 3");
+              }
+              if (!(browser === "firefox" ? manifest.browser_specific_settings?.gecko?.id : manifest.key)) {
+                throw new Error("Missing extension ID for " + browser);
+              }
+              console.log("Verified manifest and all build artifacts:", browser, manifest.version);
             }
-            const manifest = JSON.parse(fs.readFileSync("dist/manifest.json", "utf8"));
-            if (manifest.manifest_version !== 3) {
-              throw new Error("Expected manifest_version 3");
-            }
-            if (!manifest.browser_specific_settings?.gecko?.id) {
-              throw new Error("Missing gecko extension ID");
-            }
-            console.log("Verified manifest and all build artifacts:", manifest.name, manifest.version);
           '
 
       - name: Verify installer scripts syntax
@@ -77,13 +79,32 @@ jobs:
           bash -n scripts/install-native-host.sh
           bash -n scripts/install.sh
           bash -n scripts/install-unsigned.sh
+          bash -n scripts/generate-signing-key.sh
 
-      - name: Package XPI artifact
+      - name: Package extension
         run: npm run package
 
-      - name: Upload XPI artifact
+      - name: Check signing with a throwaway key
+        run: |
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$RUNNER_TEMP/test.pem"
+          TAG="v$(node -p 'require("./manifest.json").version')"
+          pack() { node scripts/pack-crx.mjs --key "$RUNNER_TEMP/test.pem" --tag "$TAG" --out "$RUNNER_TEMP/crx"; }
+          if pack 2>/dev/null; then
+            echo "::error::pack-crx.mjs accepted a key that does not match the manifest"
+            exit 1
+          fi
+          PUBLIC_KEY="$(openssl pkey -in "$RUNNER_TEMP/test.pem" -pubout -outform DER | base64 -w0)"
+          sed -i "s|^      key: '.*',|      key: '$PUBLIC_KEY',|" scripts/manifest.mjs
+          npm run build
+          pack
+          python3 -c 'import sys, xml.etree.ElementTree as e; e.parse(sys.argv[1])' "$RUNNER_TEMP/crx/updates.xml"
+          git checkout scripts/manifest.mjs
+
+      - name: Upload packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: keepasswm-firefox-xpi
-          path: keepasswm-firefox.xpi
+          name: keepasswm-extension
+          path: |
+            keepasswm-firefox.xpi
+            keepasswm-chromium.zip
           retention-days: 14

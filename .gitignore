@@ -4,3 +4,5 @@ dist/
 *.zip
 .DS_Store
 coverage/
+*.pem
+*.crx

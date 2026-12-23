@@ -1,6 +1,6 @@
-# KeePassWM for Firefox
+# KeePassWM browser extension
 
-This Firefox extension fills logins, one-time codes and passkeys from the [KeePassWM desktop app](https://github.com/wmdanor/keepasswm-desktop). It also offers to save new logins, generates passwords and lets you search your vault from the toolbar.
+This extension for Firefox and Chromium-based browsers (Chrome, Chromium, Brave, Brave Origin, Edge and Vivaldi) fills logins, one-time codes and passkeys from the [KeePassWM desktop app](https://github.com/wmdanor/keepasswm-desktop). It also offers to save new logins, generates passwords and lets you search your vault from the toolbar.
 
 Your passwords stay in the KeePass database that the desktop app opens. The extension asks the app for them, so the app must be running with the database unlocked.
 
@@ -10,7 +10,7 @@ The extension was **written from scratch**, with a design inspired by 1Password.
 
 | App | What it does |
 | :--- | :--- |
-| **KeePassWM for Firefox** (this repository) | Fills logins, one-time codes and passkeys in Firefox on the computer. |
+| **KeePassWM browser extension** (this repository) | Fills logins, one-time codes and passkeys in Firefox and Chromium-based browsers on the computer. |
 | [KeePassWM for Linux](https://github.com/wmdanor/keepasswm-desktop) | Manages your database on the computer. The extension needs it. A fork of KeePassXC. |
 | [KeePassWM for Android](https://github.com/wmdanor/keepasswm-android) | Opens the same database on your phone, with its own autofill. A fork of Keepass2Android. |
 
@@ -37,10 +37,10 @@ Firefox treats this as a new extension, so settings and pairings from KeePassXC 
 
 ## Installation
 
-Requires Firefox 128 or later.
+Requires Firefox 128 or later, or a browser based on Chromium 148 or later. For Chromium-based browsers, see [Chrome, Chromium, Brave, Edge and Vivaldi](#chrome-chromium-brave-edge-and-vivaldi).
 
 ### Option 1: Install from GitHub Releases (Recommended)
-Every release (and every post-merge build on `main` via the rolling **Nightly** prerelease) publishes a ready-to-install `.xpi`, `SHA256SUMS.txt`, and `install-native-host.sh` on the [Releases page](https://github.com/wmdanor/keepasswm-extension/releases).
+Every release (and every post-merge build on `main` via the rolling **Nightly** prerelease) publishes a ready-to-install `.xpi` for Firefox, a `.zip` for Chromium-based browsers, `SHA256SUMS.txt`, and `install-native-host.sh` on the [Releases page](https://github.com/wmdanor/keepasswm-extension/releases).
 
 1. Download `keepasswm-firefox-*.xpi` and `install-native-host.sh` from the latest release.
 2. Register the Firefox native messaging host once so Firefox allows `keepasswm@wmdanor.dev` to talk to `keepassxc-proxy`:
@@ -60,20 +60,38 @@ Every release (and every post-merge build on `main` via the rolling **Nightly** 
      ```
      It also does step 2 if needed; add `--proxy /path/to/keepassxc-proxy` for a custom build. See [Unsigned install on Linux](#unsigned-install-on-linux).
    - **Standard Firefox Release (temporary load)**:
-     Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select the `.xpi` (or `dist/manifest.json` when building from source).
+     Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select the `.xpi` (or `dist/firefox/manifest.json` when building from source).
 
 ### Option 2: One Command from a Clone
 ```bash
 git clone https://github.com/wmdanor/keepasswm-extension.git
 keepasswm-extension/scripts/install.sh
 ```
-Run the same script again to update. It pulls the current branch, builds the extension (needs Node.js with npm, and `zip`), finds KeePassWM and installs the extension, so it also works as an alias:
+Run the same script again to update. It pulls the current branch, builds the extension (needs Node.js with npm, and `zip`), finds KeePassWM and installs the extension in Firefox, so it also works as an alias:
 ```bash
 alias keepasswm-firefox='/path/to/keepasswm-extension/scripts/install.sh'
 ```
 In Fedora's Firefox the extension stays installed. In other builds the script ends with the steps to load it by hand. It finds KeePassWM in the usual places, including AppImages in `~/Programs/AppImages`, `~/Applications` and `~/Downloads`. Pass `--proxy /path/to/keepassxc-proxy` for anything else.
 
+On Linux, it also sets up Chromium-based browsers, which then [update the extension by themselves](#chrome-chromium-brave-edge-and-vivaldi).
+
 Ensure **Enable browser integration** is enabled in KeePassWM's settings.
+
+### Chrome, Chromium, Brave, Edge and Vivaldi
+On Linux, the browser downloads the extension from this repository's releases and updates it by itself, every few hours.
+
+1. Start the browser once, so that its settings folder exists.
+2. Download `install-native-host.sh` from the latest release and run it as your normal user:
+   ```bash
+   bash install-native-host.sh --browser chromium --extension
+   ```
+   It connects the extension to KeePassWM and tells every Chromium-based browser it finds to install the extension. Add `--proxy /path/to/keepassxc-proxy` if KeePassWM is not in one of the usual places. `scripts/install.sh` does the same from a clone.
+3. Restart the browser. If the extension does not appear, download `keepasswm-chromium-*.crx` from the release, open `chrome://extensions`, turn on **Developer mode** and drag the file onto the page. It updates itself in the same way.
+4. Reload the tabs that were already open.
+
+- **Remove:** run the script with `--browser chromium --uninstall`. If you remove the extension in the browser instead, the browser will not install it from the script again.
+- **Windows and macOS:** browsers there only install extensions from their stores. Unzip `keepasswm-chromium-*.zip` and load it with **Load unpacked** in `chrome://extensions`; it does not update itself.
+- **Flatpak and Snap browsers** are not supported.
 
 ### Unsigned install on Linux
 `install-unsigned.sh` copies the `.xpi` into `/usr/share/mozilla/extensions`, where Firefox does not require a signature. Only root can write there, and it leaves signature checks on for everything else.
@@ -91,7 +109,7 @@ In **KeePassWM → Settings → Browser Integration → Advanced**:
 
 ## Linux Wayland — Raising KeePassWM Window
 
-Wayland compositors block background apps from stealing focus over Firefox, which can cause **Open in KeePassWM** and **Unlock KeePassWM** to only highlight the taskbar entry.
+Wayland compositors block background apps from stealing focus over the browser, which can cause **Open in KeePassWM** and **Unlock KeePassWM** to only highlight the taskbar entry.
 
 ### KDE Plasma (Wayland / X11)
 1. Open **System Settings → Window Management → Window Rules → Add New…**
@@ -114,6 +132,11 @@ npm run typecheck
 npm test
 npm run build:watch
 ```
+
+Firefox and Chromium share all source code. `npm run build` writes `dist/firefox` and `dist/chromium`, which differ only in the manifest and one small page that clears the clipboard in Chromium. To try your own build there, remove the installed extension, open `chrome://extensions`, turn on **Developer mode** and load `dist/chromium` with **Load unpacked**.
+
+### Releasing
+Publish a release with a `v*` tag that matches the version in `manifest.json`. The workflow attaches the packages, then waits for the maintainer to approve the signed Chromium extension. Browsers pick up the update after that. The signing key comes from `scripts/generate-signing-key.sh`; keep a backup, because installed copies only accept updates signed with the same key.
 
 ## Credits
 

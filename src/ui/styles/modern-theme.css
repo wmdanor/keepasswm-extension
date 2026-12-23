@@ -28,9 +28,16 @@
   --kp-radius-item: 5px;
   --kp-radius-track: 3px;
 
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Ubuntu, sans-serif;
+  font-family: system-ui, "Segoe UI", Inter, Roboto, Ubuntu, sans-serif;
   font-size: 13px;
   color-scheme: light dark;
+  accent-color: var(--kp-accent);
+  scrollbar-width: thin;
+  scrollbar-color: var(--kp-text-info) transparent;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -62,6 +69,7 @@
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --kp-window-bg: #171a1f;
   --kp-pane-bg: #1d2127;
   --kp-card-bg: #232830;
@@ -97,6 +105,20 @@ body {
   background: var(--kp-window-bg);
   color: var(--kp-text-primary);
   -webkit-font-smoothing: antialiased;
+}
+
+/* Chromium gives the body of extension pages its own font and a size of 75% */
+body {
+  font-family: inherit;
+  font-size: inherit;
+}
+
+/* Browsers give form controls a font of their own, in Chromium one that may not be installed */
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 .popup-shell {
@@ -200,6 +222,7 @@ body {
   justify-content: center;
   width: 28px;
   height: 28px;
+  padding: 0;
   border: 1px solid transparent;
   border-radius: var(--kp-radius-control);
   background: transparent;
@@ -291,6 +314,7 @@ body {
 
 .seg-btn {
   height: 26px;
+  padding: 0;
   border: none;
   border-radius: var(--kp-radius-item);
   background: transparent;
@@ -412,6 +436,8 @@ body {
   color: var(--kp-text-primary);
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 110ms ease, border-color 110ms ease;
 }
@@ -510,6 +536,8 @@ body {
   bottom: 10px;
   left: 50%;
   transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 24px);
   padding: 6px 12px;
   border-radius: 999px;
   background: var(--kp-text-primary);

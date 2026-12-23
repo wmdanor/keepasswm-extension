@@ -228,4 +228,28 @@ describe('KeePassNativeClient reply validation', () => {
       client.dispose();
     }
   });
+
+  it('reports why the port closed in browsers that do not set port.error', async () => {
+    const server = new MockKeePassServer();
+    const client = new KeePassNativeClient({
+      connectNative: () => {
+        const port = server.createPort();
+        const { addListener } = port.onDisconnect;
+        // Chromium reports a missing host this way: a port that closes, not an exception
+        port.onDisconnect.addListener = (cb) => {
+          addListener(cb);
+          queueMicrotask(() => cb(port));
+        };
+        return port;
+      },
+      getDisconnectError: () => 'Specified native messaging host not found.',
+      loadAssociations: async () => ({}),
+      saveAssociation: async () => {},
+      getNativeHostName: () => 'io.github.wmdanor.keepasswm',
+      healthCheckIntervalMs: 0,
+    });
+    const status = await client.wake();
+    client.dispose();
+    expect(status.lastError).toContain('Specified native messaging host not found.');
+  });
 });
