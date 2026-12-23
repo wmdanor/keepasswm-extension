@@ -1,2 +1,4 @@
-- The Chromium extension is now signed, so Chrome, Chromium, Brave, Edge and Vivaldi can install it once and keep it up to date.
-- The extension itself works the same as in 0.4.0.
+- The suggestion menu no longer opens again after you pick a login, so it does not cover the sign-in button.
+- Clicking a login field opens the menu even if the field was already selected, as on GitHub's sign-in page.
+- The extension no longer offers to save a login that it has just filled, or a saved password on sites that ask for the username in an earlier step.
+- The install script no longer says that it installs the extension in Google Chrome. It now explains how to add it there by hand.
