@@ -136,7 +136,15 @@ npm run build:watch
 Firefox and Chromium share all source code. `npm run build` writes `dist/firefox` and `dist/chromium`, which differ only in the manifest and one small page that clears the clipboard in Chromium. To try your own build there, remove the installed extension, open `chrome://extensions`, turn on **Developer mode** and load `dist/chromium` with **Load unpacked**.
 
 ### Releasing
-Raise the version with `npm version <version> --no-git-tag-version`, and set the same version in `manifest.json`. When that reaches `main`, the workflow signs the Chromium extension and publishes the release with its tag. Browsers pick up the update after that. The signing key comes from `scripts/generate-signing-key.sh`; keep a backup, because installed copies only accept updates signed with the same key.
+Merging a pull request titled `Release <version>` publishes that version. Other merges only update the nightly prerelease, and CI refuses a version change in any other pull request.
+
+In the release pull request:
+1. Run `npm version <version> --no-git-tag-version`, and set the same version in `manifest.json`.
+2. Replace the text in `RELEASE_NOTES.md` with what is new in this version.
+
+After the merge, the workflow signs the Chromium extension and publishes the release with its tag, and browsers pick up the update. If that fails, run the **Build & Release** workflow by hand on `main` to try again.
+
+The signing key comes from `scripts/generate-signing-key.sh`. Keep a backup, because installed copies only accept updates signed with the same key.
 
 ## Credits
 

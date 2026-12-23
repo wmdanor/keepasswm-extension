@@ -14,7 +14,7 @@ case "${1:-}" in
     echo ""
     echo "Creates $KEY_FILE, stores it as a secret"
     echo "in the 'release' environment of $REPO, and prints the public key."
-    echo "That environment only runs on the main branch, and asks you to approve each run."
+    echo "That environment only runs on the main branch."
     echo "An existing key is kept, so it is safe to run this again."
     exit 0
     ;;
@@ -44,11 +44,11 @@ fi
 
 echo "Setting up the 'release' environment of $REPO..."
 gh api -X PUT "repos/$REPO/environments/release" --silent \
-  -F "reviewers[][type]=User" -F "reviewers[][id]=$(gh api user --jq .id)" \
+  -F "reviewers=null" \
   -F "deployment_branch_policy[protected_branches]=false" \
   -F "deployment_branch_policy[custom_branch_policies]=true"
 POLICIES="repos/$REPO/environments/release/deployment-branch-policies"
-# Only main may use the key, because its rules require a pull request and passing checks
+# Only main may use the key. Its rules require a pull request, and merging a release pull request is the approval
 gh api "$POLICIES" --jq '.branch_policies[] | select(.type != "branch" or .name != "main") | .id' |
   while read -r id; do
     gh api -X DELETE "$POLICIES/$id" --silent

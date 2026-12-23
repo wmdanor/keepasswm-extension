@@ -3,6 +3,8 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    # `edited` because the title decides whether a pull request may change the version
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 
@@ -21,7 +23,33 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          # The base of the pull request too
+          fetch-depth: 2
           persist-credentials: false
+
+      - name: Check that only a release pull request changes the version
+        if: github.event_name == 'pull_request'
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          VERSION="$(jq -r .version manifest.json)"
+          BASE_VERSION="$(git show HEAD^1:manifest.json | jq -r .version)"
+          if [[ "$VERSION" == "$BASE_VERSION" ]]; then
+            echo "The version stays $VERSION, so merging this publishes no release."
+            exit 0
+          fi
+          if [[ "$TITLE" != "Release $VERSION" ]]; then
+            echo "::error::Merging this would publish $VERSION. Title it 'Release $VERSION', or keep version $BASE_VERSION."
+            exit 1
+          fi
+          if git diff --quiet HEAD^1 HEAD -- RELEASE_NOTES.md; then
+            echo "::error::Write what is new in $VERSION in RELEASE_NOTES.md."
+            exit 1
+          fi
+          if [[ "$(jq -r .version package.json)" != "$VERSION" ]]; then
+            echo "::error::package.json and manifest.json have different versions."
+            exit 1
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
