@@ -1,6 +1,6 @@
 # KeePassWM — Firefox Extension
 
-A ground-up, modern Firefox Manifest V3 extension for the [KeePassWM](https://github.com/wmdanor/keepassxc) desktop app, inspired by 1Password's clean UX.
+A ground-up, modern Firefox Manifest V3 extension for the [KeePassWM](https://github.com/wmdanor/keepasswm-desktop) desktop app, inspired by 1Password's clean UX.
 
 KeePassWM is an independent fork of [KeePassXC](https://keepassxc.org) and speaks the KeePassXC browser protocol. It is not made or endorsed by the KeePassXC team.
 
@@ -30,7 +30,7 @@ Firefox treats this as a new extension, so settings and pairings from KeePassXC 
 Requires Firefox 128 or later.
 
 ### Option 1: Install from GitHub Releases (Recommended)
-Every release (and every post-merge build on `main` via the rolling **Nightly** prerelease) publishes a ready-to-install `.xpi`, `SHA256SUMS.txt`, and `install-native-host.sh` on the [Releases page](https://github.com/wmdanor/keepassxc-firefox-extension/releases).
+Every release (and every post-merge build on `main` via the rolling **Nightly** prerelease) publishes a ready-to-install `.xpi`, `SHA256SUMS.txt`, and `install-native-host.sh` on the [Releases page](https://github.com/wmdanor/keepasswm-firefox/releases).
 
 1. Download `keepasswm-firefox-*.xpi` and `install-native-host.sh` from the latest release.
 2. Register the Firefox native messaging host once so Firefox allows `keepasswm@wmdanor.dev` to talk to `keepassxc-proxy`:
@@ -54,12 +54,12 @@ Every release (and every post-merge build on `main` via the rolling **Nightly** 
 
 ### Option 2: One Command from a Clone
 ```bash
-git clone https://github.com/wmdanor/keepassxc-firefox-extension.git
-keepassxc-firefox-extension/scripts/install.sh
+git clone https://github.com/wmdanor/keepasswm-firefox.git
+keepasswm-firefox/scripts/install.sh
 ```
 Run the same script again to update. It pulls the current branch, builds the extension (needs Node.js with npm), finds KeePassWM and installs the extension, so it also works as an alias:
 ```bash
-alias keepasswm-firefox='/path/to/keepassxc-firefox-extension/scripts/install.sh'
+alias keepasswm-firefox='/path/to/keepasswm-firefox/scripts/install.sh'
 ```
 In Fedora's Firefox the extension stays installed. In other builds the script ends with the steps to load it by hand. It finds KeePassWM in the usual places, including AppImages in `~/Programs/AppImages`, `~/Applications` and `~/Downloads`. Pass `--proxy /path/to/keepassxc-proxy` for anything else.
 
