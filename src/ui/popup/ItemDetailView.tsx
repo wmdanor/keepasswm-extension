@@ -334,7 +334,7 @@ export function ItemDetailView({
               const msg = err instanceof Error ? err.message : String(err);
               setCredsNote(
                 err instanceof BgError && err.code === KeePassErrorCode.INCORRECT_ACTION
-                  ? 'Your current KeePassWM desktop build does not support "open-entry" yet. Add the open-entry handler in wmdanor/keepassxc to jump straight to this item.'
+                  ? 'Your current KeePassWM desktop build does not support "open-entry" yet. Add the open-entry handler in wmdanor/keepasswm-desktop to jump straight to this item.'
                   : msg,
               );
             });
