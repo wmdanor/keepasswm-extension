@@ -151,18 +151,7 @@ jobs:
       - name: Sign the extension and write the update manifest
         env:
           CHROMIUM_SIGNING_KEY: ${{ secrets.CHROMIUM_SIGNING_KEY }}
-        run: |
-          if [[ -z "$CHROMIUM_SIGNING_KEY" ]]; then
-            echo "::error::The release environment has no signing key. Run scripts/generate-signing-key.sh."
-            exit 1
-          fi
-          (cd release-assets && sha256sum -c SHA256SUMS.txt)
-          unzip -q "release-assets/keepasswm-chromium-${GITHUB_REF_NAME}.zip" -d dist/chromium
-          umask 077
-          trap 'rm -f "$RUNNER_TEMP/key.pem"' EXIT
-          printf '%s\n' "$CHROMIUM_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
-          node scripts/pack-crx.mjs --key "$RUNNER_TEMP/key.pem" --tag "$GITHUB_REF_NAME" --out signed
-          (cd signed && sha256sum "keepasswm-chromium-${GITHUB_REF_NAME}.crx" updates.xml) >> release-assets/SHA256SUMS.txt
+        run: scripts/sign-release.sh "$GITHUB_REF_NAME" release-assets signed
 
       - name: Publish the signed extension
         env:
