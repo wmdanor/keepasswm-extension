@@ -1,0 +1,143 @@
+import { beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import type { OverlayCallbacks, OverlayState } from '@content/autofill-ui';
+import { DEFAULT_SETTINGS, type BgRequest, type LoginEntry } from '@shared/types';
+
+const overlay = vi.hoisted(() => ({
+  state: null as OverlayState | null,
+  callbacks: null as OverlayCallbacks | null,
+}));
+
+vi.mock('@content/autofill-ui', () => ({
+  ShadowOverlayHost: class {
+    renderState(state: OverlayState, callbacks: OverlayCallbacks): void {
+      Object.assign(overlay, { state, callbacks });
+    }
+    raise(): void {}
+    isPresentedToUser = () => true;
+    getHostElement = () => null;
+    containsTarget = () => false;
+  },
+}));
+vi.mock('@content/passkeys-bridge', () => ({ installPasskeysBridge: () => {} }));
+
+const entry: LoginEntry = { uuid: 'u1', name: 'Site', login: 'alice', password: 'secret' };
+const sent: BgRequest[] = [];
+let onMessage: (msg: unknown) => unknown;
+let username: HTMLInputElement;
+let password: HTMLInputElement;
+
+/** Dispatches an event as if the user caused it. */
+function trusted(target: EventTarget, event: Event): void {
+  Object.defineProperty(event, 'isTrusted', { value: true });
+  target.dispatchEvent(event);
+}
+
+function click(input: HTMLInputElement): void {
+  trusted(input, new MouseEvent('mousedown', { bubbles: true, composed: true }));
+  input.focus();
+  trusted(input, new MouseEvent('click', { bubbles: true, composed: true }));
+}
+
+async function openPopover(input: HTMLInputElement): Promise<void> {
+  click(input);
+  await vi.waitFor(() => expect(overlay.state).toMatchObject({ popoverOpen: true, entries: [entry] }));
+  await vi.advanceTimersByTimeAsync(400);
+}
+
+function submit(): BgRequest | undefined {
+  sent.length = 0;
+  trusted(password.form!, new Event('submit', { bubbles: true, cancelable: true }));
+  return sent.find((m) => m.type === 'CAPTURE_SUBMITTED_LOGIN');
+}
+
+beforeAll(async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  // happy-dom does not mark the focus events it fires as trusted, as a browser does
+  document.addEventListener('focusin', (e) => Object.defineProperty(e, 'isTrusted', { value: true }), true);
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 220, 34));
+  Object.defineProperty(document, 'elementFromPoint', { value: undefined });
+  const replies: Partial<Record<BgRequest['type'], unknown>> = {
+    GET_SETTINGS: DEFAULT_SETTINGS,
+    GET_STATUS: { phase: 'ready' },
+    GET_LOGINS: [entry],
+  };
+  vi.stubGlobal('browser', {
+    runtime: {
+      sendMessage: async (req: BgRequest) => {
+        sent.push(req);
+        return { ok: true, data: replies[req.type] ?? null };
+      },
+      onMessage: { addListener: (cb: typeof onMessage) => (onMessage = cb) },
+    },
+  });
+  await import('@content/index');
+});
+
+beforeEach(async () => {
+  document.body.innerHTML = `<form action="/session">
+    <input name="username" autocomplete="username">
+    <input name="password" type="password" autocomplete="current-password">
+  </form>`;
+  [username, password] = document.querySelectorAll('input') as unknown as [HTMLInputElement, HTMLInputElement];
+  // By identity, because toEqual() takes the fields of the previous form for equal
+  await vi.waitFor(() => expect(overlay.state?.fields[1]?.input === password).toBe(true));
+});
+
+it.each(['mouse', 'keyboard'])('stays closed after filling with the %s, until the next click', async (how) => {
+  await openPopover(username);
+  // Pages may also move the focus on their own once a field is filled
+  password.addEventListener('input', () => setTimeout(() => (username.focus(), password.focus()), 50));
+  if (how === 'mouse') {
+    trusted(document.body, new MouseEvent('pointerdown', { bubbles: true }));
+    overlay.callbacks!.onSelectEntry(entry, overlay.state!.activeField!);
+  } else {
+    trusted(username, new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, composed: true }));
+  }
+  await vi.advanceTimersByTimeAsync(100);
+  expect([username.value, password.value]).toEqual(['alice', 'secret']);
+  expect(document.activeElement).toBe(password);
+  expect(overlay.state?.popoverOpen).toBe(false);
+
+  click(password);
+  expect(overlay.state).toMatchObject({ popoverOpen: true, activeField: { input: password } });
+  overlay.callbacks!.onClosePopover();
+  click(username);
+  expect(overlay.state).toMatchObject({ popoverOpen: true, activeField: { input: username } });
+  overlay.callbacks!.onClosePopover();
+});
+
+it('does not open for a focus or click made by the page', async () => {
+  await vi.advanceTimersByTimeAsync(500);
+  username.focus();
+  username.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+  expect(overlay.state?.popoverOpen).toBe(false);
+});
+
+it('stays closed after filling a generated password', async () => {
+  await openPopover(password);
+  trusted(document.body, new MouseEvent('pointerdown', { bubbles: true }));
+  overlay.callbacks!.onUseGeneratedPassword('generated', overlay.state!.activeField!);
+  expect(password.value).toBe('generated');
+  expect(overlay.state?.popoverOpen).toBe(false);
+  expect(submit()).toMatchObject({ password: 'generated', alreadySaved: false });
+});
+
+it('reports a submitted login as saved only while it is the one that was filled', async () => {
+  const origin = window.origin;
+  const fill = () => onMessage({ type: 'CMD_FILL_CREDENTIALS', expectedOrigin: origin, entry, mode: 'credentials' });
+  expect(await fill()).toBe(true);
+  expect(submit()).toMatchObject({ login: 'alice', password: 'secret', alreadySaved: true });
+
+  username.value = '';
+  expect(submit()).toMatchObject({ login: '', alreadySaved: true });
+  username.value = 'bob';
+  expect(submit()).toMatchObject({ login: 'bob', alreadySaved: false });
+  username.value = 'alice';
+  password.value = 'changed';
+  expect(submit()).toMatchObject({ password: 'changed', alreadySaved: false });
+
+  await fill();
+  onMessage({ type: 'STATUS_CHANGED', status: { phase: 'locked' } });
+  expect(submit()).toMatchObject({ alreadySaved: false });
+  onMessage({ type: 'STATUS_CHANGED', status: { phase: 'ready' } });
+});

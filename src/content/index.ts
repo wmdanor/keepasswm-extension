@@ -84,8 +84,12 @@ function isDeliberate(shownAt: number): boolean {
   return Date.now() - shownAt >= MIN_REACTION_MS && overlay.isPresentedToUser();
 }
 
+/** The login last filled into this page, so that submitting it does not offer to save it again. */
+let filledLogin: Pick<LoginEntry, 'login' | 'password'> | null = null;
+
 function clearSecrets(): void {
   entriesFetchedAt = 0;
+  filledLogin = null;
   setState({ entries: [], pendingSave: null, popoverOpen: false });
 }
 
@@ -163,10 +167,32 @@ async function fetchEntriesAsync(force = false, triggerUnlock = false): Promise<
   }
 }
 
+/**
+ * Fills a field without opening the popover on it. Filling moves the focus, and the page may move it
+ * again in response, so the click or key press that chose the login must not count for either.
+ */
+function fillField(input: HTMLInputElement, value: string): void {
+  lastTrustedGestureAt = 0;
+  fillInputValue(input, value);
+}
+
 function fillVisible(input: HTMLInputElement | null, value: string | undefined | null): boolean {
   if (!input || !value || !isElementVisible(input)) return false;
-  fillInputValue(input, value);
+  fillField(input, value);
   return true;
+}
+
+function fillPassword(input: HTMLInputElement | null, entry: LoginEntry): boolean {
+  if (!fillVisible(input, entry.password)) return false;
+  filledLogin = { login: entry.login, password: entry.password };
+  return true;
+}
+
+/** Whether this is the login that was filled. The page or the entry may not have a username. */
+function isFilledLogin(login: string, password: string): boolean {
+  if (!filledLogin || filledLogin.password !== password) return false;
+  const filledName = filledLogin.login.trim().toLowerCase();
+  return !login || !filledName || filledName === login.toLowerCase();
 }
 
 /** Fills the visible fields of a login form and reports whether anything was filled. */
@@ -194,10 +220,10 @@ async function fillEntry(
     return fillTotp(targetField?.kind === 'totp' ? targetField.input : group.totpField);
   }
   if (mode === 'username') return fillVisible(group.usernameField, entry.login);
-  if (mode === 'password') return fillVisible(group.passwordField, entry.password);
+  if (mode === 'password') return fillPassword(group.passwordField, entry);
 
   const filledUsername = fillVisible(group.usernameField, entry.login);
-  const filledPassword = fillVisible(group.passwordField, entry.password);
+  const filledPassword = fillPassword(group.passwordField, entry);
   const filledTotp = await fillTotp(group.totpField);
   return filledUsername || filledPassword || filledTotp;
 }
@@ -217,6 +243,7 @@ function captureCredentialsFromGroup(group: DetectedCredentialGroup): void {
     submitUrl,
     login,
     password,
+    alreadySaved: isFilledLogin(login, password),
   })
     .then((pending) => {
       // If SPA stays on the same page (no full reload), show the save card after a short beat
@@ -266,10 +293,10 @@ const callbacks: OverlayCallbacks = {
     }
     const group = field.group;
     if (group.passwordField && isInputAccessibleAtPoint(group.passwordField, overlay.getHostElement())) {
-      fillInputValue(group.passwordField, password);
+      fillField(group.passwordField, password);
     }
     if (group.confirmPasswordField && isInputAccessibleAtPoint(group.confirmPasswordField, overlay.getHostElement())) {
-      fillInputValue(group.confirmPasswordField, password);
+      fillField(group.confirmPasswordField, password);
     }
   },
 
@@ -380,6 +407,17 @@ function findFieldForTarget(target: EventTarget | null): DetectedField | null {
   return state.fields.find((f) => f.input === target) ?? null;
 }
 
+function openPopoverFor(field: DetectedField): void {
+  if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) return;
+  setState({
+    activeField: field,
+    popoverOpen: true,
+    showGeneratorInPopover: field.kind === 'new-password',
+    activeIndex: 0,
+  });
+  void fetchEntriesAsync(false);
+}
+
 document.addEventListener(
   'focusin',
   (event) => {
@@ -397,17 +435,18 @@ document.addEventListener(
     if (!event.isTrusted || !hasRecentTrustedGesture()) {
       return;
     }
-    if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) {
-      return;
-    }
+    openPopoverFor(field);
+  },
+  true,
+);
 
-    setState({
-      activeField: field,
-      popoverOpen: true,
-      showGeneratorInPopover: field.kind === 'new-password',
-      activeIndex: 0,
-    });
-    void fetchEntriesAsync(false);
+// A field that already has the focus, as after filling, gets no focus event when it is clicked
+document.addEventListener(
+  'click',
+  (event) => {
+    if (!event.isTrusted || state.popoverOpen) return;
+    const field = findFieldForTarget(innerTarget(event));
+    if (field) openPopoverFor(field);
   },
   true,
 );
@@ -531,6 +570,7 @@ browser.runtime.onMessage.addListener((message: unknown) => {
 
   switch (msg.type) {
     case 'STATUS_CHANGED':
+      if (msg.status.phase !== 'ready') filledLogin = null;
       setState({ status: msg.status });
       if (msg.status.phase === 'ready' && state.popoverOpen) {
         void fetchEntriesAsync(true);
