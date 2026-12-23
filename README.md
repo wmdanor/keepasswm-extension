@@ -1,6 +1,6 @@
 # KeePassWM browser extension
 
-This extension for Firefox and Chromium-based browsers (Chrome, Chromium, Brave, Edge and Vivaldi) fills logins, one-time codes and passkeys from the [KeePassWM desktop app](https://github.com/wmdanor/keepasswm-desktop). It also offers to save new logins, generates passwords and lets you search your vault from the toolbar.
+This extension for Firefox and Chromium-based browsers (Chrome, Chromium, Brave, Brave Origin, Edge and Vivaldi) fills logins, one-time codes and passkeys from the [KeePassWM desktop app](https://github.com/wmdanor/keepasswm-desktop). It also offers to save new logins, generates passwords and lets you search your vault from the toolbar.
 
 Your passwords stay in the KeePass database that the desktop app opens. The extension asks the app for them, so the app must be running with the database unlocked.
 

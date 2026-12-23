@@ -70,7 +70,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 else
   FIREFOX_DIR="$HOME/.mozilla/native-messaging-hosts"
   CHROMIUM_BASE="${XDG_CONFIG_HOME:-$HOME/.config}"
-  CHROMIUM_PROFILES=("google-chrome" "chromium" "BraveSoftware/Brave-Browser" "microsoft-edge" "vivaldi")
+  CHROMIUM_PROFILES=("google-chrome" "chromium" "BraveSoftware/Brave-Browser" "BraveSoftware/Brave-Origin" "microsoft-edge" "vivaldi")
 fi
 
 FIREFOX_FILES=()
