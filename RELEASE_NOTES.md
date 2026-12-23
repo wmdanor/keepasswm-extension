@@ -1,0 +1,2 @@
+- The Chromium extension is now signed, so Chrome, Chromium, Brave, Edge and Vivaldi can install it once and keep it up to date.
+- The extension itself works the same as in 0.4.0.

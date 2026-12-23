@@ -79,4 +79,5 @@ Read [Security model](README.md#security-model) in the README before changing `s
 
 - [ ] Nothing hand-written duplicates a built-in or already-used library (see [Use Built-In and Proven Code First](#use-built-in-and-proven-code-first)); any exception or new dependency is justified in the PR description.
 - [ ] Changes are on a branch with a PR into `main`.
+- [ ] The version is unchanged, unless this is a release PR (see [Releasing](README.md#releasing)). Merging a release PR publishes it, so only the maintainer merges those.
 - [ ] `npm run typecheck`, `npm test`, and `npm run build` pass, with matching tests for any logic change.
