@@ -47,6 +47,21 @@ Choose in this order:
 
 ---
 
+## Code Map
+
+`./scripts/codemap.sh` looks up code in a local index, so you do not have to read whole files. It needs Node.js and npm. The index updates itself on each run.
+
+| Need | Command |
+| :--- | :--- |
+| Find the right lines in a large file | `./scripts/codemap.sh outline src/background/index.ts` |
+| Read one function with its callers and callees | `./scripts/codemap.sh node <symbol>` |
+| See who calls a function, or what a change can affect | `./scripts/codemap.sh callers <symbol>`, `./scripts/codemap.sh impact <symbol>` |
+
+- Use `rg` to find the right area or any plain text. Use the map once you know a file or symbol name.
+- It misses some calls, such as those made by the browser. Before you rename or delete something, confirm with `rg`.
+
+---
+
 ## Two Browsers, One Codebase
 
 Both builds contain the same code. Keep it that way:
