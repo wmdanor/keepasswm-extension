@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "KeePassWM",
   "short_name": "KeePassWM",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Fills logins, one-time codes and passkeys from the KeePassWM desktop app.",
   "permissions": [
     "activeTab",
