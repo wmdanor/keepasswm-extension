@@ -1,5 +1,5 @@
 /**
- * Self-contained Shadow DOM stylesheet aligned with wmdanor/keepassxc ModernTheme
+ * Self-contained Shadow DOM stylesheet aligned with wmdanor/keepasswm-desktop ModernTheme
  * (10px container, 8px sub-container, 6px controls, 5px items, emerald KeePassXC flavor).
  */
 export const OVERLAY_CSS = `

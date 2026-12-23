@@ -1,10 +1,20 @@
-# KeePassWM — Firefox Extension
+# KeePassWM for Firefox
 
-A ground-up, modern Firefox Manifest V3 extension for the [KeePassWM](https://github.com/wmdanor/keepassxc) desktop app, inspired by 1Password's clean UX.
+This Firefox extension fills logins, one-time codes and passkeys from the [KeePassWM desktop app](https://github.com/wmdanor/keepasswm-desktop). It also offers to save new logins, generates passwords and lets you search your vault from the toolbar.
 
-KeePassWM is an independent fork of [KeePassXC](https://keepassxc.org) and speaks the KeePassXC browser protocol. It is not made or endorsed by the KeePassXC team.
+Your passwords stay in the KeePass database that the desktop app opens. The extension asks the app for them, so the app must be running with the database unlocked.
 
-## Why from scratch?
+The extension was **written from scratch**, with a design inspired by 1Password. It is not a fork of KeePassXC-Browser, but it uses the browser protocol of [KeePassXC](https://keepassxc.org), which the desktop app is a fork of. KeePassWM is unofficial, and is not made or endorsed by the KeePassXC team.
+
+## The KeePassWM apps
+
+| App | What it does |
+| :--- | :--- |
+| **KeePassWM for Firefox** (this repository) | Fills logins, one-time codes and passkeys in Firefox on the computer. |
+| [KeePassWM for Linux](https://github.com/wmdanor/keepasswm-desktop) | Manages your database on the computer. The extension needs it. A fork of KeePassXC. |
+| [KeePassWM for Android](https://github.com/wmdanor/keepasswm-android) | Opens the same database on your phone, with its own autofill. A fork of Keepass2Android. |
+
+## What it does differently
 
 - **Self-healing, auto-wake connection**: Single-flight NaCl handshake (`change-public-keys` → `get-databasehash` → `test-associate`), exponential backoff reconnect, periodic health probes, real-time `database-locked`/`database-unlocked` handling, and automatic wake on popup open, tab focus, window focus, or login field focus.
 - **100% async, non-blocking UI**: Instant popup cold-start, live connection diagnostics, optimistic/progressive loading, never freezes on dead native ports.
@@ -30,7 +40,7 @@ Firefox treats this as a new extension, so settings and pairings from KeePassXC 
 Requires Firefox 128 or later.
 
 ### Option 1: Install from GitHub Releases (Recommended)
-Every release (and every post-merge build on `main` via the rolling **Nightly** prerelease) publishes a ready-to-install `.xpi`, `SHA256SUMS.txt`, and `install-native-host.sh` on the [Releases page](https://github.com/wmdanor/keepassxc-firefox-extension/releases).
+Every release (and every post-merge build on `main` via the rolling **Nightly** prerelease) publishes a ready-to-install `.xpi`, `SHA256SUMS.txt`, and `install-native-host.sh` on the [Releases page](https://github.com/wmdanor/keepasswm-extension/releases).
 
 1. Download `keepasswm-firefox-*.xpi` and `install-native-host.sh` from the latest release.
 2. Register the Firefox native messaging host once so Firefox allows `keepasswm@wmdanor.dev` to talk to `keepassxc-proxy`:
@@ -54,12 +64,12 @@ Every release (and every post-merge build on `main` via the rolling **Nightly** 
 
 ### Option 2: One Command from a Clone
 ```bash
-git clone https://github.com/wmdanor/keepassxc-firefox-extension.git
-keepassxc-firefox-extension/scripts/install.sh
+git clone https://github.com/wmdanor/keepasswm-extension.git
+keepasswm-extension/scripts/install.sh
 ```
-Run the same script again to update. It pulls the current branch, builds the extension (needs Node.js with npm), finds KeePassWM and installs the extension, so it also works as an alias:
+Run the same script again to update. It pulls the current branch, builds the extension (needs Node.js with npm, and `zip`), finds KeePassWM and installs the extension, so it also works as an alias:
 ```bash
-alias keepasswm-firefox='/path/to/keepassxc-firefox-extension/scripts/install.sh'
+alias keepasswm-firefox='/path/to/keepasswm-extension/scripts/install.sh'
 ```
 In Fedora's Firefox the extension stays installed. In other builds the script ends with the steps to load it by hand. It finds KeePassWM in the usual places, including AppImages in `~/Programs/AppImages`, `~/Applications` and `~/Downloads`. Pass `--proxy /path/to/keepassxc-proxy` for anything else.
 
@@ -104,6 +114,10 @@ npm run typecheck
 npm test
 npm run build:watch
 ```
+
+## Credits
+
+The extension relies on the browser protocol designed by the [KeePassXC team](https://github.com/keepassxreboot/keepassxc), and on [Preact](https://preactjs.com) and [TweetNaCl.js](https://tweetnacl.js.org).
 
 ## License
 
