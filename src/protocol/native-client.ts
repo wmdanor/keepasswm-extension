@@ -433,6 +433,8 @@ export class KeePassNativeClient {
   // ---- Internal connection & protocol lifecycle ----
 
   private async performWake(triggerUnlock: boolean, forceReconnect: boolean): Promise<ConnectionStatus> {
+    let port: NativePortLike | null = null;
+    let reusedPort = false;
     try {
       if (!this.associationsLoaded) {
         await this.reloadAssociations();
@@ -442,7 +444,10 @@ export class KeePassNativeClient {
         this.teardownPort('Reconnecting');
       }
 
+      const previousPort = this.port;
       await this.ensureHandshaked(triggerUnlock);
+      port = this.port;
+      reusedPort = port !== null && port === previousPort;
 
       // Step 2: Query database hash (optionally prompting KeePassXC to unlock)
       let hashRes: Record<string, unknown>;
@@ -534,6 +539,14 @@ export class KeePassNativeClient {
         throw err;
       }
     } catch (err) {
+      // An older proxy stays open after KeePassWM closes and never answers again, so a retry needs a new connection
+      if (err instanceof KeePassTimeoutError && port && port === this.port) {
+        this.teardownPort(err.message);
+        if (reusedPort && !triggerUnlock && !this.disposed) {
+          return this.performWake(false, false);
+        }
+      }
+
       const message = err instanceof Error ? err.message : String(err);
       const code = err instanceof KeePassProtocolError ? err.code : null;
       const isClosed = !this.port;
