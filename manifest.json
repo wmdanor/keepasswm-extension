@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "KeePassWM",
   "short_name": "KeePassWM",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Modern, fast, self-healing Firefox integration for KeePassWM inspired by 1Password.",
   "icons": {
     "16": "icons/icon-16.svg",

@@ -1,6 +1,6 @@
 {
   "name": "keepasswm-firefox",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "license": "GPL-3.0-only",
   "description": "Modern, 1Password-inspired Firefox extension for KeePassWM with self-healing auto-wake native messaging.",

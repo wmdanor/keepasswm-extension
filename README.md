@@ -23,7 +23,7 @@ Found a vulnerability? Please report it privately to the maintainer instead of o
 
 ## Moving from KeePassXC Modern
 
-Firefox treats this as a new extension, so settings and pairings from KeePassXC Modern do not carry over. Install KeePassWM, run `install-native-host.sh`, pair it with your database, then remove the old extension. The renamed extension needs the new native messaging host, but works with `keepassxc-proxy` from either desktop build.
+Firefox treats this as a new extension, so settings and pairings from KeePassXC Modern do not carry over. Install KeePassWM, run `install-native-host.sh`, pair it with your database, then remove the old extension. The renamed extension needs the new native messaging host. If you use the AppImage, it needs KeePassWM 2.8.0-wm.10 or later, because older AppImages do not recognise the new extension ID.
 
 ## Installation
 
