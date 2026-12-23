@@ -138,6 +138,11 @@ async function handleCaptureSubmittedLogin(
   // An embedded frame must not replace the login captured from the page itself
   if (frameId !== 0 && getValidPendingSave(tabId)?.frameId === 0) return null;
 
+  if (req.alreadySaved) {
+    pendingSaves.delete(tabId);
+    return null;
+  }
+
   let existingUuid: string | undefined;
   let existingName: string | undefined;
   let isUpdate = false;
@@ -145,9 +150,10 @@ async function handleCaptureSubmittedLogin(
   if (client.getStatus().phase === 'ready') {
     try {
       const existing = await client.getLogins(url, submitUrl);
+      // Without a username, as when the site asks for it in an earlier step, the password decides
       const exactMatch = existing.find(
         (e) =>
-          e.login.toLowerCase() === req.login.toLowerCase() &&
+          (!req.login || e.login.toLowerCase() === req.login.toLowerCase()) &&
           e.password === req.password,
       );
       if (exactMatch) {
