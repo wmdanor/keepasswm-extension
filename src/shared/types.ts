@@ -171,6 +171,8 @@ export type BgRequest =
       submitUrl: string;
       login: string;
       password: string;
+      /** The extension filled this login itself, and it was not changed since. */
+      alreadySaved?: boolean;
     }
   | { type: 'GET_PENDING_SAVE' }
   | { type: 'DISMISS_PENDING_SAVE' }

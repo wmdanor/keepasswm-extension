@@ -188,6 +188,24 @@ describe('background request handling', () => {
     expect((await send(save, page('https://app.example/'))).ok).toBe(false);
   });
 
+  it.each([
+    { name: 'the same login', login: 'Alice', password: 'secret', offered: false },
+    { name: 'a saved password without a username', login: '', password: 'secret', offered: false },
+    { name: 'another password without a username', login: '', password: 'new', offered: true },
+    { name: 'another user with the same password', login: 'bob', password: 'secret', offered: true },
+    { name: 'a filled login', login: '', password: 'other-site', alreadySaved: true, offered: false },
+  ])('offers to save $name: $offered', async ({ offered, name: _name, ...login }) => {
+    const sender = page(`${BANK}/login`);
+    const capture = { type: 'CAPTURE_SUBMITTED_LOGIN', url: sender.url, submitUrl: sender.url } as const;
+    // A mistyped attempt before it must not be offered any more either
+    await send({ ...capture, login: 'alice', password: 'typo' }, sender);
+
+    const res = await send<PendingSavePrompt | null>({ ...capture, ...login }, sender);
+    expect(res).toMatchObject({ ok: true, data: offered ? { login: login.login, isUpdate: false } : null });
+    const pending = await send({ type: 'GET_PENDING_SAVE' }, sender);
+    expect(pending).toMatchObject({ ok: true, data: offered ? { password: login.password } : null });
+  });
+
   it('takes the passkey origin from the browser and refuses third-party frames', async () => {
     server.replies['passkeys-get'] = { response: { id: 'cred' } };
     const msg: BgRequest = { type: 'PASSKEYS_GET', publicKey: {}, userActivated: true };
