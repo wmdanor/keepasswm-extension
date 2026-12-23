@@ -217,3 +217,9 @@ export type TabCommand =
     }
   | { type: 'CMD_TRIGGER_AUTOFILL' }
   | { type: 'CMD_OPEN_GENERATOR' };
+
+/** From the background script to Chromium's offscreen page. */
+export interface OffscreenRequest {
+  type: 'OFFSCREEN_CLEAR_CLIPBOARD';
+  digest: string;
+}

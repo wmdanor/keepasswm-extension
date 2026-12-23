@@ -88,7 +88,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   sudo rm -f -- "$TARGET"
   echo "Removed $TARGET"
   echo "Restart Firefox to finish. To remove the connection to KeePassWM too, run:"
-  echo "  install-native-host.sh --uninstall"
+  echo "  install-native-host.sh --browser firefox --uninstall"
   exit 0
 fi
 
@@ -152,7 +152,7 @@ if [[ -f "$HOST_FILE" ]]; then
   CURRENT_PROXY="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["path"])' "$HOST_FILE" 2>/dev/null || true)"
 fi
 if [[ ${#PROXY_ARGS[@]} -gt 0 || ! -x "$CURRENT_PROXY" ]]; then
-  "$SCRIPT_DIR/install-native-host.sh" ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"}
+  "$SCRIPT_DIR/install-native-host.sh" --browser firefox ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"}
   echo ""
 else
   echo "Keeping the current connection to KeePassWM: $CURRENT_PROXY"

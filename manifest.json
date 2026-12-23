@@ -3,19 +3,7 @@
   "name": "KeePassWM",
   "short_name": "KeePassWM",
   "version": "0.3.0",
-  "description": "Modern, fast, self-healing Firefox integration for KeePassWM inspired by 1Password.",
-  "icons": {
-    "16": "icons/icon-16.svg",
-    "32": "icons/icon-32.svg",
-    "48": "icons/icon-48.svg",
-    "128": "icons/icon-128.svg"
-  },
-  "browser_specific_settings": {
-    "gecko": {
-      "id": "keepasswm@wmdanor.dev",
-      "strict_min_version": "128.0"
-    }
-  },
+  "description": "Fills logins, one-time codes and passkeys from the KeePassWM desktop app.",
   "permissions": [
     "activeTab",
     "alarms",
@@ -30,16 +18,9 @@
   "content_security_policy": {
     "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
   },
-  "background": {
-    "scripts": ["background.js"]
-  },
   "action": {
     "default_title": "KeePassWM",
-    "default_popup": "popup/index.html",
-    "default_icon": {
-      "16": "icons/icon-16.svg",
-      "32": "icons/icon-32.svg"
-    }
+    "default_popup": "popup/index.html"
   },
   "options_ui": {
     "page": "options/index.html",

@@ -38,6 +38,8 @@ export interface NativeClientDeps {
   loadAssociations: () => Promise<Record<string, AssociationRecord>>;
   saveAssociation: (record: AssociationRecord) => Promise<void>;
   getNativeHostName: () => string;
+  /** Why the port closed, for browsers that do not set `port.error`. Read while handling the disconnect. */
+  getDisconnectError?: () => string | undefined;
   onStatusChange?: (status: ConnectionStatus) => void;
   onDatabaseLocked?: () => void;
   onDatabaseUnlocked?: () => void;
@@ -843,8 +845,9 @@ export class KeePassNativeClient {
   };
 
   private readonly handlePortDisconnect = (port: NativePortLike): void => {
+    const reason = port.error?.message || this.deps.getDisconnectError?.();
     if (port !== this.port) return;
-    const errMessage = port.error?.message || 'KeePassWM native host disconnected.';
+    const errMessage = reason || 'KeePassWM native host disconnected.';
     this.teardownPort(errMessage);
     if (!this.disposed) {
       this.updateStatus({

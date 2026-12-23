@@ -1,6 +1,6 @@
 # Agent Development Guide
 
-A Firefox Manifest V3 extension for KeePassWM, written in TypeScript with Preact. It handles passwords, so security comes first. These rules apply to every AI agent and contributor.
+A Manifest V3 extension for KeePassWM for Firefox and Chromium-based browsers, written in TypeScript with Preact. It handles passwords, so security comes first. These rules apply to every AI agent and contributor.
 
 ## Use Built-In and Proven Code First
 
@@ -25,7 +25,7 @@ Choose in this order:
 | Extension APIs | `browser.*` instead of page-level workarounds |
 
 - Do not take structured formats apart with `split`, `indexOf`, `substring`, or a regex when a parser exists. Reject what the parser rejects instead of falling back to string handling.
-- Check that a built-in exists in the `strict_min_version` set in `manifest.json` before using it.
+- Check that a built-in exists in the oldest supported browsers, `strict_min_version` and `minimum_chrome_version` in `scripts/manifest.mjs`, before using it.
 - When you touch code that breaks this rule, replace the hand-written part if it is in scope. Otherwise mention it in the PR description.
 - When reviewing or auditing, treat a hand-written version of any of the above as a finding.
 
@@ -38,7 +38,19 @@ Choose in this order:
 | Install dependencies | `npm ci --ignore-scripts` |
 | Type check | `npm run typecheck` |
 | Run tests | `npm test` |
-| Build into `dist/` | `npm run build` |
+| Build into `dist/firefox/` and `dist/chromium/` | `npm run build` |
+
+---
+
+## Two Browsers, One Codebase
+
+Both builds contain the same code. Keep it that way:
+
+- Use the `browser.*` namespace, never `chrome.*`. Chromium has it from version 148.
+- Put shared manifest keys in `manifest.json`, and keys or permissions for one browser in `scripts/manifest.mjs`.
+- Where the browsers differ, check for the API at run time, not for the browser's name.
+- The background script is an event page in Firefox and a service worker in Chromium. It has no `document` or `window`, and the browser can stop it when idle, so do not rely on variables to outlive an event.
+- Never change the `key` in `scripts/manifest.mjs`. It sets the extension ID, which the desktop app allows by name.
 
 ---
 
