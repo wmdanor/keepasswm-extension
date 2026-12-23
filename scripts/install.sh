@@ -21,8 +21,8 @@ while [[ $# -gt 0 ]]; do
       echo "Usage: $0 [--proxy /path/to/keepassxc-proxy] [--no-pull]"
       echo ""
       echo "Pulls the current branch, builds the extension, connects it to"
-      echo "KeePassWM and installs it in Firefox. Chromium-based browsers have to load it"
-      echo "by hand once. Run it again to update."
+      echo "KeePassWM and installs it in Firefox. Chromium-based browsers get the released"
+      echo "extension and update it themselves. Run it again to update."
       echo ""
       echo "  --proxy PATH   Use this keepassxc-proxy or KeePassWM AppImage"
       echo "  --no-pull      Build the code as it is"
@@ -63,12 +63,12 @@ npm run package
 echo "==> Connecting Chromium-based browsers..."
 CHROMIUM_ARGS=(--keep)
 [[ ${#INSTALL_ARGS[@]} -eq 0 ]] || CHROMIUM_ARGS=("${INSTALL_ARGS[@]}")
+[[ "$(uname -s)" != "Linux" ]] || CHROMIUM_ARGS+=(--extension)
 "$SCRIPT_DIR/install-native-host.sh" --browser chromium "${CHROMIUM_ARGS[@]}" \
   || echo "Chromium-based browsers are not connected to KeePassWM." >&2
 echo ""
-echo "To use the extension in Chrome, Chromium, Brave, Edge or Vivaldi:"
-echo "  • First time: open chrome://extensions, turn on Developer mode -> Load unpacked -> $REPO_ROOT/dist/chromium"
-echo "  • After an update: open chrome://extensions and press the reload button of KeePassWM"
+echo "Chromium-based browsers install the released extension at their next start and update it themselves."
+echo "To test your own build there instead, see 'Development & Tests' in the README."
 echo ""
 
 if "$SCRIPT_DIR/install-unsigned.sh" --check 2>/dev/null; then

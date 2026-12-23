@@ -1,5 +1,8 @@
 import shared from '../manifest.json' with { type: 'json' };
 
+/** Installed copies look for updates here, so this address has to keep working. */
+export const REPOSITORY_URL = 'https://github.com/wmdanor/keepasswm-extension';
+
 const icons = (extension, sizes) =>
   Object.fromEntries(sizes.map((size) => [size, `icons/icon-${size}.${extension}`]));
 
@@ -25,6 +28,7 @@ const TARGETS = {
       minimum_chrome_version: '148',
       // A public key. It fixes the extension ID, which the native messaging host has to allow
       key: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA74MQYl46+rnl7KdRgrj0IfqKc8mqkoyFhEr+Ws/McilC/bgUsuQ35cJO5KQihTQLt4C2mBo/L84AfeneJZ6s6xQob/xqvcVgF4pPwfuYuGskrNComt1bwHzdmjeXsqfiRxQnQnvoWRIcM+4HwXFFetzfcGXsWoeAmmpp6JWkT3tMD8/e7Ggf21Rw3SPOtlKTeQPdOi4n3N6iytDA1Tg6Xz3SjOQuSBwFzxFqkzd0qwKWRzP39sbyzmSISNrvIxq3w0W/76nnwNqygdt3WPnOZlqTegW0iI/2XCu9e4voCr6oTribzsX4m7DB1+IfFazXuWKcWOJsmftKAsvXPKTPowIDAQAB',
+      update_url: `${REPOSITORY_URL}/releases/latest/download/updates.xml`,
       background: { service_worker: 'background.js' },
     },
   },

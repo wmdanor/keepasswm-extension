@@ -79,9 +79,26 @@ jobs:
           bash -n scripts/install-native-host.sh
           bash -n scripts/install.sh
           bash -n scripts/install-unsigned.sh
+          bash -n scripts/generate-signing-key.sh
 
       - name: Package extension
         run: npm run package
+
+      - name: Check signing with a throwaway key
+        run: |
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$RUNNER_TEMP/test.pem"
+          TAG="v$(node -p 'require("./manifest.json").version')"
+          pack() { node scripts/pack-crx.mjs --key "$RUNNER_TEMP/test.pem" --tag "$TAG" --out "$RUNNER_TEMP/crx"; }
+          if pack 2>/dev/null; then
+            echo "::error::pack-crx.mjs accepted a key that does not match the manifest"
+            exit 1
+          fi
+          PUBLIC_KEY="$(openssl pkey -in "$RUNNER_TEMP/test.pem" -pubout -outform DER | base64 -w0)"
+          sed -i "s|^      key: '.*',|      key: '$PUBLIC_KEY',|" scripts/manifest.mjs
+          npm run build
+          pack
+          python3 -c 'import sys, xml.etree.ElementTree as e; e.parse(sys.argv[1])' "$RUNNER_TEMP/crx/updates.xml"
+          git checkout scripts/manifest.mjs
 
       - name: Upload packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

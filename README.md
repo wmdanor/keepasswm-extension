@@ -63,22 +63,25 @@ alias keepasswm-firefox='/path/to/keepassxc-firefox-extension/scripts/install.sh
 ```
 In Fedora's Firefox the extension stays installed. In other builds the script ends with the steps to load it by hand. It finds KeePassWM in the usual places, including AppImages in `~/Programs/AppImages`, `~/Applications` and `~/Downloads`. Pass `--proxy /path/to/keepassxc-proxy` for anything else.
 
-The script also connects Chromium-based browsers and prints how to load the extension there.
+On Linux, it also sets up Chromium-based browsers, which then [update the extension by themselves](#chrome-chromium-brave-edge-and-vivaldi).
 
 Ensure **Enable browser integration** is enabled in KeePassWM's settings.
 
 ### Chrome, Chromium, Brave, Edge and Vivaldi
-1. Start the browser once, so that its settings folder exists.
-2. Download `keepasswm-chromium-*.zip` and `install-native-host.sh` from the [Releases page](https://github.com/wmdanor/keepassxc-firefox-extension/releases) and unzip the first one into a folder you keep. From a clone, `scripts/install.sh` builds that folder as `dist/chromium`.
-3. Let the extension connect to KeePassWM:
-   ```bash
-   bash install-native-host.sh --browser chromium
-   ```
-   It finds KeePassWM like the Firefox install does. Add `--proxy /path/to/keepassxc-proxy` for anything else. Flatpak and Snap browsers are not supported.
-4. Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked** and select the folder.
-5. Reload the tabs that were already open.
+On Linux, the browser downloads the extension from this repository's releases and updates it by itself, every few hours.
 
-To update, replace the contents of the folder and press the reload button of KeePassWM in `chrome://extensions`. The browser keeps the pairing and settings.
+1. Start the browser once, so that its settings folder exists.
+2. Download `install-native-host.sh` from the latest release and run it as your normal user:
+   ```bash
+   bash install-native-host.sh --browser chromium --extension
+   ```
+   It connects the extension to KeePassWM and tells every Chromium-based browser it finds to install the extension. Add `--proxy /path/to/keepassxc-proxy` if KeePassWM is not in one of the usual places. `scripts/install.sh` does the same from a clone.
+3. Restart the browser. If the extension does not appear, download `keepasswm-chromium-*.crx` from the release, open `chrome://extensions`, turn on **Developer mode** and drag the file onto the page. It updates itself in the same way.
+4. Reload the tabs that were already open.
+
+- **Remove:** run the script with `--browser chromium --uninstall`. If you remove the extension in the browser instead, the browser will not install it from the script again.
+- **Windows and macOS:** browsers there only install extensions from their stores. Unzip `keepasswm-chromium-*.zip` and load it with **Load unpacked** in `chrome://extensions`; it does not update itself.
+- **Flatpak and Snap browsers** are not supported.
 
 ### Unsigned install on Linux
 `install-unsigned.sh` copies the `.xpi` into `/usr/share/mozilla/extensions`, where Firefox does not require a signature. Only root can write there, and it leaves signature checks on for everything else.
@@ -120,7 +123,10 @@ npm test
 npm run build:watch
 ```
 
-Firefox and Chromium share all source code. `npm run build` writes `dist/firefox` and `dist/chromium`, which differ only in the manifest and one small page that clears the clipboard in Chromium.
+Firefox and Chromium share all source code. `npm run build` writes `dist/firefox` and `dist/chromium`, which differ only in the manifest and one small page that clears the clipboard in Chromium. To try your own build there, remove the installed extension, open `chrome://extensions`, turn on **Developer mode** and load `dist/chromium` with **Load unpacked**.
+
+### Releasing
+Publish a release with a `v*` tag that matches the version in `manifest.json`. The workflow attaches the packages, then waits for the maintainer to approve the signed Chromium extension. Browsers pick up the update after that. The signing key comes from `scripts/generate-signing-key.sh`; keep a backup, because installed copies only accept updates signed with the same key.
 
 ## License
 

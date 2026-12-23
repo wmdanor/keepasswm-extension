@@ -6,6 +6,9 @@ EXT_ID="keepasswm@wmdanor.dev"
 CHROMIUM_EXT_ID="hnjdooioijgedjkmnchfknggmmdnlpki"
 BROWSER="all"
 KEEP=0
+EXTENSION=0
+# Same as update_url in the extension's manifest
+UPDATE_URL="https://github.com/wmdanor/keepasswm-extension/releases/latest/download/updates.xml"
 PROXY_PATH=""
 UNINSTALL=0
 
@@ -23,6 +26,10 @@ while [[ $# -gt 0 ]]; do
       KEEP=1
       shift
       ;;
+    --extension)
+      EXTENSION=1
+      shift
+      ;;
     --uninstall)
       UNINSTALL=1
       shift
@@ -36,7 +43,9 @@ while [[ $# -gt 0 ]]; do
       echo "  --browser NAME   firefox, chromium (Chrome, Chromium, Brave, Edge and Vivaldi,"
       echo "                   if they have been started before) or all (default)"
       echo "  --keep           Leave connections alone whose program still exists"
-      echo "  --uninstall      Remove the connection"
+      echo "  --extension      Also install the extension in Chromium-based browsers on Linux."
+      echo "                   The browser downloads it from GitHub and keeps it up to date"
+      echo "  --uninstall      Remove the connection, and the extension that --extension installed"
       exit 0
       ;;
     *)
@@ -77,8 +86,14 @@ if [[ "$BROWSER" != "firefox" ]]; then
   done
 fi
 
+# Browsers look here for extensions to install. Removing the file removes the extension.
+EXTENSION_FILES=()
+for file in ${CHROMIUM_FILES[@]+"${CHROMIUM_FILES[@]}"}; do
+  EXTENSION_FILES+=("${file%/NativeMessagingHosts/*}/External Extensions/$CHROMIUM_EXT_ID.json")
+done
+
 if [[ "$UNINSTALL" -eq 1 ]]; then
-  for file in ${FIREFOX_FILES[@]+"${FIREFOX_FILES[@]}"} ${CHROMIUM_FILES[@]+"${CHROMIUM_FILES[@]}"}; do
+  for file in ${EXTENSION_FILES[@]+"${EXTENSION_FILES[@]}"} ${FIREFOX_FILES[@]+"${FIREFOX_FILES[@]}"} ${CHROMIUM_FILES[@]+"${CHROMIUM_FILES[@]}"}; do
     rm -f -- "$file"
     echo "Removed $file"
   done
@@ -88,6 +103,18 @@ fi
 if [[ "$BROWSER" == "chromium" && ${#CHROMIUM_FILES[@]} -eq 0 ]]; then
   echo "No Chromium-based browser found in $CHROMIUM_BASE."
   exit 0
+fi
+
+if [[ "$EXTENSION" -eq 1 ]]; then
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "Error: --extension only works on Linux. Other systems block extensions from outside the stores." >&2
+    exit 1
+  fi
+  for file in ${EXTENSION_FILES[@]+"${EXTENSION_FILES[@]}"}; do
+    mkdir -p "$(dirname "$file")"
+    printf '{\n  "external_update_url": "%s"\n}\n' "$UPDATE_URL" > "$file"
+    echo "The extension will be installed when this browser starts: ${file%/External Extensions/*}"
+  done
 fi
 
 # True if --keep was given and the file already points to a program that exists

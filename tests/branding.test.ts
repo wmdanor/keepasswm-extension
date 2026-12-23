@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import manifest from '../manifest.json';
 // @ts-expect-error The build scripts are plain JavaScript without type declarations
-import { CHROMIUM_EXTENSION_ID, createManifest } from '../scripts/manifest.mjs';
+import { CHROMIUM_EXTENSION_ID, createManifest, REPOSITORY_URL } from '../scripts/manifest.mjs';
 // @ts-expect-error Vite's ?raw import has no type declaration here
 import installer from '../scripts/install-native-host.sh?raw';
 // @ts-expect-error Vite's ?raw import has no type declaration here
@@ -36,6 +36,13 @@ describe('KeePassWM identity', () => {
       String.fromCharCode(97 + (byte >> 4), 97 + (byte & 15)),
     ).join('');
     expect(id).toBe(CHROMIUM_EXTENSION_ID);
+  });
+
+  it('installs and updates from the latest stable release', () => {
+    const { update_url: updateUrl } = createManifest('chromium');
+    expect(updateUrl).toBe(`${REPOSITORY_URL}/releases/latest/download/updates.xml`);
+    expect(installer).toContain(`UPDATE_URL="${updateUrl}"`);
+    expect(createManifest('firefox')).not.toHaveProperty('update_url');
   });
 
   it('gives each browser only the manifest keys it understands', () => {
