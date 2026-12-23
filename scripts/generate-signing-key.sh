@@ -14,7 +14,7 @@ case "${1:-}" in
     echo ""
     echo "Creates $KEY_FILE, stores it as a secret"
     echo "in the 'release' environment of $REPO, and prints the public key."
-    echo "That environment only runs for v* tags, and asks you to approve each run."
+    echo "That environment only runs on the main branch, and asks you to approve each run."
     echo "An existing key is kept, so it is safe to run this again."
     exit 0
     ;;
@@ -48,8 +48,13 @@ gh api -X PUT "repos/$REPO/environments/release" --silent \
   -F "deployment_branch_policy[protected_branches]=false" \
   -F "deployment_branch_policy[custom_branch_policies]=true"
 POLICIES="repos/$REPO/environments/release/deployment-branch-policies"
-if [[ "$(gh api "$POLICIES" --jq '[.branch_policies[] | select(.type == "tag" and .name == "v*")] | length')" -eq 0 ]]; then
-  gh api -X POST "$POLICIES" --silent -f "name=v*" -f "type=tag"
+# Only main may use the key, because its rules require a pull request and passing checks
+gh api "$POLICIES" --jq '.branch_policies[] | select(.type != "branch" or .name != "main") | .id' |
+  while read -r id; do
+    gh api -X DELETE "$POLICIES/$id" --silent
+  done
+if [[ "$(gh api "$POLICIES" --jq '[.branch_policies[] | select(.type == "branch" and .name == "main")] | length')" -eq 0 ]]; then
+  gh api -X POST "$POLICIES" --silent -f "name=main" -f "type=branch"
 fi
 gh secret set CHROMIUM_SIGNING_KEY --env release --repo "$REPO" <"$KEY_FILE"
 

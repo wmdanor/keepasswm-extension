@@ -90,26 +90,31 @@ jobs:
           CHROMIUM_SIGNING_KEY="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048)"
           export CHROMIUM_SIGNING_KEY
           TAG="v$(node -p 'require("./manifest.json").version')"
-          ASSETS="$RUNNER_TEMP/release-assets"
-          mkdir "$ASSETS"
-          collect() { cp keepasswm-chromium.zip "$ASSETS/keepasswm-chromium-$TAG.zip" && (cd "$ASSETS" && sha256sum ./*.zip > SHA256SUMS.txt); }
-          collect
-          if scripts/sign-release.sh "$TAG" "$ASSETS" "$RUNNER_TEMP/signed" 2> "$RUNNER_TEMP/error.txt" ||
+          sign() {
+            rm -rf "$RUNNER_TEMP/assets"
+            mkdir "$RUNNER_TEMP/assets"
+            cp "$1"/keepasswm-firefox.xpi "$1"/keepasswm-chromium.zip "$RUNNER_TEMP/assets"
+            (cd "$RUNNER_TEMP/assets" && sha256sum ./* > SHA256SUMS.txt)
+            scripts/sign-release.sh "$TAG" "$RUNNER_TEMP/assets"
+          }
+          if sign . 2> "$RUNNER_TEMP/error.txt" ||
             ! grep -q 'does not belong to the public key' "$RUNNER_TEMP/error.txt"; then
             cat "$RUNNER_TEMP/error.txt"
             echo "::error::Signing did not refuse a key that does not match the manifest"
             exit 1
           fi
-          cp keepasswm-chromium.zip "$RUNNER_TEMP/package.zip"
+          # A copy of the repository whose manifest has the public half of the throwaway key
+          git worktree add -q "$RUNNER_TEMP/test" HEAD
+          cp -r node_modules "$RUNNER_TEMP/test/"
+          cd "$RUNNER_TEMP/test"
           PUBLIC_KEY="$(openssl pkey -pubout -outform DER <<< "$CHROMIUM_SIGNING_KEY" | base64 -w0)"
           sed -i "s|^      key: '.*',|      key: '$PUBLIC_KEY',|" scripts/manifest.mjs
           npm run package
-          collect
-          scripts/sign-release.sh "$TAG" "$ASSETS" "$RUNNER_TEMP/signed"
-          python3 -c 'import sys, xml.etree.ElementTree as e; e.parse(sys.argv[1])' "$RUNNER_TEMP/signed/updates.xml"
-          (cd "$ASSETS" && cp "$RUNNER_TEMP"/signed/* . && sha256sum -c SHA256SUMS.txt)
-          git checkout scripts/manifest.mjs
-          mv "$RUNNER_TEMP/package.zip" keepasswm-chromium.zip
+          sign .
+          cd "$RUNNER_TEMP/assets"
+          sha256sum -c SHA256SUMS.txt
+          python3 -c 'import sys, xml.etree.ElementTree as e; e.parse(sys.argv[1])' updates.xml
+          ls "keepasswm-chromium-$TAG.crx" "keepasswm-chromium-$TAG.zip" "keepasswm-firefox-$TAG.xpi"
 
       - name: Upload packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
