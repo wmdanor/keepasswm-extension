@@ -111,10 +111,17 @@ if [[ "$EXTENSION" -eq 1 ]]; then
     exit 1
   fi
   for file in ${EXTENSION_FILES[@]+"${EXTENSION_FILES[@]}"}; do
+    # On Linux, Google's own build only reads this folder from system directories
+    if [[ "$file" == "$CHROMIUM_BASE/google-chrome/"* ]]; then
+      echo "Google Chrome cannot install the extension this way. Drag keepasswm-chromium-*.crx from the release onto"
+      echo "chrome://extensions with Developer mode turned on. It updates itself after that."
+      continue
+    fi
     mkdir -p "$(dirname "$file")"
     printf '{\n  "external_update_url": "%s"\n}\n' "$UPDATE_URL" > "$file"
     echo "The extension will be installed when this browser starts: ${file%/External Extensions/*}"
   done
+  echo "If you loaded an unpacked copy of the extension before, remove it first. It takes the place of this one."
 fi
 
 # True if --keep was given and the file already points to a program that exists

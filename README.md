@@ -85,9 +85,10 @@ On Linux, the browser downloads the extension from this repository's releases an
    ```bash
    bash install-native-host.sh --browser chromium --extension
    ```
-   It connects the extension to KeePassWM and tells every Chromium-based browser it finds to install the extension. Add `--proxy /path/to/keepassxc-proxy` if KeePassWM is not in one of the usual places. `scripts/install.sh` does the same from a clone.
-3. Restart the browser. If the extension does not appear, download `keepasswm-chromium-*.crx` from the release, open `chrome://extensions`, turn on **Developer mode** and drag the file onto the page. It updates itself in the same way.
-4. Reload the tabs that were already open.
+   It connects the extension to KeePassWM and tells every Chromium-based browser it finds, except Google Chrome, to install the extension. Add `--proxy /path/to/keepassxc-proxy` if KeePassWM is not in one of the usual places. `scripts/install.sh` does the same from a clone.
+3. If you loaded an unpacked copy of the extension before, remove it in `chrome://extensions`. It takes the place of the installed one and does not update itself.
+4. Restart the browser. In Google Chrome, or if the extension does not appear, download `keepasswm-chromium-*.crx` from the release, open `chrome://extensions`, turn on **Developer mode** and drag the file onto the page. It updates itself in the same way.
+5. Reload the tabs that were already open.
 
 - **Remove:** run the script with `--browser chromium --uninstall`. If you remove the extension in the browser instead, the browser will not install it from the script again.
 - **Windows and macOS:** browsers there only install extensions from their stores. Unzip `keepasswm-chromium-*.zip` and load it with **Load unpacked** in `chrome://extensions`; it does not update itself.
