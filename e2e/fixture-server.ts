@@ -148,12 +148,26 @@ const PAGES: Record<string, string> = {
       <button id="btn-get" type="button">Sign in with Passkey</button>
       <button id="btn-create" type="button">Create Passkey</button>
       <pre id="passkey-result">idle</pre>
+      <pre id="bridge-result">idle</pre>
     </div>
     <script>
       const out = document.getElementById('passkey-result');
+      const bridgeOut = document.getElementById('bridge-result');
+      window.addEventListener('message', (event) => {
+        if (event.source !== window || !event.data || typeof event.data !== 'object') return;
+        if (event.data.channel === 'keepasswm-passkeys' && event.data.direction === 'ext->page') {
+          bridgeOut.textContent = JSON.stringify({
+            ok: Boolean(event.data.ok),
+            fallback: Boolean(event.data.fallback),
+            error: event.data.error ?? null,
+          });
+        }
+      });
+
       document.getElementById('btn-get').addEventListener('click', async () => {
         try {
           const cred = await navigator.credentials.get({
+            signal: AbortSignal.timeout(1500),
             publicKey: {
               challenge: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]),
               rpId: window.location.hostname,
@@ -178,6 +192,7 @@ const PAGES: Record<string, string> = {
       document.getElementById('btn-create').addEventListener('click', async () => {
         try {
           const cred = await navigator.credentials.create({
+            signal: AbortSignal.timeout(1500),
             publicKey: {
               challenge: new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2]),
               rp: { name: 'KeePassWM E2E', id: window.location.hostname },
@@ -212,10 +227,57 @@ const PAGES: Record<string, string> = {
   ),
 };
 
+function renderDynamicPage(pathname: string, port: number): string | null {
+  switch (pathname) {
+    case '/iframe-login':
+      return htmlPage(
+        'Cross-Origin Iframe Login Fixture',
+        `<h1>Main Sign In</h1>
+        <form id="login-form" method="POST" action="/dashboard">
+          <label>Username
+            <input id="username" name="username" type="text" autocomplete="username" />
+          </label>
+          <label>Password
+            <input id="password" name="password" type="password" autocomplete="current-password" />
+          </label>
+          <button id="submit" type="submit">Sign In</button>
+        </form>
+        <h2>Embedded Third-Party Frame</h2>
+        <iframe id="xorigin-frame" src="http://127.0.0.1:${port}/login?stay=1" width="420" height="320"></iframe>`,
+      );
+
+    case '/iframe-only-login':
+      return htmlPage(
+        'Cross-Origin Iframe Only Fixture',
+        `<h1>Page Without Top-Level Login Form</h1>
+        <p>Only the embedded cross-origin iframe below contains login inputs.</p>
+        <iframe id="xorigin-frame" src="http://127.0.0.1:${port}/login?stay=1" width="420" height="320"></iframe>`,
+      );
+
+    case '/iframe-passkey':
+      return htmlPage(
+        'Cross-Origin Passkey Iframe Fixture',
+        `<h1>Third-Party Host Embedding Localhost Passkey Frame</h1>
+        <iframe
+          id="xorigin-passkey"
+          src="http://localhost:${port}/passkey"
+          allow="publickey-credentials-get *; publickey-credentials-create *"
+          width="420"
+          height="280"
+        ></iframe>`,
+      );
+
+    default:
+      return null;
+  }
+}
+
 export async function startFixtureServer(): Promise<FixtureServer> {
+  let boundPort = 0;
+
   const server = http.createServer((req, res) => {
     const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
-    const html = PAGES[parsed.pathname];
+    const html = PAGES[parsed.pathname] ?? renderDynamicPage(parsed.pathname, boundPort);
     if (!html) {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('Not found');
@@ -244,6 +306,7 @@ export async function startFixtureServer(): Promise<FixtureServer> {
   if (!addr || typeof addr === 'string') {
     throw new Error('Failed to bind local fixture server');
   }
+  boundPort = addr.port;
 
   return {
     port: addr.port,

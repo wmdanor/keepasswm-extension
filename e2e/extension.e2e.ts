@@ -373,21 +373,42 @@ for (const target of selectedTargets()) {
       activePage = page;
       await waitForOverlayHost(page);
 
-      // Push database-locked -> cached entries are cleared and Enter must not fill
-      session.backend.lock();
-      await sleep(250);
+      // Populate state.entries in the content script first so locking must drop already-loaded logins
+      session.backend.clearReceived();
+      const initialLogins = session.backend.waitForAction('get-logins');
+      await focusInputTrusted(page, '#username');
+      await initialLogins;
+      await sleep(DELIBERATE_DELAY_MS);
 
+      // Push database-locked -> cached entries must be cleared so Enter does not fill
+      session.backend.autoUnlockOnTrigger = false;
+      session.backend.lock();
+      await sleep(400);
+
+      await page.keyboard.press('Enter');
+      await sleep(300);
+
+      const afterLockEnter = await page.evaluate(() => ({
+        user: (document.querySelector('#username') as HTMLInputElement).value,
+        pass: (document.querySelector('#password') as HTMLInputElement).value,
+      }));
+      expect(afterLockEnter).toEqual({ user: '', pass: '' });
+
+      // Re-focusing while locked must also not fill any credentials
+      await page.click('h1');
       await focusInputTrusted(page, '#username');
       await sleep(DELIBERATE_DELAY_MS);
       await page.keyboard.press('Enter');
       await sleep(150);
 
-      const whileLocked = await page.evaluate(
-        () => (document.querySelector('#username') as HTMLInputElement).value,
-      );
-      expect(whileLocked).toBe('');
+      const afterRefocusLocked = await page.evaluate(() => ({
+        user: (document.querySelector('#username') as HTMLInputElement).value,
+        pass: (document.querySelector('#password') as HTMLInputElement).value,
+      }));
+      expect(afterRefocusLocked).toEqual({ user: '', pass: '' });
 
       // Push database-unlocked -> extension auto-wakes with test-associate
+      session.backend.autoUnlockOnTrigger = true;
       const reAuthPromise = session.backend.waitForAction('test-associate');
       session.backend.unlock();
       await reAuthPromise;
@@ -411,10 +432,11 @@ for (const target of selectedTargets()) {
       await page.keyboard.press('Enter');
 
       await waitUntil(async () => {
-        const val = await page.evaluate(
-          () => (document.querySelector('#username') as HTMLInputElement).value,
-        );
-        return val === 'alice@example.test';
+        const vals = await page.evaluate(() => ({
+          user: (document.querySelector('#username') as HTMLInputElement).value,
+          pass: (document.querySelector('#password') as HTMLInputElement).value,
+        }));
+        return vals.user === 'alice@example.test' && vals.pass === 'Correct-Horse-42!';
       }, { label: 'autofill after proxy disconnect and auto-wake' });
     });
 
@@ -466,6 +488,42 @@ for (const target of selectedTargets()) {
         transports: ['internal'],
         hasAttestation: true,
       });
+    });
+
+    it('blocks WebAuthn passkey requests from a cross-origin embedded iframe before reaching the backend', async () => {
+      // Outer page is 127.0.0.1 embedding a localhost/passkey iframe so passkeys-page.js injects
+      // into the iframe and exercises assertSameOriginWithAncestors in the background script.
+      const page = await session.newPage(`${fixtures.loopbackIpUrl}/iframe-passkey`);
+      activePage = page;
+
+      const iframe = await waitUntil(
+        () => page.frames().find((f) => f.url().startsWith(`${fixtures.localhostUrl}/passkey`)) ?? null,
+        { label: 'cross-origin localhost passkey iframe' },
+      );
+      await iframe.waitForSelector('#btn-get');
+      session.backend.clearReceived();
+
+      await iframe.click('#btn-get');
+
+      const bridgeMsg = await waitUntil(async () => {
+        const raw = await iframe.evaluate(
+          () => document.querySelector('#bridge-result')?.textContent ?? '',
+        );
+        if (!raw.startsWith('{')) return null;
+        return JSON.parse(raw) as { ok: boolean; fallback: boolean; error: string | null };
+      }, { label: 'passkey bridge rejection inside cross-origin iframe' });
+
+      expect(bridgeMsg.ok).toBe(false);
+      expect(bridgeMsg.fallback).toBe(true);
+      expect(bridgeMsg.error).toContain('embedded third-party frames');
+
+      // Confirm no passkey request was forwarded to the native messaging backend
+      await sleep(200);
+      expect(
+        session.backend.received.filter(
+          (r) => r.action === 'passkeys-get' || r.action === 'passkeys-register',
+        ),
+      ).toHaveLength(0);
     });
 
     if (target === 'chromium') {
@@ -631,6 +689,83 @@ for (const target of selectedTargets()) {
 
         // Restore system theme
         await optionsPage.select('select.select-input', 'system');
+      });
+
+      it('keeps toolbar popup Fill out of embedded cross-origin iframes', async () => {
+        // 1. Main localhost form + cross-origin 127.0.0.1 iframe -> fills main form only
+        const page = await session.newPage(`${fixtures.localhostUrl}/iframe-login`);
+        activePage = page;
+        await waitForOverlayHost(page);
+
+        const xoriginFrame = await waitUntil(
+          () => page.frames().find((f) => f.url().startsWith(`${fixtures.loopbackIpUrl}/login`)) ?? null,
+          { label: 'cross-origin 127.0.0.1 login iframe' },
+        );
+        await xoriginFrame.waitForSelector('html > div[popover="manual"]', { timeout: 8_000 });
+
+        let popup = await session.openPopup(page);
+        extraPages.push(popup);
+        await waitUntil(async () => {
+          const text = await popup.evaluate(() => document.body.innerText);
+          return text.includes('Connected') && text.includes('Example Portal (Primary)');
+        }, { label: 'popup suggestions on /iframe-login' });
+
+        await popup.evaluate(() => {
+          const btn = [...document.querySelectorAll('.entry-card button')].find(
+            (b) => b.textContent?.trim() === 'Fill',
+          ) as HTMLButtonElement | undefined;
+          btn?.click();
+        });
+
+        await waitUntil(async () => {
+          const vals = await page.evaluate(() => ({
+            user: (document.querySelector('#username') as HTMLInputElement).value,
+            pass: (document.querySelector('#password') as HTMLInputElement).value,
+          }));
+          return vals.user === 'alice@example.test' && vals.pass === 'Correct-Horse-42!';
+        }, { label: 'main localhost form filled from popup' });
+
+        await sleep(200);
+        const iframeValsAfterMainFill = await xoriginFrame.evaluate(() => ({
+          user: (document.querySelector('#username') as HTMLInputElement).value,
+          pass: (document.querySelector('#password') as HTMLInputElement).value,
+        }));
+        expect(iframeValsAfterMainFill).toEqual({ user: '', pass: '' });
+
+        // 2. No top-level form + cross-origin 127.0.0.1 iframe -> fillInTab must NOT fall through to iframe
+        await page.goto(`${fixtures.localhostUrl}/iframe-only-login`, {
+          waitUntil: 'domcontentloaded',
+        });
+        const iframeOnlyFrame = await waitUntil(
+          () => page.frames().find((f) => f.url().startsWith(`${fixtures.loopbackIpUrl}/login`)) ?? null,
+          { label: 'cross-origin 127.0.0.1 iframe on /iframe-only-login' },
+        );
+        await iframeOnlyFrame.waitForSelector('html > div[popover="manual"]', { timeout: 8_000 });
+
+        popup = await session.openPopup(page);
+        extraPages = [popup];
+        await waitUntil(async () => {
+          const text = await popup.evaluate(() => document.body.innerText);
+          return text.includes('Connected') && text.includes('Example Portal (Primary)');
+        }, { label: 'popup suggestions on /iframe-only-login' });
+
+        await popup.evaluate(() => {
+          const btn = [...document.querySelectorAll('.entry-card button')].find(
+            (b) => b.textContent?.trim() === 'Fill',
+          ) as HTMLButtonElement | undefined;
+          btn?.click();
+        });
+
+        await waitUntil(async () => {
+          const toast = await popup.evaluate(() => document.querySelector('.toast')?.textContent ?? '');
+          return toast.includes('No matching field found on this page');
+        }, { label: 'popup no-matching-field toast when only cross-origin iframe has a form' });
+
+        const iframeOnlyVals = await iframeOnlyFrame.evaluate(() => ({
+          user: (document.querySelector('#username') as HTMLInputElement).value,
+          pass: (document.querySelector('#password') as HTMLInputElement).value,
+        }));
+        expect(iframeOnlyVals).toEqual({ user: '', pass: '' });
       });
     }
   });
