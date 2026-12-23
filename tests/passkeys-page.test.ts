@@ -1,4 +1,3 @@
-// @ts-expect-error This project has no Node types, and only this test needs a second realm
 import { runInNewContext } from 'node:vm';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PASSKEY_CHANNEL } from '@content/passkeys-channel';
