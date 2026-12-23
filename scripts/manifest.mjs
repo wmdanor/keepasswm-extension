@@ -27,14 +27,14 @@ const TARGETS = {
       // The first version with the `browser` namespace and promises from message listeners
       minimum_chrome_version: '148',
       // A public key. It fixes the extension ID, which the native messaging host has to allow
-      key: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA74MQYl46+rnl7KdRgrj0IfqKc8mqkoyFhEr+Ws/McilC/bgUsuQ35cJO5KQihTQLt4C2mBo/L84AfeneJZ6s6xQob/xqvcVgF4pPwfuYuGskrNComt1bwHzdmjeXsqfiRxQnQnvoWRIcM+4HwXFFetzfcGXsWoeAmmpp6JWkT3tMD8/e7Ggf21Rw3SPOtlKTeQPdOi4n3N6iytDA1Tg6Xz3SjOQuSBwFzxFqkzd0qwKWRzP39sbyzmSISNrvIxq3w0W/76nnwNqygdt3WPnOZlqTegW0iI/2XCu9e4voCr6oTribzsX4m7DB1+IfFazXuWKcWOJsmftKAsvXPKTPowIDAQAB',
+      key: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlaEsYGXI0gycCKDWkW+AUuyLl9C9Uwd08Tj1Yxwwks0EEYSw+yFI/UHLA8maazrmd1a3gDPCItsoFjjQAYP4oX0nZgzopcWJ/gXPn75KUEx/RoEq2CwHjpk53GDaHtb+l4hHd4yUquduic3FM0vIhe6GFJ6m1wN1zrpL0RwZOtpOUrXEVsu/+rbIJ+iPd1y7u4AHbd2vDEkvJhmWW4c93moL1dDOONrmYCiGGPsjHVe0stGAvbD8RDXUN3xWIChqlgR80zFDyKJ3eB/C9J0TGaD1ULAucLD6uRukG8n3S8QGb3DbjvvtdSVwAyHXNxdTIZXtplM2hZ4D28cJg5cOGQIDAQAB',
       update_url: `${REPOSITORY_URL}/releases/latest/download/updates.xml`,
       background: { service_worker: 'background.js' },
     },
   },
 };
 
-export const CHROMIUM_EXTENSION_ID = 'hnjdooioijgedjkmnchfknggmmdnlpki';
+export const CHROMIUM_EXTENSION_ID = 'mmcienfgemainnfncakgjkfbjjnihbnh';
 export const TARGET_NAMES = Object.keys(TARGETS);
 
 export function createManifest(target) {

@@ -3,7 +3,7 @@ set -euo pipefail
 
 HOST_NAME="io.github.wmdanor.keepasswm"
 EXT_ID="keepasswm@wmdanor.dev"
-CHROMIUM_EXT_ID="hnjdooioijgedjkmnchfknggmmdnlpki"
+CHROMIUM_EXT_ID="mmcienfgemainnfncakgjkfbjjnihbnh"
 BROWSER="all"
 KEEP=0
 EXTENSION=0
