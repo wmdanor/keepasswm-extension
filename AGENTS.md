@@ -57,6 +57,16 @@ Both builds contain the same code. Keep it that way:
 - The background script is an event page in Firefox and a service worker in Chromium. It has no `document` or `window`, and the browser can stop it when idle, so do not rely on variables to outlive an event.
 - Never change the `key` in `scripts/manifest.mjs`. It sets the extension ID, which the desktop app allows by name.
 
+### Expected differences in appearance
+
+The browser draws these parts, so they differ between Firefox and Chromium. Do not report them as bugs or try to work around them:
+
+- **Outer corners and frame of the toolbar popup.** Firefox rounds every extension popup (24px in Firefox 162) and Chromium keeps them square. Rounding our page inside the popup only leaves dark triangles in Chromium's corners.
+- **Details of native controls:** slider handles, arrows in select and number fields, and the shape of scrollbars. Our CSS sets only their colors and the scrollbar width.
+- **The interface font,** which follows the desktop's font through `system-ui`.
+
+Everything else should match. Browsers give buttons and fields their own font, color and padding, so set these explicitly, and compare the real popup in both browsers after a change to the styles.
+
 ---
 
 ## Security Model
