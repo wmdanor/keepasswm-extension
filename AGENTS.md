@@ -2,6 +2,11 @@
 
 A Firefox Manifest V3 extension for KeePassWM, written in TypeScript with Preact. It handles passwords, so security comes first. These rules apply to every AI agent and contributor.
 
+This repository is [`wmdanor/keepasswm-firefox`](https://github.com/wmdanor/keepasswm-firefox), before `wmdanor/keepassxc-firefox-extension`. It works with the desktop app in [`wmdanor/keepasswm-desktop`](https://github.com/wmdanor/keepasswm-desktop). The Android app is in [`wmdanor/keepasswm-android`](https://github.com/wmdanor/keepasswm-android).
+
+- Use **KeePassWM** in text the user sees, and for the extension ID (`keepasswm@wmdanor.dev`) and file names.
+- Keep `keepassxc-proxy`, the native messaging host name and the browser protocol as they are. KeePassXC defines them, and the desktop app keeps them.
+
 ## Use Built-In and Proven Code First
 
 If a problem is already solved by the language's standard library, the platform, or a well-reviewed library already in this repository, **use that. Do not write your own version.** That code has been reviewed and attacked by far more people than ours ever will be. This applies to every change, including tests, scripts, and small helpers, and matters most for anything that touches untrusted input or secrets.
