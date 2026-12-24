@@ -110,6 +110,9 @@ jobs:
           bash -n scripts/generate-signing-key.sh
           bash -n scripts/sign-release.sh
 
+      - name: Run security audit gate self-test
+        run: python3 scripts/dev/check-pr-security-audit.py --self-test
+
       - name: Package extension
         run: npm run package
 

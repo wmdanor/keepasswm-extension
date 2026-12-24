@@ -44,6 +44,7 @@ Choose in this order:
 | Type check | `npm run typecheck` |
 | Run tests | `npm test` |
 | Build into `dist/firefox/` and `dist/chromium/` | `npm run build` |
+| Offline PR audit-gate parser self-test | `python3 scripts/dev/check-pr-security-audit.py --self-test` |
 
 ---
 
@@ -84,9 +85,14 @@ Everything else should match. Browsers give buttons and fields their own font, c
 
 ---
 
-## Security Model
+## Security Model & Cross-Agent PR Governance
 
 Read [Security model](README.md#security-model) in the README before changing `src/background/`, `src/content/`, or `src/protocol/`, and keep its guarantees intact. Do not publish details of an unfixed vulnerability in an issue, PR, or commit message. Report it privately to the maintainer.
+
+Every PR into `main` follows [`docs/CROSS_AGENT_WORKFLOW.md`](docs/CROSS_AGENT_WORKFLOW.md):
+- **Risk-scaled review & security audits:** Docs- or test-only PRs (excluding workflow/agent governance and test build/config files) get one independent non-author peer review/audit (`Audit-Role: peer`) paired with an authorized `author:` handoff. Anything touching extension code, passwords, encryption, sync, autofill, signing, CI, scripts, build/config files, or workflow/agent governance requires both a blind peer review & `## Security Audit` (`Audit-Role: peer`) from a non-author allowlisted provider and an isolated sub-agent `## Security Audit` (`Audit-Role: author`) sealed via `python3 scripts/dev/check-pr-security-audit.py --seal` (stored in `wmdanor/keepasswm-agent-relay` under `sealed/<self>/`), pre-committed via `author_audit_commitment: sha256:<hex>`, and revealed verbatim strictly after the peer posts. **Only High and Medium findings block a merge**; Low findings get a fix or short reply. In Round 2+, review only new commits and earlier findings, with one full check of the final commit.
+- **Turn passing, trust boundary & limits:** Use `action-required:<claude|antigravity|human>` labels + hidden `<!-- agent-handoff:v1 ... -->` issue comments. Only trust handoffs/audits from `OWNER`/`MEMBER`/`COLLABORATOR`. After **3 failed checks**, continue only if every open High/Medium finding is new, undisputed, and fewer than the previous round (always stop after **5 failed checks**, or if a finding returns, agents disagree, or the count stops dropping; simplify code before re-patching if two checks in a row find problems in the same new code). Escalate to `action-required:human` on stop or after **2 hours** with no handoff response.
+- **Maintainer owns final sign-off & merge:** Agents **never** merge PRs or cut releases. Once ready, hand the PR to the maintainer (`action-required:human`) with one short summary (what changed, audit results, and what to test).
 
 ---
 
@@ -95,4 +101,5 @@ Read [Security model](README.md#security-model) in the README before changing `s
 - [ ] Nothing hand-written duplicates a built-in or already-used library (see [Use Built-In and Proven Code First](#use-built-in-and-proven-code-first)); any exception or new dependency is justified in the PR description.
 - [ ] Changes are on a branch with a PR into `main`.
 - [ ] The version is unchanged, unless this is a release PR (see [Releasing](README.md#releasing)). Merging a release PR publishes it, so only the maintainer merges those.
-- [ ] `npm run typecheck`, `npm test`, and `npm run build` pass, with matching tests for any logic change.
+- [ ] `npm run typecheck`, `npm test`, `npm run build`, and `python3 scripts/dev/check-pr-security-audit.py --self-test` pass, with matching tests for any logic change.
+- [ ] All GitHub CI checks, independent peer code review (all comments addressed or replied to), and required PR Security Audit(s) (`peer` in `light` mode, or `author` + `peer` in `full` mode, `PASS` on current `HEAD`, `security-audit/transparent-review`) are green, with the PR handed to the maintainer (`action-required:human`) for preview extension testing and merge.
