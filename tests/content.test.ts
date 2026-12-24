@@ -21,6 +21,8 @@ vi.mock('@content/autofill-ui', () => ({
 vi.mock('@content/passkeys-bridge', () => ({ installPasskeysBridge: () => {} }));
 
 const entry: LoginEntry = { uuid: 'u1', name: 'Site', login: 'alice', password: 'secret' };
+const secondEntry: LoginEntry = { uuid: 'u2', name: 'Site Work', login: 'bob', password: 'secret-two' };
+let mockLogins: LoginEntry[] = [entry];
 const sent: BgRequest[] = [];
 let onMessage: (msg: unknown) => unknown;
 let username: HTMLInputElement;
@@ -38,9 +40,9 @@ function click(input: HTMLInputElement): void {
   trusted(input, new MouseEvent('click', { bubbles: true, composed: true }));
 }
 
-async function openPopover(input: HTMLInputElement): Promise<void> {
+async function openPopover(input: HTMLInputElement, expectedEntries: LoginEntry[] = mockLogins): Promise<void> {
   click(input);
-  await vi.waitFor(() => expect(overlay.state).toMatchObject({ popoverOpen: true, entries: [entry] }));
+  await vi.waitFor(() => expect(overlay.state).toMatchObject({ popoverOpen: true, entries: expectedEntries }));
   await vi.advanceTimersByTimeAsync(400);
 }
 
@@ -56,16 +58,14 @@ beforeAll(async () => {
   document.addEventListener('focusin', (e) => Object.defineProperty(e, 'isTrusted', { value: true }), true);
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 220, 34));
   Object.defineProperty(document, 'elementFromPoint', { value: undefined });
-  const replies: Partial<Record<BgRequest['type'], unknown>> = {
-    GET_SETTINGS: DEFAULT_SETTINGS,
-    GET_STATUS: { phase: 'ready' },
-    GET_LOGINS: [entry],
-  };
   vi.stubGlobal('browser', {
     runtime: {
       sendMessage: async (req: BgRequest) => {
         sent.push(req);
-        return { ok: true, data: replies[req.type] ?? null };
+        if (req.type === 'GET_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
+        if (req.type === 'GET_STATUS') return { ok: true, data: { phase: 'ready' } };
+        if (req.type === 'GET_LOGINS') return { ok: true, data: mockLogins };
+        return { ok: true, data: null };
       },
       onMessage: { addListener: (cb: typeof onMessage) => (onMessage = cb) },
     },
@@ -74,6 +74,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+  mockLogins = [entry];
   document.body.innerHTML = `<form action="/session">
     <input name="username" autocomplete="username">
     <input name="password" type="password" autocomplete="current-password">
@@ -104,6 +105,41 @@ it.each(['mouse', 'keyboard'])('stays closed after filling with the %s, until th
   click(username);
   expect(overlay.state).toMatchObject({ popoverOpen: true, activeField: { input: username } });
   overlay.callbacks!.onClosePopover();
+});
+
+it('navigates popover entries with ArrowDown, ArrowUp, Escape, and fills active entry with Enter', async () => {
+  mockLogins = [entry, secondEntry];
+  onMessage({ type: 'STATUS_CHANGED', status: { phase: 'locked' } });
+  onMessage({ type: 'STATUS_CHANGED', status: { phase: 'ready' } });
+  await openPopover(username, [entry, secondEntry]);
+  expect(overlay.state?.activeIndex).toBe(0);
+
+  // ArrowDown moves to index 1, then wraps back to 0
+  trusted(username, new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true, composed: true }));
+  expect(overlay.state?.activeIndex).toBe(1);
+  trusted(username, new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true, composed: true }));
+  expect(overlay.state?.activeIndex).toBe(0);
+
+  // ArrowUp wraps to the last entry (index 1)
+  trusted(username, new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true, composed: true }));
+  expect(overlay.state?.activeIndex).toBe(1);
+
+  // Escape closes the popover without filling
+  trusted(username, new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, composed: true }));
+  expect(overlay.state?.popoverOpen).toBe(false);
+  expect(username.value).toBe('');
+
+  // Reopen, move to second entry, and fill with Enter
+  await openPopover(username, [entry, secondEntry]);
+  trusted(username, new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true, composed: true }));
+  expect(overlay.state?.activeIndex).toBe(1);
+  trusted(username, new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, composed: true }));
+  expect([username.value, password.value]).toEqual(['bob', 'secret-two']);
+  expect(overlay.state?.popoverOpen).toBe(false);
+
+  // Clear cached multi-entry state before subsequent tests
+  onMessage({ type: 'STATUS_CHANGED', status: { phase: 'locked' } });
+  onMessage({ type: 'STATUS_CHANGED', status: { phase: 'ready' } });
 });
 
 it('does not open for a focus or click made by the page', async () => {
