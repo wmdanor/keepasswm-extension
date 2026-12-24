@@ -110,7 +110,6 @@ HANDOFF_COMMENT_PREFIX_RE = re.compile(r"^\s*agent-handoff:v1\s*(?:\n|$)", re.IG
 STARTED_COMMENT_PREFIX_RE = re.compile(r"^\s*agent-started:v1\s*(?:\n|$)", re.IGNORECASE)
 TIMEOUT_COMMENT_PREFIX_RE = re.compile(r"^\s*agent-timeout:v1\s*(?:\n|$)", re.IGNORECASE)
 
-HANDOFF_BLOCK_RE = re.compile(r"<!--\s*agent-handoff:v1\s*\n(.*?)-->", re.IGNORECASE | re.DOTALL)
 HANDOFF_RAW_SHA_RE = re.compile(r"^[ \t]*head_sha[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
 HANDOFF_SHA_RE = re.compile(r"^[ \t]*head_sha[ \t]*:[ \t]*`?([0-9a-fA-F]{12,40})`?[ \t]*$", re.IGNORECASE | re.MULTILINE)
 HANDOFF_RAW_COMMITMENT_RE = re.compile(r"^[ \t]*author_audit_commitment[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
@@ -137,12 +136,10 @@ HANDOFF_ID_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-STARTED_BLOCK_RE = re.compile(r"<!--\s*agent-started:v1\s*\n(.*?)-->", re.IGNORECASE | re.DOTALL)
 STARTED_AGENT_RE = re.compile(
     r"^[ \t]*agent[ \t]*:[ \t]*`?([a-z0-9][a-z0-9._-]{1,31})`?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
-TIMEOUT_BLOCK_RE = re.compile(r"<!--\s*agent-timeout:v1\s*\n(.*?)-->", re.IGNORECASE | re.DOTALL)
 TIMEOUT_AGENT_RE = re.compile(
     r"^[ \t]*agent[ \t]*:[ \t]*`?([a-z0-9][a-z0-9._-]{1,31})`?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
@@ -436,10 +433,10 @@ def _scan_markdown_lines(
     preserve_started: bool = False,
     preserve_timeout: bool = False,
     extract_sealed: bool = False,
-) -> Tuple[str, bool, Optional[str]]:
+) -> Tuple[str, bool, Optional[str], Dict[str, List[str]]]:
     """Shared CommonMark-ordered single-pass O(N) scanner for fences, quotes, indented code, HTML comments, and sealed blocks.
 
-    Returns `(cleaned_text, ended_in_unclosed_comment, sealed_payload)`.
+    Returns `(cleaned_text, ended_in_unclosed_comment, sealed_payload, structured_blocks)`.
     Inline code spans (`...`, including multi-line spans bounded by paragraph-interrupting
     blocks) are skipped when searching for `<!--` so quoting a comment opener inside
     backticks does not open an HTML comment.
@@ -449,7 +446,8 @@ def _scan_markdown_lines(
     fence_len = 0
     fence_from_list = False
     in_html_comment = False
-    keep_html_comment = False
+    keep_comment_kind: Optional[str] = None
+    keep_comment_offset = 0
     html_buf: List[str] = []
     code_span_ticks = 0
     para_last_tick_line: Optional[Dict[int, int]] = None
@@ -461,20 +459,22 @@ def _scan_markdown_lines(
     inner_fence_from_list = False
     sealed_lines: List[str] = []
     sealed_result: Optional[str] = None
+    structured_blocks: Dict[str, List[str]] = {"handoff": [], "started": [], "timeout": []}
 
-    def _should_keep_structured_comment(inner: str) -> bool:
-        if preserve_handoff and HANDOFF_COMMENT_PREFIX_RE.match(inner):
-            return True
-        if preserve_started and STARTED_COMMENT_PREFIX_RE.match(inner):
-            return True
-        if preserve_timeout and TIMEOUT_COMMENT_PREFIX_RE.match(inner):
-            return True
-        return False
-
-    def _should_keep_comment(inner: str) -> bool:
-        if EXACT_REPORT_COMMENT_RE.match(inner):
-            return True
-        return _should_keep_structured_comment(inner)
+    def _match_structured_comment(inner: str) -> Optional[Tuple[str, int]]:
+        if preserve_handoff:
+            m = HANDOFF_COMMENT_PREFIX_RE.match(inner)
+            if m:
+                return "handoff", m.end()
+        if preserve_started:
+            m = STARTED_COMMENT_PREFIX_RE.match(inner)
+            if m:
+                return "started", m.end()
+        if preserve_timeout:
+            m = TIMEOUT_COMMENT_PREFIX_RE.match(inner)
+            if m:
+                return "timeout", m.end()
+        return None
 
     lines = _split_lines_strict(body)
     for line_idx, raw_line in enumerate(lines):
@@ -531,15 +531,18 @@ def _scan_markdown_lines(
             if in_html_comment:
                 end_idx = raw_line.find("-->", pos)
                 if end_idx == -1:
-                    if keep_html_comment:
+                    if keep_comment_kind is not None:
                         html_buf.append(raw_line[pos:])
                     pos = line_len
                 else:
-                    if keep_html_comment:
+                    if keep_comment_kind is not None:
                         html_buf.append(raw_line[pos:end_idx])
-                        out_parts.append("<!--" + "\n".join(html_buf) + "-->")
+                        full_inner = "\n".join(html_buf)
+                        structured_blocks[keep_comment_kind].append(full_inner[keep_comment_offset:])
+                        out_parts.append("<!--" + full_inner + "-->")
                     in_html_comment = False
-                    keep_html_comment = False
+                    keep_comment_kind = None
+                    keep_comment_offset = 0
                     html_buf = []
                     pos = end_idx + 3
             elif code_span_ticks > 0:
@@ -593,21 +596,31 @@ def _scan_markdown_lines(
                     end_idx = raw_line.find("-->", after_open)
                     if end_idx != -1:
                         inner = raw_line[after_open:end_idx]
-                        if _should_keep_comment(inner):
+                        matched = _match_structured_comment(inner)
+                        if matched is not None:
+                            structured_blocks[matched[0]].append(inner[matched[1] :])
+                            out_parts.append(raw_line[next_comment : end_idx + 3])
+                        elif EXACT_REPORT_COMMENT_RE.match(inner):
                             out_parts.append(raw_line[next_comment : end_idx + 3])
                         pos = end_idx + 3
                     else:
                         in_html_comment = True
                         rest = raw_line[after_open:]
-                        keep_html_comment = _should_keep_structured_comment(rest)
-                        html_buf = [rest] if keep_html_comment else []
+                        matched = _match_structured_comment(rest)
+                        if matched is not None:
+                            keep_comment_kind, keep_comment_offset = matched
+                            html_buf = [rest]
+                        else:
+                            keep_comment_kind = None
+                            keep_comment_offset = 0
+                            html_buf = []
                         pos = line_len
 
         emitted = "".join(out_parts)
         if emitted or (not in_html_comment and raw_line == ""):
             cleaned_lines.append(emitted)
 
-    return "\n".join(cleaned_lines), in_html_comment, sealed_result
+    return "\n".join(cleaned_lines), in_html_comment, sealed_result, structured_blocks
 
 
 def strip_non_authoritative_markdown_checked(
@@ -617,7 +630,7 @@ def strip_non_authoritative_markdown_checked(
     preserve_started: bool = False,
     preserve_timeout: bool = False,
 ) -> Tuple[str, bool]:
-    cleaned, unclosed, _ = _scan_markdown_lines(
+    cleaned, unclosed, _, _ = _scan_markdown_lines(
         body,
         preserve_handoff=preserve_handoff,
         preserve_started=preserve_started,
@@ -643,8 +656,20 @@ def strip_non_authoritative_markdown(
     return cleaned
 
 
+def extract_structured_comments(body: str, kind: str) -> List[str]:
+    """Extract closed structured HTML comment payloads (`handoff`, `started`, or `timeout`) outside code/quotes in O(N)."""
+    _, _, _, blocks = _scan_markdown_lines(
+        body,
+        preserve_handoff=(kind == "handoff"),
+        preserve_started=(kind == "started"),
+        preserve_timeout=(kind == "timeout"),
+        extract_sealed=False,
+    )
+    return blocks[kind]
+
+
 def extract_sealed_payload(raw_body: str) -> Optional[str]:
-    _, _, sealed = _scan_markdown_lines(raw_body, preserve_handoff=False, extract_sealed=True)
+    _, _, sealed, _ = _scan_markdown_lines(raw_body, preserve_handoff=False, extract_sealed=True)
     return sealed
 
 
@@ -715,12 +740,11 @@ def inspect_handoff_commitments(
         assoc = str(entry.get("author_association") or "NONE").upper()
         if assoc not in AUTHORIZED_ASSOCIATIONS:
             continue
-        sanitized = strip_non_authoritative_markdown(entry.get("body") or "", preserve_handoff=True)
         matched_head_handoff = False
         commitment_hex: Optional[str] = None
         entry_author: Optional[str] = None
 
-        for block in HANDOFF_BLOCK_RE.findall(sanitized):
+        for block in extract_structured_comments(entry.get("body") or "", "handoff"):
             raw_shas = HANDOFF_RAW_SHA_RE.findall(block)
             valid_shas = [s.lower() for s in HANDOFF_SHA_RE.findall(block)]
             raw_commitments = HANDOFF_RAW_COMMITMENT_RE.findall(block)
@@ -1523,8 +1547,7 @@ def _latest_handoff_to_agent(
         dt = parse_iso_timestamp(str(entry.get("created_at") or ""))
         if dt is None:
             continue
-        sanitized = strip_non_authoritative_markdown(entry.get("body") or "", preserve_handoff=True)
-        for block in HANDOFF_BLOCK_RE.findall(sanitized):
+        for block in extract_structured_comments(entry.get("body") or "", "handoff"):
             targets = _unique_normalized_matches(HANDOFF_TO_RE, block)
             if agent not in targets:
                 continue
@@ -1556,8 +1579,7 @@ def _latest_started_after(
         dt = parse_iso_timestamp(str(entry.get("created_at") or ""))
         if dt is None or dt < since_dt:
             continue
-        sanitized = strip_non_authoritative_markdown(entry.get("body") or "", preserve_started=True)
-        for block in STARTED_BLOCK_RE.findall(sanitized):
+        for block in extract_structured_comments(entry.get("body") or "", "started"):
             agents = _unique_normalized_matches(STARTED_AGENT_RE, block)
             if agents != [agent]:
                 continue
@@ -1587,14 +1609,12 @@ def _has_escalation_since(
         if not (is_authorized or is_bot):
             continue
         body = entry.get("body") or ""
-        sanitized_timeout = strip_non_authoritative_markdown(body, preserve_timeout=True)
-        for block in TIMEOUT_BLOCK_RE.findall(sanitized_timeout):
+        for block in extract_structured_comments(body, "timeout"):
             agents = _unique_normalized_matches(TIMEOUT_AGENT_RE, block)
             if not agents or agent in agents:
                 return True
         if is_authorized:
-            sanitized_handoff = strip_non_authoritative_markdown(body, preserve_handoff=True)
-            for block in HANDOFF_BLOCK_RE.findall(sanitized_handoff):
+            for block in extract_structured_comments(body, "handoff"):
                 statuses = _unique_normalized_matches(HANDOFF_STATUS_RE, block)
                 if "blocked" in statuses:
                     return True
@@ -1634,7 +1654,7 @@ def evaluate_pr_timeout(
         if candidates:
             turn_start = max(candidates)
         else:
-            fallback = parse_iso_timestamp(str(pr.get("updated_at") or pr.get("created_at") or ""))
+            fallback = parse_iso_timestamp(str(pr.get("created_at") or ""))
             if fallback is None:
                 continue
             turn_start = fallback
@@ -2648,7 +2668,33 @@ def run_self_test() -> int:
         os.unlink(orig_path)
         os.unlink(wrapped_path)
 
-    print("PASS: check-pr-security-audit.py --self-test (46/46 test groups).")
+    # 47. Multi-line inline code spans cannot spoof structured comments, extraction is linear-time, and fallback uses immutable created_at
+    inline_quoted_timeout = {
+        "body": "Example: `<!-- agent-timeout:v1\nagent: claude\n-->` and `<!-- agent-started:v1\nagent: claude\n-->`.",
+        "author_association": "OWNER",
+        "user": {"login": "wmdanor", "type": "User"},
+        "created_at": "2026-12-09T12:00:30Z",
+        "updated_at": "2026-12-09T12:00:30Z",
+    }
+    act_inline = evaluate_pr_timeout(base_pr, [handoff_entry, inline_quoted_timeout], label_events, t_121m)
+    assert act_inline is not None and act_inline["should_post_comment"] and "started_at: none" in act_inline["comment_body"], act_inline
+
+    assert extract_structured_comments("`<!-- agent-handoff:v1\nto: claude\n-->`", "handoff") == []
+    t_lin = time.monotonic()
+    many_openers = ("`<!-- agent-timeout:v1\n` " * 3000)
+    assert extract_structured_comments(many_openers, "timeout") == []
+    assert (time.monotonic() - t_lin) < 1.0
+
+    # Fallback without handoff or labeled event uses immutable created_at (ignoring outsider-bumpable updated_at)
+    fallback_pr = {
+        **base_pr,
+        "created_at": "2026-12-09T09:50:00Z",
+        "updated_at": "2026-12-09T12:00:00Z",
+    }
+    act_fb = evaluate_pr_timeout(fallback_pr, [], [], t_121m)
+    assert act_fb is not None and "turn_started_at: 2026-12-09T09:50:00Z" in act_fb["comment_body"], act_fb
+
+    print("PASS: check-pr-security-audit.py --self-test (47/47 test groups).")
     return 0
 
 
