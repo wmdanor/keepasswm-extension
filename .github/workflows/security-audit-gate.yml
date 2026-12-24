@@ -16,6 +16,10 @@ permissions:
   issues: read
   statuses: write
 
+concurrency:
+  group: security-audit-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
   audit-gate:
     name: Sync Security Audit Status
@@ -23,7 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      # Intentionally check out only trusted base branch scripts; never untrusted PR head code.
+      # Check out the base branch gate script instead of PR head code; branch protection guards workflow edits.
       - name: Checkout trusted gate script from main
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
