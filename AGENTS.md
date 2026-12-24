@@ -44,6 +44,7 @@ Choose in this order:
 | Type check | `npm run typecheck` |
 | Run tests | `npm test` |
 | Build into `dist/firefox/` and `dist/chromium/` | `npm run build` |
+| Offline PR audit-gate parser self-test | `python3 scripts/dev/check-pr-security-audit.py --self-test` |
 
 ---
 
@@ -84,9 +85,14 @@ Everything else should match. Browsers give buttons and fields their own font, c
 
 ---
 
-## Security Model
+## Security Model & Cross-Agent PR Governance
 
 Read [Security model](README.md#security-model) in the README before changing `src/background/`, `src/content/`, or `src/protocol/`, and keep its guarantees intact. Do not publish details of an unfixed vulnerability in an issue, PR, or commit message. Report it privately to the maintainer.
+
+Every PR into `main` follows [`docs/CROSS_AGENT_WORKFLOW.md`](docs/CROSS_AGENT_WORKFLOW.md):
+- **Dual independent security audits + peer code review:** Requires both a blind peer review & `## Security Audit` (`Audit-Role: peer`) from a non-author provider and an isolated sub-agent `## Security Audit` (`Audit-Role: author`) sealed via `python3 scripts/dev/check-pr-security-audit.py --seal` (stored in `wmdanor/keepasswm-agent-relay` under `sealed/<self>/`), pre-committed via `author_audit_commitment: sha256:<hex>`, and revealed verbatim only after the peer posts. Both distinct `Audited-By` providers must report `PASS` on the exact current `HEAD` commit SHA (`security-audit/transparent-review` via `.github/workflows/security-audit-gate.yml`).
+- **Turn passing & review resolution:** Use `action-required:<claude|antigravity|human>` labels + hidden `<!-- agent-handoff:v1 ... -->` PR comments to pass turns. Every review comment and finding must be addressed or replied to.
+- **Maintainer owns final sign-off & merge:** Agents **never** merge PRs or cut releases. Once dual audits pass, all comments are addressed/replied, and CI is green, hand the PR to the maintainer (`action-required:human`) for preview extension testing and final merge.
 
 ---
 
@@ -95,4 +101,5 @@ Read [Security model](README.md#security-model) in the README before changing `s
 - [ ] Nothing hand-written duplicates a built-in or already-used library (see [Use Built-In and Proven Code First](#use-built-in-and-proven-code-first)); any exception or new dependency is justified in the PR description.
 - [ ] Changes are on a branch with a PR into `main`.
 - [ ] The version is unchanged, unless this is a release PR (see [Releasing](README.md#releasing)). Merging a release PR publishes it, so only the maintainer merges those.
-- [ ] `npm run typecheck`, `npm test`, and `npm run build` pass, with matching tests for any logic change.
+- [ ] `npm run typecheck`, `npm test`, `npm run build`, and `python3 scripts/dev/check-pr-security-audit.py --self-test` pass, with matching tests for any logic change.
+- [ ] All GitHub CI checks, independent peer code review (all comments addressed or replied to), and dual-provider PR Security Audits (`author` + `peer`, both `PASS` on current `HEAD`, `security-audit/transparent-review`) are green, with the PR handed to the maintainer (`action-required:human`) for preview extension testing and merge.
