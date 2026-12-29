@@ -1296,10 +1296,15 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       borderImgCover.style.position = 'fixed';
       borderImgCover.style.pointerEvents = 'none';
       borderImgCover.style.backgroundColor = 'transparent';
-      borderImgCover.style.border = '1px solid transparent';
+      borderImgCover.style.borderWidth = '1px';
+      borderImgCover.style.borderStyle = 'solid';
+      borderImgCover.style.borderColor = 'transparent';
       borderImgCover.style.setProperty('border-image-source', 'linear-gradient(white, white)');
       document.body.appendChild(borderImgCover);
       mockRect(borderImgCover, 400, 200, 50, 50);
+      expect(window.getComputedStyle(borderImgCover).getPropertyValue('border-image-source')).toContain(
+        'linear-gradient',
+      );
       expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
       borderImgCover.remove();
 
@@ -1805,6 +1810,89 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       mockRect(roundedOutline, 1000, 1000, 0, 0);
       expect(isInputAccessibleAtPoint(input)).toBe(false);
       roundedOutline.remove();
+
+      // 8. Round-8: page-owned top-layer :popover-open ::backdrop and negative-z top-layer covers
+      const pagePopover = document.createElement('div');
+      pagePopover.style.position = 'fixed';
+      pagePopover.style.pointerEvents = 'none';
+      pagePopover.style.zIndex = '-1';
+      pagePopover.style.backgroundColor = 'transparent';
+      document.body.appendChild(pagePopover);
+      mockRect(pagePopover, 0, 0, 0, 0);
+      const origMatches = pagePopover.matches.bind(pagePopover);
+      vi.spyOn(pagePopover, 'matches').mockImplementation((sel: string) =>
+        sel === ':popover-open' ? true : origMatches(sel),
+      );
+      const popOrigGcs = window.getComputedStyle.bind(window);
+      const popBdSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === pagePopover && pseudo === '::backdrop') {
+            return {
+              display: 'block',
+              visibility: 'visible',
+              backgroundColor: 'rgb(255, 255, 255)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              outlineWidth: '0px',
+              filter: 'none',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return popOrigGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        popBdSpy.mockRestore();
+      }
+      // Even without ::backdrop paint, a negative-z-index top-layer cover still paints above document inputs
+      pagePopover.style.backgroundColor = 'rgb(255, 255, 255)';
+      mockRect(pagePopover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      pagePopover.remove();
+
+      // 9. Round-8: transform: scale(100) amplifies outset box-shadow / outline / drop-shadow extents
+      const scaledShadow = document.createElement('div');
+      scaledShadow.style.position = 'fixed';
+      scaledShadow.style.zIndex = '9999';
+      scaledShadow.style.transform = 'scale(100)';
+      scaledShadow.style.boxShadow = '0px 0px 0px 5px rgb(255, 255, 255)';
+      document.body.appendChild(scaledShadow);
+      mockRect(scaledShadow, 5, 5, 10, 10);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      scaledShadow.remove();
+
+      // 10. Round-8: thick rounded border (border-radius: 50%) blocks, while thin rounded focus ring does NOT false-positive
+      const thinRing = document.createElement('div');
+      thinRing.style.position = 'fixed';
+      thinRing.style.pointerEvents = 'none';
+      thinRing.style.border = '1px solid rgb(0, 100, 255)';
+      thinRing.style.borderTopLeftRadius = '6px';
+      thinRing.style.borderTopRightRadius = '6px';
+      thinRing.style.borderBottomRightRadius = '6px';
+      thinRing.style.borderBottomLeftRadius = '6px';
+      document.body.appendChild(thinRing);
+      mockRect(thinRing, 220, 34, 100, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+      thinRing.remove();
+
+      const thickRoundedBorder = document.createElement('div');
+      thickRoundedBorder.style.position = 'fixed';
+      thickRoundedBorder.style.pointerEvents = 'none';
+      thickRoundedBorder.style.zIndex = '9999';
+      thickRoundedBorder.style.borderTopWidth = '200px';
+      thickRoundedBorder.style.borderTopStyle = 'solid';
+      thickRoundedBorder.style.borderTopColor = 'rgb(255, 255, 255)';
+      thickRoundedBorder.style.borderLeftWidth = '200px';
+      thickRoundedBorder.style.borderLeftStyle = 'solid';
+      thickRoundedBorder.style.borderLeftColor = 'rgb(255, 255, 255)';
+      thickRoundedBorder.style.borderTopLeftRadius = '50%';
+      document.body.appendChild(thickRoundedBorder);
+      mockRect(thickRoundedBorder, 1000, 1000, 0, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      thickRoundedBorder.remove();
     } finally {
       efpSpy.mockRestore();
       input.remove();

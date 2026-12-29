@@ -221,7 +221,7 @@ function flatParentElement(el: Element): Element | null {
 
 function hasOpaqueBorderImage(style: CSSStyleDeclaration): boolean {
   const src = style.getPropertyValue('border-image-source').trim().toLowerCase();
-  return Boolean(src && src !== 'none');
+  return Boolean(src && src !== 'none' && src !== 'initial' && src !== 'unset');
 }
 
 function isSafeElementFilter(rawFilter: string): boolean {
@@ -268,63 +268,252 @@ function hasMaskProperty(style: CSSStyleDeclaration): boolean {
   return false;
 }
 
+interface TransformExpansionMetrics {
+  scale: number;
+  rotated: boolean;
+  failClosed: boolean;
+}
+
+function accumulateStyleTransform(
+  cs: CSSStyleDeclaration,
+  metrics: TransformExpansionMetrics,
+): void {
+  const zoomRaw = cs.getPropertyValue('zoom').trim().toLowerCase();
+  if (zoomRaw && zoomRaw !== 'normal' && zoomRaw !== '1') {
+    const zVal = Number.parseFloat(zoomRaw);
+    const z = zoomRaw.endsWith('%') ? zVal / 100 : zVal;
+    if (Number.isFinite(z) && z > 0) {
+      metrics.scale *= z;
+    }
+  }
+
+  const scaleRaw = cs.getPropertyValue('scale').trim().toLowerCase();
+  if (scaleRaw && scaleRaw !== 'none') {
+    const parts = scaleRaw.split(/\s+/);
+    const parseScale = (s: string | undefined, fallback: number): number => {
+      if (!s) return fallback;
+      const v = Number.parseFloat(s);
+      if (!Number.isFinite(v)) return fallback;
+      return s.endsWith('%') ? v / 100 : v;
+    };
+    const sx = parseScale(parts[0], 1);
+    const sy = parseScale(parts[1], sx);
+    const sz = parts[2] ? parseScale(parts[2], 1) : 1;
+    metrics.scale *= Math.max(Math.abs(sx), Math.abs(sy), Math.abs(sz));
+    if (sx < 0 || sy < 0) {
+      metrics.rotated = true;
+    }
+  }
+
+  const rotateRaw = cs.getPropertyValue('rotate').trim().toLowerCase();
+  if (rotateRaw && rotateRaw !== 'none') {
+    metrics.rotated = true;
+  }
+
+  const transformRaw = (cs.transform || '').trim();
+  if (transformRaw && transformRaw !== 'none') {
+    if (typeof DOMMatrix === 'function') {
+      try {
+        const m = new DOMMatrix(transformRaw);
+        if (!m.is2D) {
+          metrics.failClosed = true;
+          metrics.rotated = true;
+          return;
+        }
+        const col1 = Math.hypot(m.a, m.b);
+        const col2 = Math.hypot(m.c, m.d);
+        const maxCol = Math.max(col1, col2);
+        if (Number.isFinite(maxCol) && maxCol > 0) {
+          metrics.scale *= maxCol;
+        }
+        if (Math.abs(m.b) > 1e-4 || Math.abs(m.c) > 1e-4 || m.a < 0 || m.d < 0) {
+          metrics.rotated = true;
+        }
+      } catch {
+        metrics.failClosed = true;
+        metrics.rotated = true;
+      }
+    } else {
+      const m2d = transformRaw.match(
+        /^matrix\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)$/,
+      );
+      const scaleMatch = transformRaw.match(/^scale(?:X|Y)?\(\s*([^,)]+)(?:,\s*([^)]+))?\)$/i);
+      if (m2d) {
+        const a = Number.parseFloat(m2d[1]!);
+        const b = Number.parseFloat(m2d[2]!);
+        const c = Number.parseFloat(m2d[3]!);
+        const d = Number.parseFloat(m2d[4]!);
+        if ([a, b, c, d].every(Number.isFinite)) {
+          const maxCol = Math.max(Math.hypot(a, b), Math.hypot(c, d));
+          if (maxCol > 0) metrics.scale *= maxCol;
+          if (Math.abs(b) > 1e-4 || Math.abs(c) > 1e-4 || a < 0 || d < 0) {
+            metrics.rotated = true;
+          }
+        } else {
+          metrics.failClosed = true;
+        }
+      } else if (scaleMatch) {
+        const sx = Number.parseFloat(scaleMatch[1]!);
+        const sy = scaleMatch[2] ? Number.parseFloat(scaleMatch[2]) : sx;
+        if (Number.isFinite(sx) && Number.isFinite(sy)) {
+          metrics.scale *= Math.max(Math.abs(sx), Math.abs(sy));
+          if (sx < 0 || sy < 0) metrics.rotated = true;
+        } else {
+          metrics.failClosed = true;
+        }
+      } else if (!/^translate(?:X|Y)?\(/i.test(transformRaw)) {
+        metrics.failClosed = true;
+        metrics.rotated = true;
+      }
+    }
+  }
+}
+
+function getTransformExpansionMetrics(
+  ownStyle: CSSStyleDeclaration,
+  el: Element | null,
+  isPseudo = false,
+): TransformExpansionMetrics {
+  const metrics: TransformExpansionMetrics = { scale: 1, rotated: false, failClosed: false };
+  accumulateStyleTransform(ownStyle, metrics);
+  if (metrics.failClosed) return metrics;
+
+  if (el) {
+    const visited = new Set<Element>();
+    let cur: Element | null = isPseudo ? el : flatParentElement(el);
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      accumulateStyleTransform(window.getComputedStyle(cur), metrics);
+      if (metrics.failClosed) return metrics;
+      cur = flatParentElement(cur);
+    }
+  }
+  return metrics;
+}
+
+function parseCornerRadiusPair(
+  raw: string | undefined,
+  width: number,
+  height: number,
+  scale: number,
+): [number, number] {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed === '0' || trimmed === '0px') return [0, 0];
+  const parts = trimmed.split(/\s+/);
+  const parsePart = (tok: string | undefined, basis: number): number => {
+    if (!tok) return 0;
+    const v = Number.parseFloat(tok);
+    if (!Number.isFinite(v) || v <= 0) return 0;
+    return tok.endsWith('%') ? (v / 100) * basis : v * scale;
+  };
+  const rx = Math.min(width / 2, parsePart(parts[0], width));
+  const ry = Math.min(height / 2, parsePart(parts[1] ?? parts[0], height));
+  return [rx, ry];
+}
+
 function getBorderAlphaAtPoint(
   style: CSSStyleDeclaration,
+  el: Element | null,
   rect: DOMRect,
   cx: number,
   cy: number,
+  isPseudo = false,
 ): number {
-  const sides: Array<{
-    width: string;
-    style: string;
-    color: string;
-    hits: (w: number) => boolean;
+  const metrics = getTransformExpansionMetrics(style, el, isPseudo);
+  const scale = metrics.scale;
+
+  const parseSide = (wStr: string, sStr: string, cStr: string) => {
+    const rawW = Number.parseFloat(wStr);
+    const visible =
+      Number.isFinite(rawW) && rawW > 0 && Boolean(sStr) && sStr !== 'none' && sStr !== 'hidden';
+    const alpha = visible ? getColorAlpha(cStr || '') : 0;
+    return { w: visible ? rawW * scale : 0, alpha };
+  };
+
+  const top = parseSide(style.borderTopWidth, style.borderTopStyle, style.borderTopColor);
+  const bottom = parseSide(style.borderBottomWidth, style.borderBottomStyle, style.borderBottomColor);
+  const left = parseSide(style.borderLeftWidth, style.borderLeftStyle, style.borderLeftColor);
+  const right = parseSide(style.borderRightWidth, style.borderRightStyle, style.borderRightColor);
+  const maxVisibleAlpha = Math.max(top.alpha, bottom.alpha, left.alpha, right.alpha);
+  if (maxVisibleAlpha <= 0) return 0;
+
+  if (metrics.rotated || metrics.failClosed) {
+    return maxVisibleAlpha;
+  }
+
+  let maxAlpha = 0;
+  if (top.alpha > 0 && cy < rect.top + top.w) maxAlpha = Math.max(maxAlpha, top.alpha);
+  if (bottom.alpha > 0 && cy > rect.bottom - bottom.w) maxAlpha = Math.max(maxAlpha, bottom.alpha);
+  if (left.alpha > 0 && cx < rect.left + left.w) maxAlpha = Math.max(maxAlpha, left.alpha);
+  if (right.alpha > 0 && cx > rect.right - right.w) maxAlpha = Math.max(maxAlpha, right.alpha);
+
+  // Also check curved border-radius corner rings where thick rounded borders intrude inward
+  // past the axis-aligned edge strips (e.g. border-radius: 50% with thick opaque border).
+  const corners: Array<{
+    raw: string;
+    hW: number;
+    vW: number;
+    alpha: number;
+    inQuadrant: (rx: number, ry: number) => boolean;
+    center: (rx: number, ry: number) => [number, number];
   }> = [
     {
-      width: style.borderTopWidth,
-      style: style.borderTopStyle,
-      color: style.borderTopColor,
-      hits: (w) => cy < rect.top + w,
+      raw: style.borderTopLeftRadius,
+      hW: left.w,
+      vW: top.w,
+      alpha: Math.max(top.alpha, left.alpha),
+      inQuadrant: (rx, ry) => cx < rect.left + rx && cy < rect.top + ry,
+      center: (rx, ry) => [rect.left + rx, rect.top + ry],
     },
     {
-      width: style.borderBottomWidth,
-      style: style.borderBottomStyle,
-      color: style.borderBottomColor,
-      hits: (w) => cy > rect.bottom - w,
+      raw: style.borderTopRightRadius,
+      hW: right.w,
+      vW: top.w,
+      alpha: Math.max(top.alpha, right.alpha),
+      inQuadrant: (rx, ry) => cx > rect.right - rx && cy < rect.top + ry,
+      center: (rx, ry) => [rect.right - rx, rect.top + ry],
     },
     {
-      width: style.borderLeftWidth,
-      style: style.borderLeftStyle,
-      color: style.borderLeftColor,
-      hits: (w) => cx < rect.left + w,
+      raw: style.borderBottomRightRadius,
+      hW: right.w,
+      vW: bottom.w,
+      alpha: Math.max(bottom.alpha, right.alpha),
+      inQuadrant: (rx, ry) => cx > rect.right - rx && cy > rect.bottom - ry,
+      center: (rx, ry) => [rect.right - rx, rect.bottom - ry],
     },
     {
-      width: style.borderRightWidth,
-      style: style.borderRightStyle,
-      color: style.borderRightColor,
-      hits: (w) => cx > rect.right - w,
+      raw: style.borderBottomLeftRadius,
+      hW: left.w,
+      vW: bottom.w,
+      alpha: Math.max(bottom.alpha, left.alpha),
+      inQuadrant: (rx, ry) => cx < rect.left + rx && cy > rect.bottom - ry,
+      center: (rx, ry) => [rect.left + rx, rect.bottom - ry],
     },
   ];
-  let maxAlpha = 0;
-  for (const side of sides) {
-    const w = Number.parseFloat(side.width);
-    if (
-      Number.isFinite(w) &&
-      w > 0 &&
-      side.style &&
-      side.style !== 'none' &&
-      side.style !== 'hidden' &&
-      side.hits(w)
-    ) {
-      maxAlpha = Math.max(maxAlpha, getColorAlpha(side.color || ''));
+
+  for (const corner of corners) {
+    if (corner.alpha <= maxAlpha) continue;
+    const [rx, ry] = parseCornerRadiusPair(corner.raw, rect.width, rect.height, scale);
+    if (rx <= 0 || ry <= 0 || !corner.inQuadrant(rx, ry)) continue;
+    const [ccx, ccy] = corner.center(rx, ry);
+    const dx = cx - ccx;
+    const dy = cy - ccy;
+    const outerNorm = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
+    if (outerNorm > 1) continue;
+    const irx = Math.max(0, rx - corner.hW);
+    const iry = Math.max(0, ry - corner.vW);
+    if (irx <= 0 || iry <= 0 || (dx * dx) / (irx * irx) + (dy * dy) / (iry * iry) >= 1) {
+      maxAlpha = Math.max(maxAlpha, corner.alpha);
     }
   }
+
   return maxAlpha;
 }
 
 function hasRoundedOrTransformedBorderBox(
   style: CSSStyleDeclaration,
   el: Element | null = null,
+  isPseudo = false,
 ): boolean {
   for (const radius of [
     style.borderTopLeftRadius,
@@ -334,22 +523,8 @@ function hasRoundedOrTransformedBorderBox(
   ]) {
     if (radius && Number.parseFloat(radius) > 0) return true;
   }
-  if (style.transform && style.transform !== 'none') return true;
-  const rotate = style.getPropertyValue('rotate').trim().toLowerCase();
-  if (rotate && rotate !== 'none') return true;
-  if (el) {
-    const visited = new Set<Element>([el]);
-    let cur = flatParentElement(el);
-    while (cur && !visited.has(cur)) {
-      visited.add(cur);
-      const ancStyle = window.getComputedStyle(cur);
-      if (ancStyle.transform && ancStyle.transform !== 'none') return true;
-      const ancRotate = ancStyle.getPropertyValue('rotate').trim().toLowerCase();
-      if (ancRotate && ancRotate !== 'none') return true;
-      cur = flatParentElement(cur);
-    }
-  }
-  return false;
+  const metrics = getTransformExpansionMetrics(style, el, isPseudo);
+  return metrics.rotated || metrics.failClosed;
 }
 
 function getOutlineAlphaAtPoint(
@@ -358,15 +533,21 @@ function getOutlineAlphaAtPoint(
   rect: DOMRect,
   cx: number,
   cy: number,
+  isPseudo = false,
 ): number {
   const outlineStyle = (style.outlineStyle || '').trim().toLowerCase();
   if (!outlineStyle || outlineStyle === 'none' || outlineStyle === 'hidden') return 0;
   const alpha = getColorAlpha(style.outlineColor || '');
   if (alpha <= 0) return 0;
-  const width = Number.parseFloat(style.outlineWidth || '0');
-  if (!Number.isFinite(width) || width <= 0) return 0;
+  const rawWidth = Number.parseFloat(style.outlineWidth || '0');
+  if (!Number.isFinite(rawWidth) || rawWidth <= 0) return 0;
+
+  const metrics = getTransformExpansionMetrics(style, el, isPseudo);
+  if (metrics.failClosed) return alpha;
+
+  const width = rawWidth * metrics.scale;
   const parsedOffset = Number.parseFloat(style.outlineOffset || '0');
-  const offset = Number.isFinite(parsedOffset) ? parsedOffset : 0;
+  const offset = (Number.isFinite(parsedOffset) ? parsedOffset : 0) * metrics.scale;
   const midX = (rect.left + rect.right) / 2;
   const midY = (rect.top + rect.bottom) / 2;
   const innerLeft = Math.min(rect.left - offset, midX);
@@ -380,7 +561,7 @@ function getOutlineAlphaAtPoint(
   const inOuter = cx >= outerLeft && cx <= outerRight && cy >= outerTop && cy <= outerBottom;
   if (!inOuter) return 0;
   const inInner =
-    !hasRoundedOrTransformedBorderBox(style, el) &&
+    !hasRoundedOrTransformedBorderBox(style, el, isPseudo) &&
     cx > innerLeft &&
     cx < innerRight &&
     cy > innerTop &&
@@ -438,15 +619,18 @@ function getOutsetBoxShadowAlphaAtPoint(
   rect: DOMRect,
   cx: number,
   cy: number,
+  isPseudo = false,
 ): number {
   const raw = (style.boxShadow || '').trim().toLowerCase();
   if (!raw || raw === 'none') return 0;
+
+  const metrics = getTransformExpansionMetrics(style, el, isPseudo);
 
   // CSS clips outset box-shadows outside the element's border box. Only skip when the border
   // box is a large (> 8px), unrounded, unrotated rectangle matching the axis-aligned DOMRect;
   // rounded corners (border-radius) or transforms leave exposed corner area inside the AABB.
   const insideLargeAxisAlignedRect =
-    !hasRoundedOrTransformedBorderBox(style, el) &&
+    !hasRoundedOrTransformedBorderBox(style, el, isPseudo) &&
     rect.width > 8 &&
     rect.height > 8 &&
     cx > rect.left &&
@@ -464,18 +648,30 @@ function getOutsetBoxShadowAlphaAtPoint(
     const pxMatches = Array.from(withoutColor.matchAll(/(-?[0-9.]+)px\b/g)).map((m) =>
       Number.parseFloat(m[1]!),
     );
-    const ox = pxMatches[0] ?? 0;
-    const oy = pxMatches[1] ?? 0;
-    const blur = Math.max(0, pxMatches[2] ?? 0);
-    const spread = pxMatches[3] ?? 0;
+    const ox = (pxMatches[0] ?? 0) * metrics.scale;
+    const oy = (pxMatches[1] ?? 0) * metrics.scale;
+    const blur = Math.max(0, pxMatches[2] ?? 0) * metrics.scale;
+    const spread = (pxMatches[3] ?? 0) * metrics.scale;
     const expand = Math.max(0, spread + blur);
     if (expand <= 0 && ox === 0 && oy === 0) continue;
-    if (
-      cx >= rect.left + ox - expand &&
-      cx <= rect.right + ox + expand &&
-      cy >= rect.top + oy - expand &&
-      cy <= rect.bottom + oy + expand
-    ) {
+    let hits = false;
+    if (metrics.failClosed) {
+      hits = true;
+    } else if (metrics.rotated) {
+      const reach = Math.hypot(ox, oy) + expand;
+      hits =
+        cx >= rect.left - reach &&
+        cx <= rect.right + reach &&
+        cy >= rect.top - reach &&
+        cy <= rect.bottom + reach;
+    } else {
+      hits =
+        cx >= rect.left + ox - expand &&
+        cx <= rect.right + ox + expand &&
+        cy >= rect.top + oy - expand &&
+        cy <= rect.bottom + oy + expand;
+    }
+    if (hits) {
       remaining *= 1 - alpha;
       if (remaining <= 0.001) return 1;
     }
@@ -489,6 +685,7 @@ function getFilterCoverAlphaAtPoint(
   rect: DOMRect,
   cx: number,
   cy: number,
+  isPseudo = false,
 ): number {
   const raw = (style.filter || '').trim().toLowerCase();
   if (!raw || raw === 'none') return 0;
@@ -501,24 +698,33 @@ function getFilterCoverAlphaAtPoint(
 
   if (!raw.includes('drop-shadow(')) return 0;
 
+  const metrics = getTransformExpansionMetrics(style, el, isPseudo);
   const rects: DOMRect[] = [];
   if (rect.width > 0 && rect.height > 0) {
     rects.push(rect);
   }
-  if (el) {
+  if (el && !isPseudo) {
     const clipsVal = (v: string): boolean =>
       v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
-    const clipsOverflow =
-      clipsVal(style.overflow) || clipsVal(style.overflowX) || clipsVal(style.overflowY);
-    if (!clipsOverflow) {
-      // An overflow:visible container (whether 0x0 or 1x1) with filter: drop-shadow(...) casts
-      // shadows from any overflowing rendered descendants.
-      for (const child of Array.from(safeQuerySelectorAll(el, '*'))) {
-        const cRect = safeBoundingClientRect(child);
-        if (cRect.width > 0 && cRect.height > 0) {
-          rects.push(cRect);
+    const clipsBothAxes =
+      clipsVal(style.overflow) || (clipsVal(style.overflowX) && clipsVal(style.overflowY));
+    if (!clipsBothAxes) {
+      // Collect overflowing rendered descendants (including inside shadow roots) when at least
+      // one axis permits overflow, whether the container is 0x0 or non-zero sized.
+      const collectFromRoot = (root: Element | ShadowRoot): void => {
+        const list = root instanceof Element ? safeQuerySelectorAll(root, '*') : root.querySelectorAll('*');
+        for (const child of Array.from(list)) {
+          const cRect = safeBoundingClientRect(child);
+          if (cRect.width > 0 && cRect.height > 0) {
+            rects.push(cRect);
+          }
+          const childShadow = shadowRootOf(child);
+          if (childShadow) collectFromRoot(childShadow);
         }
-      }
+      };
+      const ownShadow = shadowRootOf(el);
+      if (ownShadow) collectFromRoot(ownShadow);
+      collectFromRoot(el);
     }
   }
   if (rects.length === 0) return 0;
@@ -533,16 +739,29 @@ function getFilterCoverAlphaAtPoint(
     const pxMatches = Array.from(withoutColor.matchAll(/(-?[0-9.]+)px\b/g)).map((m) =>
       Number.parseFloat(m[1]!),
     );
-    const ox = pxMatches[0] ?? 0;
-    const oy = pxMatches[1] ?? 0;
-    const blur = Math.max(0, pxMatches[2] ?? 0);
-    const hitsAny = rects.some(
-      (r) =>
-        cx >= r.left + ox - blur &&
-        cx <= r.right + ox + blur &&
-        cy >= r.top + oy - blur &&
-        cy <= r.bottom + oy + blur,
-    );
+    const ox = (pxMatches[0] ?? 0) * metrics.scale;
+    const oy = (pxMatches[1] ?? 0) * metrics.scale;
+    const blur = Math.max(0, pxMatches[2] ?? 0) * metrics.scale;
+    const hitsAny = metrics.failClosed
+      ? true
+      : metrics.rotated
+        ? (() => {
+            const reach = Math.hypot(ox, oy) + blur;
+            return rects.some(
+              (r) =>
+                cx >= r.left - reach &&
+                cx <= r.right + reach &&
+                cy >= r.top - reach &&
+                cy <= r.bottom + reach,
+            );
+          })()
+        : rects.some(
+            (r) =>
+              cx >= r.left + ox - blur &&
+              cx <= r.right + ox + blur &&
+              cy >= r.top + oy - blur &&
+              cy <= r.bottom + oy + blur,
+          );
     if (hitsAny) {
       remaining *= 1 - alpha;
       if (remaining <= 0.001) return 1;
@@ -791,10 +1010,12 @@ function applyPseudoTransformToRect(ps: CSSStyleDeclaration, rect: DOMRect): DOM
 
 function hasOpaqueBorderImageAtPoint(
   style: CSSStyleDeclaration,
+  el: Element | null,
   rect: DOMRect,
   cx: number,
   cy: number,
   requireOutset = false,
+  isPseudo = false,
 ): boolean {
   if (!hasOpaqueBorderImage(style)) return false;
   const maxBorderW = Math.max(
@@ -813,12 +1034,15 @@ function hasOpaqueBorderImageAtPoint(
     }
   }
   if (requireOutset && outset <= 0) return false;
+  const metrics = getTransformExpansionMetrics(style, el, isPseudo);
+  if (metrics.failClosed) return true;
+  const scaledOutset = outset * metrics.scale;
   return (
-    (rect.width > 0 || rect.height > 0 || outset > 0) &&
-    cx >= rect.left - outset &&
-    cx <= rect.right + outset &&
-    cy >= rect.top - outset &&
-    cy <= rect.bottom + outset
+    (rect.width > 0 || rect.height > 0 || scaledOutset > 0) &&
+    cx >= rect.left - scaledOutset &&
+    cx <= rect.right + scaledOutset &&
+    cy >= rect.top - scaledOutset &&
+    cy <= rect.bottom + scaledOutset
   );
 }
 
@@ -832,12 +1056,13 @@ function getNonHitTestedOverflowPaintAlpha(
   rect: DOMRect,
   cx: number,
   cy: number,
+  isPseudo = false,
 ): number {
   let alpha = 0;
-  alpha = combineAlpha(alpha, getOutsetBoxShadowAlphaAtPoint(style, el, rect, cx, cy));
-  alpha = combineAlpha(alpha, getOutlineAlphaAtPoint(style, el, rect, cx, cy));
-  if (hasOpaqueBorderImageAtPoint(style, rect, cx, cy, true)) alpha = 1;
-  alpha = combineAlpha(alpha, getFilterCoverAlphaAtPoint(style, el, rect, cx, cy));
+  alpha = combineAlpha(alpha, getOutsetBoxShadowAlphaAtPoint(style, el, rect, cx, cy, isPseudo));
+  alpha = combineAlpha(alpha, getOutlineAlphaAtPoint(style, el, rect, cx, cy, isPseudo));
+  if (hasOpaqueBorderImageAtPoint(style, el, rect, cx, cy, true, isPseudo)) alpha = 1;
+  alpha = combineAlpha(alpha, getFilterCoverAlphaAtPoint(style, el, rect, cx, cy, isPseudo));
   return alpha;
 }
 
@@ -976,17 +1201,17 @@ function getOpaquePseudosAtPoint(
         if (bgImage !== '' && bgImage !== 'none') paintAlpha = 1;
         if (hasBackdropFilter(ps)) paintAlpha = 1;
         paintAlpha = combineAlpha(paintAlpha, getInsetBoxShadowAlpha(ps.boxShadow || ''));
-        paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(ps, pseudoRect, cx, cy));
+        paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(ps, el, pseudoRect, cx, cy, true));
         if (content !== '""' && content !== "''") {
           paintAlpha = combineAlpha(paintAlpha, ps.color ? getColorAlpha(ps.color) : 1);
         }
       }
-      if (hasOpaqueBorderImageAtPoint(ps, pseudoRect, cx, cy, false)) paintAlpha = 1;
+      if (hasOpaqueBorderImageAtPoint(ps, el, pseudoRect, cx, cy, false, true)) paintAlpha = 1;
     }
 
     paintAlpha = combineAlpha(
       paintAlpha,
-      getNonHitTestedOverflowPaintAlpha(ps, null, pseudoRect, cx, cy),
+      getNonHitTestedOverflowPaintAlpha(ps, el, pseudoRect, cx, cy, true),
     );
 
     if (paintAlpha > 0 && (allowLowOpacity || op * paintAlpha > 0.05)) {
@@ -1072,7 +1297,7 @@ function getOwnPaintAlphaAtPoint(
     if (bgImage && bgImage !== 'none') paintAlpha = 1;
     if (hasBackdropFilter(style)) paintAlpha = 1;
     paintAlpha = combineAlpha(paintAlpha, getInsetBoxShadowAlpha(style.boxShadow || ''));
-    paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(style, rect, cx, cy));
+    paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(style, el, rect, cx, cy, false));
 
     const tag = safeTagName(el).toUpperCase();
     if (tag === 'IMG' || tag === 'SVG' || tag === 'CANVAS' || tag === 'IFRAME' || tag === 'VIDEO') {
@@ -1091,8 +1316,8 @@ function getOwnPaintAlphaAtPoint(
     }
   }
 
-  if (hasOpaqueBorderImageAtPoint(style, rect, cx, cy, false)) paintAlpha = 1;
-  paintAlpha = combineAlpha(paintAlpha, getNonHitTestedOverflowPaintAlpha(style, el, rect, cx, cy));
+  if (hasOpaqueBorderImageAtPoint(style, el, rect, cx, cy, false, false)) paintAlpha = 1;
+  paintAlpha = combineAlpha(paintAlpha, getNonHitTestedOverflowPaintAlpha(style, el, rect, cx, cy, false));
   return paintAlpha;
 }
 
@@ -1558,6 +1783,19 @@ export function isHostPaintTampered(host: HTMLElement): boolean {
   return false;
 }
 
+function isElementInTopLayer(el: Element, doc: Document): boolean {
+  if (el === doc.fullscreenElement) return true;
+  if (typeof el.matches !== 'function') return false;
+  for (const selector of [':popover-open', ':modal']) {
+    try {
+      if (el.matches(selector)) return true;
+    } catch {
+      // Ignore unsupported pseudo-classes in minimal DOM implementations
+    }
+  }
+  return false;
+}
+
 function isOccludedByPointerEventsNoneCover(
   target: HTMLInputElement,
   cx: number,
@@ -1570,9 +1808,13 @@ function isOccludedByPointerEventsNoneCover(
 
   // Track all flat-tree ancestors across shadow boundaries and slots so enclosing containers are not treated as covers
   const ancestors = new Set<Element>();
+  let targetInTopLayer = false;
   let anc: Element | null = target;
   while (anc && !ancestors.has(anc)) {
     ancestors.add(anc);
+    if (isElementInTopLayer(anc, doc)) {
+      targetInTopLayer = true;
+    }
     anc = flatParentElement(anc);
   }
 
@@ -1596,6 +1838,24 @@ function isOccludedByPointerEventsNoneCover(
       const subtreeOpacity = getEffectiveSubtreeOpacity(el, opacityCache);
       if (subtreeOpacity <= 0) continue;
 
+      // Page-owned top-layer elements (:popover-open, :modal, fullscreenElement) paint above
+      // non-top-layer document content regardless of z-index and may paint an un-hit-tested
+      // ::backdrop. Preserve legitimate login forms inside an ancestor modal/popover.
+      const elInTopLayer = isElementInTopLayer(el, doc);
+      const topLayerAboveTarget = !isAncestor && elInTopLayer && !targetInTopLayer;
+      if (!isAncestor && elInTopLayer) {
+        const bd = window.getComputedStyle(el, '::backdrop');
+        if (
+          bd &&
+          bd.display !== 'none' &&
+          bd.visibility !== 'hidden' &&
+          bd.visibility !== 'collapse' &&
+          hasAnyStylePaint(bd)
+        ) {
+          return true;
+        }
+      }
+
       const elOwnVisible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
       if (elOwnVisible) {
         const pe = (style.pointerEvents || '').trim().toLowerCase();
@@ -1610,9 +1870,11 @@ function isOccludedByPointerEventsNoneCover(
           ? getOwnPaintAlphaAtPoint(style, el, rect, cx, cy)
           : getNonHitTestedOverflowPaintAlpha(style, el, rect, cx, cy);
         if (paintAlpha > 0) {
-          const ownBoxCanOcclude = isAncestor
-            ? ancestorObscuresNegativeZTarget(targetChain, el, style)
-            : paintsAboveInSharedContext(targetChain, el, style);
+          const ownBoxCanOcclude = topLayerAboveTarget
+            ? true
+            : isAncestor
+              ? ancestorObscuresNegativeZTarget(targetChain, el, style)
+              : paintsAboveInSharedContext(targetChain, el, style);
           if (ownBoxCanOcclude && !isTransparentCoveringLabel(el, target, cx, cy)) {
             const effectiveAlpha = subtreeOpacity * paintAlpha;
             if (effectiveAlpha > 0.05) return true;
@@ -1632,7 +1894,10 @@ function isOccludedByPointerEventsNoneCover(
           const clampedPsOp = Number.isFinite(psOp) ? Math.max(0, Math.min(1, psOp)) : 1;
           const effectivePseudoAlpha = subtreeOpacity * clampedPsOp * hit.paintAlpha;
           if (effectivePseudoAlpha <= 0) continue;
-          if (pseudoPaintsAboveTarget(targetChain, el, style, hit.pseudo, hit.style, isAncestor)) {
+          if (
+            topLayerAboveTarget ||
+            pseudoPaintsAboveTarget(targetChain, el, style, hit.pseudo, hit.style, isAncestor)
+          ) {
             if (effectivePseudoAlpha > 0.05) return true;
             remainingTransmittance *= 1 - effectivePseudoAlpha;
             if (remainingTransmittance < MIN_EFFECTIVE_OPACITY) return true;

@@ -128,7 +128,12 @@ jobs:
                   m = re.match(r"^\s*-?\s*uses:\s*([^\s#]+)", line)
                   if m:
                       ref = m.group(1)
-                      if not ref.startswith(("./", "docker://")) and not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
+                      if ref.startswith("./"):
+                          continue
+                      if ref.startswith("docker://"):
+                          if not re.search(r"@sha256:[0-9a-f]{64}$", ref):
+                              errors.append(f"{path}:{lineno}: docker action not pinned to sha256 digest: {ref}")
+                      elif not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
                           errors.append(f"{path}:{lineno}: action not pinned to 40-char SHA: {ref}")
               has_pr = bool(
                   re.search(r"(?m)^\s+(?:-\s*)?pull_request\s*(?::|$)", clean_text)
