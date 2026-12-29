@@ -71,7 +71,15 @@ function setState(patch: Partial<OverlayState>): void {
     state.entries.map((e) => e.uuid).join() !== previous.entries.map((e) => e.uuid).join();
   const statusPhaseChanged =
     state.popoverOpen && state.status?.phase !== previous.status?.phase;
-  if (opened || hasNewEntries || statusPhaseChanged || state.activeField?.input !== previous.activeField?.input) {
+  const generatorToggled =
+    state.popoverOpen && state.showGeneratorInPopover !== previous.showGeneratorInPopover;
+  if (
+    opened ||
+    hasNewEntries ||
+    statusPhaseChanged ||
+    generatorToggled ||
+    state.activeField?.input !== previous.activeField?.input
+  ) {
     popoverChangedAt = Date.now();
   }
   const newSaveCard = state.pendingSave !== null && state.pendingSave.id !== previous.pendingSave?.id;
@@ -100,7 +108,7 @@ function scheduleScan(): void {
   requestAnimationFrame(() => {
     scanScheduled = false;
     if (!document.body) return;
-    const fields = scanDocumentForFields(document);
+    const fields = scanDocumentForFields(document, overlay.getHostElement());
     const activeStillValid =
       state.activeField && fields.some((f) => f.input === state.activeField?.input)
         ? state.activeField

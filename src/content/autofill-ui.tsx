@@ -411,7 +411,10 @@ const HOST_STYLE: Readonly<Record<string, string>> = {
   bottom: 'auto',
   width: '0px',
   height: '0px',
-  margin: '0px',
+  'margin-top': '0px',
+  'margin-right': '0px',
+  'margin-bottom': '0px',
+  'margin-left': '0px',
   padding: '0px',
   border: '0px',
   'overflow-x': 'visible',
@@ -428,11 +431,15 @@ const HOST_STYLE: Readonly<Record<string, string>> = {
   clip: 'auto',
   mask: 'none',
   'mask-image': 'none',
+  '-webkit-mask-image': 'none',
+  '-webkit-mask-box-image': 'none',
   transform: 'none',
   translate: 'none',
   rotate: 'none',
   scale: 'none',
   perspective: 'none',
+  'offset-path': 'none',
+  'will-change': 'auto',
   contain: 'none',
   'content-visibility': 'visible',
   zoom: '1',
@@ -446,6 +453,14 @@ const VERIFIED_HOST_PROPERTIES: ReadonlyArray<readonly [string, string]> = [
   ['position', 'fixed'],
   ['top', '0px'],
   ['left', '0px'],
+  ['right', 'auto'],
+  ['bottom', 'auto'],
+  ['width', '0px'],
+  ['height', '0px'],
+  ['margin-top', '0px'],
+  ['margin-right', '0px'],
+  ['margin-bottom', '0px'],
+  ['margin-left', '0px'],
   ['overflow-x', 'visible'],
   ['overflow-y', 'visible'],
   ['z-index', '2147483647'],
@@ -463,6 +478,8 @@ const VERIFIED_HOST_PROPERTIES: ReadonlyArray<readonly [string, string]> = [
   ['rotate', 'none'],
   ['scale', 'none'],
   ['perspective', 'none'],
+  ['offset-path', 'none'],
+  ['will-change', 'auto'],
   ['contain', 'none'],
   ['content-visibility', 'visible'],
   ['zoom', '1'],
@@ -490,7 +507,7 @@ function pageUsesTopLayer(host: HTMLElement): boolean {
     return true;
   }
   if (hasOtherTopLayerElement(document, host)) return true;
-  for (const shadow of shadowRootsUnder(document)) {
+  for (const shadow of shadowRootsUnder(document, host)) {
     if (hasOtherTopLayerElement(shadow, host)) return true;
   }
   return false;

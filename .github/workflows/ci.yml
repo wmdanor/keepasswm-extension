@@ -118,21 +118,38 @@ jobs:
           python3 - <<'PY'
           import glob, re, sys
           errors = []
-          for path in sorted(glob.glob(".github/workflows/*.yml")):
+          paths = sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml")))
+          for path in paths:
               text = open(path, encoding="utf-8").read()
-              for lineno, line in enumerate(text.splitlines(), 1):
+              lines = text.splitlines()
+              for lineno, line in enumerate(lines, 1):
                   m = re.match(r"^\s*-?\s*uses:\s*([^\s#]+)", line)
                   if m:
                       ref = m.group(1)
                       if not ref.startswith(("./", "docker://")) and not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
                           errors.append(f"{path}:{lineno}: action not pinned to 40-char SHA: {ref}")
-              if re.search(r"(?m)^\s{2}pull_request\s*:", text):
-                  if re.search(r"(?m)^\s*(?:contents|statuses)\s*:\s*write\b", text):
-                      errors.append(f"{path}: pull_request workflow must not request contents/statuses write permission")
+              has_pr = bool(
+                  re.search(r"(?m)^\s{2}pull_request\s*:", text)
+                  or re.search(r"(?m)^on:\s*(?:pull_request\b|\[[^\]]*\bpull_request\b)", text)
+              )
+              if has_pr:
+                  if re.search(r"(?m)^\s*permissions\s*:\s*write-all\b", text) or re.search(
+                      r"(?m)^\s*(?:contents|statuses|pull-requests|id-token)\s*:\s*write\b", text
+                  ):
+                      errors.append(f"{path}: pull_request workflow must not request elevated write permissions")
+              has_prt = bool(
+                  re.search(r"(?m)^\s{2}pull_request_target\s*:", text)
+                  or re.search(r"(?m)^on:\s*(?:pull_request_target\b|\[[^\]]*\bpull_request_target\b)", text)
+              )
+              if has_prt and "actions/checkout@" in text:
+                  if "persist-credentials: false" not in text:
+                      errors.append(f"{path}: pull_request_target checkout must set persist-credentials: false")
+                  if not re.search(r"(?m)^\s*ref:\s*main\b", text):
+                      errors.append(f"{path}: pull_request_target checkout must explicitly pin ref: main")
           if errors:
               print("\n".join(errors), file=sys.stderr)
               sys.exit(1)
-          print("OK: all workflows SHA-pinned with least-privilege pull_request permissions.")
+          print("OK: all workflows SHA-pinned with least-privilege PR permissions.")
           PY
 
       - name: Package extension

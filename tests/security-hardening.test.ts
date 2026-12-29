@@ -342,4 +342,147 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
     expect(isInputAccessibleAtPoint(shadowInput)).toBe(true);
     docEfp.mockRestore();
   });
+
+  it('uses elementsFromPoint to detect pointer-events:auto covers hidden beneath the overlay host and rejects overflow:auto clipping (M1)', () => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    const decoy = document.createElement('div');
+    const host = document.createElement('div');
+    document.body.appendChild(input);
+    document.body.appendChild(decoy);
+    document.body.appendChild(host);
+    mockRect(input, 48, 34, 100, 100);
+
+    const prevEfp = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+    Object.defineProperty(document, 'elementsFromPoint', {
+      configurable: true,
+      value: () => [host, decoy, input],
+    });
+    try {
+      expect(isInputAccessibleAtPoint(input, host)).toBe(false);
+    } finally {
+      if (prevEfp) {
+        Object.defineProperty(document, 'elementsFromPoint', prevEfp);
+      } else {
+        delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+      }
+    }
+
+    // Input shifted inside an overflow: auto 1x1 ancestor must be rejected
+    const scrollWrap = document.createElement('div');
+    scrollWrap.style.overflow = 'auto';
+    const scrolledInput = document.createElement('input');
+    scrolledInput.type = 'password';
+    scrollWrap.appendChild(scrolledInput);
+    document.body.appendChild(scrollWrap);
+    mockRect(scrollWrap, 1, 1, 100, 100);
+    mockRect(scrolledInput, 48, 34, 100, 100);
+    expect(isElementVisible(scrolledInput)).toBe(false);
+  });
+
+  it('handles z-index:-1 backgrounds without false positives while rejecting shadow DOM, preceding positioned, and box-shadow pointer-events:none covers (M2)', () => {
+    const coverHost = document.createElement('div');
+    document.body.appendChild(coverHost);
+    const coverShadow = coverHost.attachShadow({ mode: 'open' });
+
+    const precedingCover = document.createElement('div');
+    precedingCover.style.position = 'relative';
+    precedingCover.style.pointerEvents = 'none';
+    precedingCover.style.boxShadow = 'inset 0 0 0 999px rgb(255, 255, 255)';
+    document.body.appendChild(precedingCover);
+
+    const input = document.createElement('input');
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      // Legitimate z-index: -1 fixed background must NOT block autofill
+      const bgLayer = document.createElement('div');
+      bgLayer.style.position = 'fixed';
+      bgLayer.style.zIndex = '-1';
+      bgLayer.style.pointerEvents = 'none';
+      bgLayer.style.backgroundColor = 'rgb(240, 240, 240)';
+      document.body.appendChild(bgLayer);
+      mockRect(bgLayer, 500, 500, 0, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+      // Transparent rgba(255, 255, 255, 0) cover must NOT false-positive
+      const clearOverlay = document.createElement('div');
+      clearOverlay.style.position = 'fixed';
+      clearOverlay.style.pointerEvents = 'none';
+      clearOverlay.style.backgroundColor = 'rgba(255, 255, 255, 0)';
+      document.body.appendChild(clearOverlay);
+      mockRect(clearOverlay, 500, 500, 0, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+      clearOverlay.remove();
+
+      // Preceding position:relative box-shadow pointer-events:none cover MUST be rejected
+      mockRect(precedingCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      precedingCover.remove();
+
+      // Opaque pointer-events:none cover inside an open Shadow DOM MUST be rejected
+      const shadowCover = document.createElement('div');
+      shadowCover.style.position = 'fixed';
+      shadowCover.style.pointerEvents = 'none';
+      shadowCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      coverShadow.appendChild(shadowCover);
+      mockRect(shadowCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+    } finally {
+      efpSpy.mockRestore();
+    }
+  });
+
+  it('detects closed Shadow DOM top-layer elements via browser.dom.openOrClosedShadowRoot and blocks will-change/offset-path/webkit-mask-box-image tampering (M3)', () => {
+    const overlay = new ShadowOverlayHost();
+    overlay.ensureMounted('light');
+    const host = overlay.getHostElement()!;
+    expect(overlay.isPresentedToUser()).toBe(true);
+
+    // will-change and offset-path tampering on host and documentElement
+    for (const [prop, val] of [
+      ['will-change', 'transform'],
+      ['offset-path', 'path("M 300 400")'],
+      ['margin-left', '200px'],
+      ['width', '500px'],
+    ] as const) {
+      host.style.setProperty(prop, val, 'important');
+      expect(overlay.isPresentedToUser(), `host ${prop}: ${val}`).toBe(false);
+      overlay.ensureMounted('light');
+      expect(overlay.isPresentedToUser()).toBe(true);
+    }
+
+    // Chromium closed Shadow DOM top-layer dialog detected via browser.dom.openOrClosedShadowRoot
+    const closedHost = document.createElement('div');
+    document.body.appendChild(closedHost);
+    const closedShadow = closedHost.attachShadow({ mode: 'closed' });
+    const modal = document.createElement('dialog');
+    closedShadow.appendChild(modal);
+    const origShadowQsa = closedShadow.querySelectorAll.bind(closedShadow);
+    vi.spyOn(closedShadow, 'querySelectorAll').mockImplementation((selector: string) => {
+      if (selector === ':modal') return [modal] as unknown as NodeListOf<Element>;
+      return origShadowQsa(selector);
+    });
+
+    const prevBrowser = (globalThis as Record<string, unknown>).browser;
+    vi.stubGlobal('browser', {
+      dom: {
+        openOrClosedShadowRoot: (el: Element) => (el === closedHost ? closedShadow : null),
+      },
+    });
+    try {
+      expect(overlay.isPresentedToUser()).toBe(false);
+    } finally {
+      if (prevBrowser === undefined) {
+        delete (globalThis as Record<string, unknown>).browser;
+      } else {
+        vi.stubGlobal('browser', prevBrowser);
+      }
+      closedHost.remove();
+      host.remove();
+    }
+  });
 });
