@@ -1898,6 +1898,198 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       input.remove();
     }
   });
+
+  it('blocks Document/Form DOM clobbering, anisotropic scale(100,1) covers, transformed-host pseudos, and top-layer descendant/multi-top-layer covers (Round-9)', () => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.style.position = 'relative';
+    input.style.zIndex = '10';
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100); // center (210, 117)
+
+    // 1a. Document elementsFromPoint/elementFromPoint clobbering MUST NOT skip hit-testing (recovers prototype or fails closed)
+    const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+    const prevEfp = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+    const clobberImg = document.createElement('img');
+    const protoEfpSpy = vi.spyOn(Document.prototype, 'elementFromPoint').mockReturnValue(clobberImg);
+    Object.defineProperty(document, 'elementsFromPoint', { configurable: true, value: clobberImg });
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: clobberImg });
+    try {
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+    } finally {
+      protoEfpSpy.mockRestore();
+      if (prevEfps) Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+      else delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+      if (prevEfp) Object.defineProperty(document, 'elementFromPoint', prevEfp);
+      else delete (document as unknown as Record<string, unknown>).elementFromPoint;
+    }
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+      // 1b. HTMLFormElement with <input name="matches"> clobbering form.matches MUST still detect top-layer cover
+      const clobberedTopForm = document.createElement('form');
+      clobberedTopForm.style.position = 'fixed';
+      clobberedTopForm.style.pointerEvents = 'none';
+      clobberedTopForm.style.zIndex = '-1';
+      clobberedTopForm.style.backgroundColor = 'rgb(255, 255, 255)';
+      const matchesInput = document.createElement('input');
+      matchesInput.type = 'hidden';
+      matchesInput.name = 'matches';
+      clobberedTopForm.appendChild(matchesInput);
+      document.body.appendChild(clobberedTopForm);
+      mockRect(clobberedTopForm, 400, 200, 50, 50);
+      Object.defineProperty(clobberedTopForm, 'matches', { configurable: true, value: matchesInput });
+      const origProtoMatches = Element.prototype.matches;
+      const protoMatchesSpy = vi
+        .spyOn(Element.prototype, 'matches')
+        .mockImplementation(function (this: Element, sel: string) {
+          if (this === clobberedTopForm && sel === ':popover-open') return true;
+          return origProtoMatches.call(this, sel);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        protoMatchesSpy.mockRestore();
+        clobberedTopForm.remove();
+      }
+
+      // 2a. Anisotropic transform: scale(100, 1) with box-shadow shifted vertically over input
+      const anisoShadow = document.createElement('div');
+      anisoShadow.style.position = 'fixed';
+      anisoShadow.style.zIndex = '9999';
+      anisoShadow.style.transform = 'scale(100, 1)';
+      anisoShadow.style.boxShadow = '0px 100px 0px 0px rgb(255, 255, 255)';
+      document.body.appendChild(anisoShadow);
+      mockRect(anisoShadow, 300, 40, 0, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      anisoShadow.remove();
+
+      // 2b. Anisotropic transform: scale(100, 1) with filter: drop-shadow shifted vertically over input
+      const anisoDrop = document.createElement('div');
+      anisoDrop.style.position = 'fixed';
+      anisoDrop.style.zIndex = '9999';
+      anisoDrop.style.transform = 'scale(100, 1)';
+      anisoDrop.style.filter = 'drop-shadow(0px 100px 0px rgb(255, 255, 255))';
+      document.body.appendChild(anisoDrop);
+      mockRect(anisoDrop, 300, 40, 0, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      anisoDrop.remove();
+
+      // 2c. Anisotropic transform: scale(100, 1) with outline + positive outline-offset over input
+      const anisoOutline = document.createElement('div');
+      anisoOutline.style.position = 'fixed';
+      anisoOutline.style.zIndex = '9999';
+      anisoOutline.style.transform = 'scale(100, 1)';
+      anisoOutline.style.outlineStyle = 'solid';
+      anisoOutline.style.outlineWidth = '100px';
+      anisoOutline.style.outlineOffset = '10px';
+      anisoOutline.style.outlineColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(anisoOutline);
+      mockRect(anisoOutline, 400, 20, 200, 50); // top outline spans y in [90, 190] covering y=117
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      anisoOutline.remove();
+
+      // 3. Transformed 0x0 host (transform: scale(100)) with small ::after pseudo-element scaled to 500x500
+      const scaledHost = document.createElement('div');
+      scaledHost.style.position = 'fixed';
+      scaledHost.style.pointerEvents = 'none';
+      scaledHost.style.zIndex = '9999';
+      scaledHost.style.transform = 'scale(100)';
+      document.body.appendChild(scaledHost);
+      mockRect(scaledHost, 0, 0, 0, 0);
+      const origGcs = window.getComputedStyle.bind(window);
+      const scaledPseudoSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === scaledHost && pseudo === '::after') {
+            return {
+              content: '""',
+              display: 'block',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'none',
+              position: 'absolute',
+              top: '0px',
+              left: '0px',
+              width: '5px',
+              height: '5px',
+              backgroundColor: 'rgb(255, 255, 255)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              outlineWidth: '0px',
+              filter: 'none',
+              transform: 'none',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return origGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        scaledPseudoSpy.mockRestore();
+        scaledHost.remove();
+      }
+
+      // 4a. Transparent top-layer popover containing opaque pointer-events:none child over z-index:10 input
+      const transparentTopParent = document.createElement('div');
+      transparentTopParent.style.position = 'fixed';
+      transparentTopParent.style.pointerEvents = 'none';
+      transparentTopParent.style.backgroundColor = 'transparent';
+      transparentTopParent.style.zIndex = '0';
+      const opaqueTopChild = document.createElement('div');
+      opaqueTopChild.style.position = 'fixed';
+      opaqueTopChild.style.pointerEvents = 'none';
+      opaqueTopChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      transparentTopParent.appendChild(opaqueTopChild);
+      document.body.appendChild(transparentTopParent);
+      mockRect(transparentTopParent, 400, 200, 50, 50);
+      mockRect(opaqueTopChild, 400, 200, 50, 50);
+      const origTopMatches = transparentTopParent.matches.bind(transparentTopParent);
+      vi.spyOn(transparentTopParent, 'matches').mockImplementation((sel: string) =>
+        sel === ':popover-open' ? true : origTopMatches(sel),
+      );
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      transparentTopParent.remove();
+
+      // 4b. Input inside ancestor modal dialog stays accessible, while a second unrelated top-layer cover blocks it
+      const ancestorDialog = document.createElement('dialog');
+      ancestorDialog.setAttribute('open', '');
+      const dialogInput = document.createElement('input');
+      dialogInput.type = 'password';
+      ancestorDialog.appendChild(dialogInput);
+      document.body.appendChild(ancestorDialog);
+      mockRect(ancestorDialog, 400, 200, 50, 50);
+      mockRect(dialogInput, 220, 34, 100, 100);
+      const origDlgMatches = ancestorDialog.matches.bind(ancestorDialog);
+      vi.spyOn(ancestorDialog, 'matches').mockImplementation((sel: string) =>
+        sel === ':modal' ? true : origDlgMatches(sel),
+      );
+      efpSpy.mockReturnValue(dialogInput);
+      expect(isInputAccessibleAtPoint(dialogInput)).toBe(true);
+
+      const secondTopLayer = document.createElement('div');
+      secondTopLayer.style.position = 'fixed';
+      secondTopLayer.style.pointerEvents = 'none';
+      secondTopLayer.style.zIndex = '-1';
+      secondTopLayer.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.insertBefore(secondTopLayer, ancestorDialog);
+      mockRect(secondTopLayer, 400, 200, 50, 50);
+      const origSecondMatches = secondTopLayer.matches.bind(secondTopLayer);
+      vi.spyOn(secondTopLayer, 'matches').mockImplementation((sel: string) =>
+        sel === ':popover-open' ? true : origSecondMatches(sel),
+      );
+      expect(isInputAccessibleAtPoint(dialogInput)).toBe(false);
+      secondTopLayer.remove();
+      ancestorDialog.remove();
+    } finally {
+      efpSpy.mockRestore();
+      input.remove();
+    }
+  });
 });
 
 

@@ -11,6 +11,9 @@ import {
   getColorAlpha,
   isElementUnaltered,
   isHostPaintTampered,
+  safeDocumentElement,
+  safeFullscreenElement,
+  safeQuerySelectorAll,
   shadowRootsUnder,
   type DetectedField,
 } from './form-detector';
@@ -536,7 +539,7 @@ const VERIFIED_HOST_PROPERTIES: ReadonlyArray<readonly [string, string]> = [
 function hasOtherTopLayerElement(root: Document | ShadowRoot, host: HTMLElement): boolean {
   for (const selector of [':modal', ':popover-open']) {
     try {
-      if (Array.from(root.querySelectorAll(selector)).some((el) => el !== host)) {
+      if (Array.from(safeQuerySelectorAll(root, selector)).some((el) => el !== host)) {
         return true;
       }
     } catch {
@@ -551,7 +554,7 @@ function hasOtherTopLayerElement(root: Document | ShadowRoot, host: HTMLElement)
  * while letting clicks through. The browser does not say what is on top, so any of it counts.
  */
 function pageUsesTopLayer(host: HTMLElement): boolean {
-  if (document.fullscreenElement) {
+  if (safeFullscreenElement(document)) {
     return true;
   }
   if (hasOtherTopLayerElement(document, host)) return true;
@@ -598,7 +601,7 @@ export class ShadowOverlayHost {
       shadow.appendChild(style);
       shadow.appendChild(mount);
 
-      (document.documentElement || document.body).appendChild(host);
+      (safeDocumentElement(document) || document.body)?.appendChild(host);
       this.hostEl = host;
       this.shadow = shadow;
       this.mountEl = mount;
@@ -651,14 +654,12 @@ export class ShadowOverlayHost {
   /** Whether the user can really see the overlay they are clicking on. */
   isPresentedToUser(): boolean {
     const host = this.hostEl;
-    if (!host || host.parentElement !== document.documentElement) return false;
+    const rootEl = safeDocumentElement(document);
+    if (!host || !rootEl || host.parentElement !== rootEl) return false;
     if (typeof host.showPopover === 'function' && !host.matches(':popover-open')) return false;
     // Reject active CSS transitions/animations, which outrank !important inline styles in the CSS cascade
     if (typeof host.getAnimations === 'function' && host.getAnimations().length > 0) return false;
-    if (
-      typeof document.documentElement.getAnimations === 'function' &&
-      document.documentElement.getAnimations().length > 0
-    ) {
+    if (typeof rootEl.getAnimations === 'function' && rootEl.getAnimations().length > 0) {
       return false;
     }
     for (const [name, value] of VERIFIED_HOST_PROPERTIES) {
@@ -711,7 +712,7 @@ export class ShadowOverlayHost {
       if (val && val !== 'none') return false;
     }
     if (isHostPaintTampered(host)) return false;
-    if (!isElementUnaltered(host) || !isElementUnaltered(document.documentElement)) return false;
+    if (!isElementUnaltered(host) || !isElementUnaltered(rootEl)) return false;
     if (this.mountEl) {
       for (const panel of Array.from(this.mountEl.querySelectorAll('.kp-popover, .kp-save-card'))) {
         const panelStyle = window.getComputedStyle(panel);

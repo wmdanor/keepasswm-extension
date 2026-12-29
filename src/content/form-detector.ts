@@ -80,7 +80,7 @@ export function* shadowRootsUnder(
   root: Document | ShadowRoot,
   ignoreHost?: HTMLElement | null,
 ): Generator<ShadowRoot> {
-  for (const el of root.querySelectorAll('*')) {
+  for (const el of safeQuerySelectorAll(root, '*')) {
     if (ignoreHost && el === ignoreHost) continue;
     const shadow = shadowRootOf(el);
     if (shadow) {
@@ -174,10 +174,90 @@ function safeBoundingClientRect(el: Element): DOMRect {
     : Element.prototype.getBoundingClientRect.call(el);
 }
 
-function safeQuerySelectorAll(el: Element, selector: string): NodeListOf<Element> {
-  return typeof el.querySelectorAll === 'function'
-    ? el.querySelectorAll(selector)
-    : Element.prototype.querySelectorAll.call(el, selector);
+export function safeQuerySelectorAll(
+  root: Document | ShadowRoot | Element,
+  selector: string,
+): NodeListOf<Element> {
+  if (typeof root.querySelectorAll === 'function') {
+    return root.querySelectorAll(selector);
+  }
+  if (root instanceof Document) {
+    return Document.prototype.querySelectorAll.call(root, selector);
+  }
+  if (root instanceof ShadowRoot) {
+    const protoFn =
+      ShadowRoot.prototype.querySelectorAll ?? DocumentFragment.prototype.querySelectorAll;
+    return protoFn.call(root, selector);
+  }
+  return Element.prototype.querySelectorAll.call(root, selector);
+}
+
+function safeMatches(el: Element, selector: string): boolean {
+  try {
+    return typeof el.matches === 'function'
+      ? el.matches(selector)
+      : Element.prototype.matches.call(el, selector);
+  } catch {
+    return false;
+  }
+}
+
+export function safeFullscreenElement(doc: Document): Element | null {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(Document.prototype, 'fullscreenElement');
+    const protoVal = desc?.get ? desc.get.call(doc) : null;
+    if (protoVal instanceof Element) {
+      return protoVal;
+    }
+    const direct = doc.fullscreenElement;
+    if (direct instanceof Element && safeGetAttribute(direct, 'name') !== 'fullscreenElement') {
+      return direct;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function safeDocumentElement(doc: Document): HTMLElement | null {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(Document.prototype, 'documentElement');
+    const el = desc?.get ? desc.get.call(doc) : doc.documentElement;
+    return el instanceof HTMLElement ? el : null;
+  } catch {
+    return doc.documentElement;
+  }
+}
+
+function safeDocumentBody(doc: Document): HTMLElement | null {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(Document.prototype, 'body');
+    const el = desc?.get ? desc.get.call(doc) : doc.body;
+    return el instanceof HTMLElement ? el : null;
+  } catch {
+    return doc.body;
+  }
+}
+
+function resolveHitTestFn<T extends (x: number, y: number) => unknown>(
+  root: Document | ShadowRoot,
+  prop: 'elementsFromPoint' | 'elementFromPoint',
+): { available: boolean; fn: T | null } {
+  const raw = (root as unknown as Record<string, unknown>)[prop];
+  if (typeof raw === 'function') {
+    return { available: true, fn: raw.bind(root) as T };
+  }
+  if (raw === undefined) {
+    return { available: false, fn: null };
+  }
+  // Clobbered non-undefined, non-function property (e.g. <img name="elementsFromPoint">):
+  // recover the native prototype method, or fail closed if unavailable.
+  const proto = root instanceof ShadowRoot ? ShadowRoot.prototype : Document.prototype;
+  const protoFn = (proto as unknown as Record<string, unknown>)[prop];
+  if (typeof protoFn === 'function') {
+    return { available: true, fn: protoFn.bind(root) as T };
+  }
+  return { available: true, fn: null };
 }
 
 function safeIsConnected(node: Node): boolean {
@@ -269,7 +349,8 @@ function hasMaskProperty(style: CSSStyleDeclaration): boolean {
 }
 
 interface TransformExpansionMetrics {
-  scale: number;
+  scaleX: number;
+  scaleY: number;
   rotated: boolean;
   failClosed: boolean;
 }
@@ -278,12 +359,20 @@ function accumulateStyleTransform(
   cs: CSSStyleDeclaration,
   metrics: TransformExpansionMetrics,
 ): void {
+  const offsetPathRaw = cs.getPropertyValue('offset-path').trim().toLowerCase();
+  if (offsetPathRaw && offsetPathRaw !== 'none') {
+    metrics.failClosed = true;
+    metrics.rotated = true;
+    return;
+  }
+
   const zoomRaw = cs.getPropertyValue('zoom').trim().toLowerCase();
   if (zoomRaw && zoomRaw !== 'normal' && zoomRaw !== '1') {
     const zVal = Number.parseFloat(zoomRaw);
     const z = zoomRaw.endsWith('%') ? zVal / 100 : zVal;
     if (Number.isFinite(z) && z > 0) {
-      metrics.scale *= z;
+      metrics.scaleX *= z;
+      metrics.scaleY *= z;
     }
   }
 
@@ -299,7 +388,13 @@ function accumulateStyleTransform(
     const sx = parseScale(parts[0], 1);
     const sy = parseScale(parts[1], sx);
     const sz = parts[2] ? parseScale(parts[2], 1) : 1;
-    metrics.scale *= Math.max(Math.abs(sx), Math.abs(sy), Math.abs(sz));
+    if (parts[2] && sz !== 1) {
+      metrics.failClosed = true;
+      metrics.rotated = true;
+      return;
+    }
+    metrics.scaleX *= Math.abs(sx);
+    metrics.scaleY *= Math.abs(sy);
     if (sx < 0 || sy < 0) {
       metrics.rotated = true;
     }
@@ -312,9 +407,10 @@ function accumulateStyleTransform(
 
   const transformRaw = (cs.transform || '').trim();
   if (transformRaw && transformRaw !== 'none') {
-    if (typeof DOMMatrix === 'function') {
+    const MatrixCtor = typeof DOMMatrix === 'function' ? DOMMatrix : window.DOMMatrix;
+    if (typeof MatrixCtor === 'function') {
       try {
-        const m = new DOMMatrix(transformRaw);
+        const m = new MatrixCtor(transformRaw);
         if (!m.is2D) {
           metrics.failClosed = true;
           metrics.rotated = true;
@@ -322,9 +418,11 @@ function accumulateStyleTransform(
         }
         const col1 = Math.hypot(m.a, m.b);
         const col2 = Math.hypot(m.c, m.d);
-        const maxCol = Math.max(col1, col2);
-        if (Number.isFinite(maxCol) && maxCol > 0) {
-          metrics.scale *= maxCol;
+        if (Number.isFinite(col1) && col1 >= 0) {
+          metrics.scaleX *= col1;
+        }
+        if (Number.isFinite(col2) && col2 >= 0) {
+          metrics.scaleY *= col2;
         }
         if (Math.abs(m.b) > 1e-4 || Math.abs(m.c) > 1e-4 || m.a < 0 || m.d < 0) {
           metrics.rotated = true;
@@ -337,15 +435,15 @@ function accumulateStyleTransform(
       const m2d = transformRaw.match(
         /^matrix\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)$/,
       );
-      const scaleMatch = transformRaw.match(/^scale(?:X|Y)?\(\s*([^,)]+)(?:,\s*([^)]+))?\)$/i);
+      const scaleMatch = transformRaw.match(/^scale(X|Y)?\(\s*([^,)]+)(?:,\s*([^)]+))?\)$/i);
       if (m2d) {
         const a = Number.parseFloat(m2d[1]!);
         const b = Number.parseFloat(m2d[2]!);
         const c = Number.parseFloat(m2d[3]!);
         const d = Number.parseFloat(m2d[4]!);
         if ([a, b, c, d].every(Number.isFinite)) {
-          const maxCol = Math.max(Math.hypot(a, b), Math.hypot(c, d));
-          if (maxCol > 0) metrics.scale *= maxCol;
+          metrics.scaleX *= Math.hypot(a, b);
+          metrics.scaleY *= Math.hypot(c, d);
           if (Math.abs(b) > 1e-4 || Math.abs(c) > 1e-4 || a < 0 || d < 0) {
             metrics.rotated = true;
           }
@@ -353,10 +451,14 @@ function accumulateStyleTransform(
           metrics.failClosed = true;
         }
       } else if (scaleMatch) {
-        const sx = Number.parseFloat(scaleMatch[1]!);
-        const sy = scaleMatch[2] ? Number.parseFloat(scaleMatch[2]) : sx;
+        const axis = (scaleMatch[1] || '').toUpperCase();
+        const first = Number.parseFloat(scaleMatch[2]!);
+        const second = scaleMatch[3] ? Number.parseFloat(scaleMatch[3]) : first;
+        const sx = axis === 'Y' ? 1 : first;
+        const sy = axis === 'X' ? 1 : axis === 'Y' ? first : second;
         if (Number.isFinite(sx) && Number.isFinite(sy)) {
-          metrics.scale *= Math.max(Math.abs(sx), Math.abs(sy));
+          metrics.scaleX *= Math.abs(sx);
+          metrics.scaleY *= Math.abs(sy);
           if (sx < 0 || sy < 0) metrics.rotated = true;
         } else {
           metrics.failClosed = true;
@@ -374,7 +476,12 @@ function getTransformExpansionMetrics(
   el: Element | null,
   isPseudo = false,
 ): TransformExpansionMetrics {
-  const metrics: TransformExpansionMetrics = { scale: 1, rotated: false, failClosed: false };
+  const metrics: TransformExpansionMetrics = {
+    scaleX: 1,
+    scaleY: 1,
+    rotated: false,
+    failClosed: false,
+  };
   accumulateStyleTransform(ownStyle, metrics);
   if (metrics.failClosed) return metrics;
 
@@ -395,19 +502,20 @@ function parseCornerRadiusPair(
   raw: string | undefined,
   width: number,
   height: number,
-  scale: number,
+  scaleX: number,
+  scaleY: number,
 ): [number, number] {
   const trimmed = (raw || '').trim();
   if (!trimmed || trimmed === '0' || trimmed === '0px') return [0, 0];
   const parts = trimmed.split(/\s+/);
-  const parsePart = (tok: string | undefined, basis: number): number => {
+  const parsePart = (tok: string | undefined, basis: number, axisScale: number): number => {
     if (!tok) return 0;
     const v = Number.parseFloat(tok);
     if (!Number.isFinite(v) || v <= 0) return 0;
-    return tok.endsWith('%') ? (v / 100) * basis : v * scale;
+    return tok.endsWith('%') ? (v / 100) * basis : v * axisScale;
   };
-  const rx = Math.min(width / 2, parsePart(parts[0], width));
-  const ry = Math.min(height / 2, parsePart(parts[1] ?? parts[0], height));
+  const rx = Math.min(width / 2, parsePart(parts[0], width, scaleX));
+  const ry = Math.min(height / 2, parsePart(parts[1] ?? parts[0], height, scaleY));
   return [rx, ry];
 }
 
@@ -420,20 +528,34 @@ function getBorderAlphaAtPoint(
   isPseudo = false,
 ): number {
   const metrics = getTransformExpansionMetrics(style, el, isPseudo);
-  const scale = metrics.scale;
 
-  const parseSide = (wStr: string, sStr: string, cStr: string) => {
+  const parseSide = (wStr: string, sStr: string, cStr: string, axisScale: number) => {
     const rawW = Number.parseFloat(wStr);
     const visible =
       Number.isFinite(rawW) && rawW > 0 && Boolean(sStr) && sStr !== 'none' && sStr !== 'hidden';
     const alpha = visible ? getColorAlpha(cStr || '') : 0;
-    return { w: visible ? rawW * scale : 0, alpha };
+    return { w: visible ? rawW * axisScale : 0, alpha };
   };
 
-  const top = parseSide(style.borderTopWidth, style.borderTopStyle, style.borderTopColor);
-  const bottom = parseSide(style.borderBottomWidth, style.borderBottomStyle, style.borderBottomColor);
-  const left = parseSide(style.borderLeftWidth, style.borderLeftStyle, style.borderLeftColor);
-  const right = parseSide(style.borderRightWidth, style.borderRightStyle, style.borderRightColor);
+  const top = parseSide(style.borderTopWidth, style.borderTopStyle, style.borderTopColor, metrics.scaleY);
+  const bottom = parseSide(
+    style.borderBottomWidth,
+    style.borderBottomStyle,
+    style.borderBottomColor,
+    metrics.scaleY,
+  );
+  const left = parseSide(
+    style.borderLeftWidth,
+    style.borderLeftStyle,
+    style.borderLeftColor,
+    metrics.scaleX,
+  );
+  const right = parseSide(
+    style.borderRightWidth,
+    style.borderRightStyle,
+    style.borderRightColor,
+    metrics.scaleX,
+  );
   const maxVisibleAlpha = Math.max(top.alpha, bottom.alpha, left.alpha, right.alpha);
   if (maxVisibleAlpha <= 0) return 0;
 
@@ -493,7 +615,13 @@ function getBorderAlphaAtPoint(
 
   for (const corner of corners) {
     if (corner.alpha <= maxAlpha) continue;
-    const [rx, ry] = parseCornerRadiusPair(corner.raw, rect.width, rect.height, scale);
+    const [rx, ry] = parseCornerRadiusPair(
+      corner.raw,
+      rect.width,
+      rect.height,
+      metrics.scaleX,
+      metrics.scaleY,
+    );
     if (rx <= 0 || ry <= 0 || !corner.inQuadrant(rx, ry)) continue;
     const [ccx, ccy] = corner.center(rx, ry);
     const dx = cx - ccx;
@@ -545,19 +673,33 @@ function getOutlineAlphaAtPoint(
   const metrics = getTransformExpansionMetrics(style, el, isPseudo);
   if (metrics.failClosed) return alpha;
 
-  const width = rawWidth * metrics.scale;
   const parsedOffset = Number.parseFloat(style.outlineOffset || '0');
-  const offset = (Number.isFinite(parsedOffset) ? parsedOffset : 0) * metrics.scale;
+  const rawOffset = Number.isFinite(parsedOffset) ? parsedOffset : 0;
+  if (metrics.rotated) {
+    const rotScale = Math.hypot(metrics.scaleX, metrics.scaleY);
+    const reach = (Math.max(0, rawOffset) + rawWidth) * rotScale;
+    const inOuter =
+      cx >= rect.left - reach &&
+      cx <= rect.right + reach &&
+      cy >= rect.top - reach &&
+      cy <= rect.bottom + reach;
+    return inOuter ? alpha : 0;
+  }
+
+  const widthX = rawWidth * metrics.scaleX;
+  const widthY = rawWidth * metrics.scaleY;
+  const offsetX = rawOffset * metrics.scaleX;
+  const offsetY = rawOffset * metrics.scaleY;
   const midX = (rect.left + rect.right) / 2;
   const midY = (rect.top + rect.bottom) / 2;
-  const innerLeft = Math.min(rect.left - offset, midX);
-  const innerRight = Math.max(rect.right + offset, midX);
-  const innerTop = Math.min(rect.top - offset, midY);
-  const innerBottom = Math.max(rect.bottom + offset, midY);
-  const outerLeft = innerLeft - width;
-  const outerRight = innerRight + width;
-  const outerTop = innerTop - width;
-  const outerBottom = innerBottom + width;
+  const innerLeft = Math.min(rect.left - offsetX, midX);
+  const innerRight = Math.max(rect.right + offsetX, midX);
+  const innerTop = Math.min(rect.top - offsetY, midY);
+  const innerBottom = Math.max(rect.bottom + offsetY, midY);
+  const outerLeft = innerLeft - widthX;
+  const outerRight = innerRight + widthX;
+  const outerTop = innerTop - widthY;
+  const outerBottom = innerBottom + widthY;
   const inOuter = cx >= outerLeft && cx <= outerRight && cy >= outerTop && cy <= outerBottom;
   if (!inOuter) return 0;
   const inInner =
@@ -648,28 +790,33 @@ function getOutsetBoxShadowAlphaAtPoint(
     const pxMatches = Array.from(withoutColor.matchAll(/(-?[0-9.]+)px\b/g)).map((m) =>
       Number.parseFloat(m[1]!),
     );
-    const ox = (pxMatches[0] ?? 0) * metrics.scale;
-    const oy = (pxMatches[1] ?? 0) * metrics.scale;
-    const blur = Math.max(0, pxMatches[2] ?? 0) * metrics.scale;
-    const spread = (pxMatches[3] ?? 0) * metrics.scale;
-    const expand = Math.max(0, spread + blur);
-    if (expand <= 0 && ox === 0 && oy === 0) continue;
+    const rawOx = pxMatches[0] ?? 0;
+    const rawOy = pxMatches[1] ?? 0;
+    const rawBlur = Math.max(0, pxMatches[2] ?? 0);
+    const rawSpread = pxMatches[3] ?? 0;
+    const rawExpand = Math.max(0, rawSpread + rawBlur);
+    if (rawExpand <= 0 && rawOx === 0 && rawOy === 0) continue;
     let hits = false;
     if (metrics.failClosed) {
       hits = true;
     } else if (metrics.rotated) {
-      const reach = Math.hypot(ox, oy) + expand;
+      const rotScale = Math.hypot(metrics.scaleX, metrics.scaleY);
+      const reach = (Math.hypot(rawOx, rawOy) + rawExpand) * rotScale;
       hits =
         cx >= rect.left - reach &&
         cx <= rect.right + reach &&
         cy >= rect.top - reach &&
         cy <= rect.bottom + reach;
     } else {
+      const ox = rawOx * metrics.scaleX;
+      const oy = rawOy * metrics.scaleY;
+      const expandX = rawExpand * metrics.scaleX;
+      const expandY = rawExpand * metrics.scaleY;
       hits =
-        cx >= rect.left + ox - expand &&
-        cx <= rect.right + ox + expand &&
-        cy >= rect.top + oy - expand &&
-        cy <= rect.bottom + oy + expand;
+        cx >= rect.left + ox - expandX &&
+        cx <= rect.right + ox + expandX &&
+        cy >= rect.top + oy - expandY &&
+        cy <= rect.bottom + oy + expandY;
     }
     if (hits) {
       remaining *= 1 - alpha;
@@ -712,8 +859,7 @@ function getFilterCoverAlphaAtPoint(
       // Collect overflowing rendered descendants (including inside shadow roots) when at least
       // one axis permits overflow, whether the container is 0x0 or non-zero sized.
       const collectFromRoot = (root: Element | ShadowRoot): void => {
-        const list = root instanceof Element ? safeQuerySelectorAll(root, '*') : root.querySelectorAll('*');
-        for (const child of Array.from(list)) {
+        for (const child of Array.from(safeQuerySelectorAll(root, '*'))) {
           const cRect = safeBoundingClientRect(child);
           if (cRect.width > 0 && cRect.height > 0) {
             rects.push(cRect);
@@ -739,14 +885,15 @@ function getFilterCoverAlphaAtPoint(
     const pxMatches = Array.from(withoutColor.matchAll(/(-?[0-9.]+)px\b/g)).map((m) =>
       Number.parseFloat(m[1]!),
     );
-    const ox = (pxMatches[0] ?? 0) * metrics.scale;
-    const oy = (pxMatches[1] ?? 0) * metrics.scale;
-    const blur = Math.max(0, pxMatches[2] ?? 0) * metrics.scale;
+    const rawOx = pxMatches[0] ?? 0;
+    const rawOy = pxMatches[1] ?? 0;
+    const rawBlur = Math.max(0, pxMatches[2] ?? 0);
     const hitsAny = metrics.failClosed
       ? true
       : metrics.rotated
         ? (() => {
-            const reach = Math.hypot(ox, oy) + blur;
+            const rotScale = Math.hypot(metrics.scaleX, metrics.scaleY);
+            const reach = (Math.hypot(rawOx, rawOy) + rawBlur) * rotScale;
             return rects.some(
               (r) =>
                 cx >= r.left - reach &&
@@ -755,13 +902,19 @@ function getFilterCoverAlphaAtPoint(
                 cy <= r.bottom + reach,
             );
           })()
-        : rects.some(
-            (r) =>
-              cx >= r.left + ox - blur &&
-              cx <= r.right + ox + blur &&
-              cy >= r.top + oy - blur &&
-              cy <= r.bottom + oy + blur,
-          );
+        : (() => {
+            const ox = rawOx * metrics.scaleX;
+            const oy = rawOy * metrics.scaleY;
+            const blurX = rawBlur * metrics.scaleX;
+            const blurY = rawBlur * metrics.scaleY;
+            return rects.some(
+              (r) =>
+                cx >= r.left + ox - blurX &&
+                cx <= r.right + ox + blurX &&
+                cy >= r.top + oy - blurY &&
+                cy <= r.bottom + oy + blurY,
+            );
+          })();
     if (hitsAny) {
       remaining *= 1 - alpha;
       if (remaining <= 0.001) return 1;
@@ -1036,13 +1189,15 @@ function hasOpaqueBorderImageAtPoint(
   if (requireOutset && outset <= 0) return false;
   const metrics = getTransformExpansionMetrics(style, el, isPseudo);
   if (metrics.failClosed) return true;
-  const scaledOutset = outset * metrics.scale;
+  const rotScale = metrics.rotated ? Math.hypot(metrics.scaleX, metrics.scaleY) : 0;
+  const outsetX = metrics.rotated ? outset * rotScale : outset * metrics.scaleX;
+  const outsetY = metrics.rotated ? outset * rotScale : outset * metrics.scaleY;
   return (
-    (rect.width > 0 || rect.height > 0 || scaledOutset > 0) &&
-    cx >= rect.left - scaledOutset &&
-    cx <= rect.right + scaledOutset &&
-    cy >= rect.top - scaledOutset &&
-    cy <= rect.bottom + scaledOutset
+    (rect.width > 0 || rect.height > 0 || outsetX > 0 || outsetY > 0) &&
+    cx >= rect.left - outsetX &&
+    cx <= rect.right + outsetX &&
+    cy >= rect.top - outsetY &&
+    cy <= rect.bottom + outsetY
   );
 }
 
@@ -1076,6 +1231,7 @@ function getOpaquePseudosAtPoint(
   allowLowOpacity = false,
 ): PseudoHit[] {
   const hits: PseudoHit[] = [];
+  let hostMetrics: TransformExpansionMetrics | null = null;
 
   for (const pseudo of ['::before', '::after'] as const) {
     const ps = window.getComputedStyle(el, pseudo);
@@ -1101,89 +1257,130 @@ function getOpaquePseudosAtPoint(
       if (!hasPotentialOverflow) continue;
     }
 
-    const pw = Number.parseFloat(ps.width || '');
-    const ph = Number.parseFloat(ps.height || '');
-    const pt = Number.parseFloat(ps.top || '');
-    const pl = Number.parseFloat(ps.left || '');
-    const pr = Number.parseFloat(ps.right || '');
-    const pb = Number.parseFloat(ps.bottom || '');
-    const ml = Number.parseFloat(ps.marginLeft || '0') || 0;
-    const mr = Number.parseFloat(ps.marginRight || '0') || 0;
-    const mt = Number.parseFloat(ps.marginTop || '0') || 0;
-    const mb = Number.parseFloat(ps.marginBottom || '0') || 0;
-
-    const bLeft = Number.parseFloat(ps.borderLeftWidth || '0') || 0;
-    const bRight = Number.parseFloat(ps.borderRightWidth || '0') || 0;
-    const bTop = Number.parseFloat(ps.borderTopWidth || '0') || 0;
-    const bBottom = Number.parseFloat(ps.borderBottomWidth || '0') || 0;
-    const padLeft = Number.parseFloat(ps.paddingLeft || '0') || 0;
-    const padRight = Number.parseFloat(ps.paddingRight || '0') || 0;
-    const padTop = Number.parseFloat(ps.paddingTop || '0') || 0;
-    const padBottom = Number.parseFloat(ps.paddingBottom || '0') || 0;
-    const hExtra = bLeft + bRight + padLeft + padRight;
-    const vExtra = bTop + bBottom + padTop + padBottom;
-    const bw = Number.isFinite(pw) ? (ps.boxSizing === 'border-box' ? pw : pw + hExtra) : Number.NaN;
-    const bh = Number.isFinite(ph) ? (ps.boxSizing === 'border-box' ? ph : ph + vExtra) : Number.NaN;
-
-    const pos = ps.position;
-    let pseudoRect: DOMRect;
-    if (pos === 'fixed' || pos === 'absolute') {
-      const cb = findContainingRect(el, hostRect, pos === 'fixed');
-      const left = Number.isFinite(pl)
-        ? cb.left + pl + ml
-        : Number.isFinite(pr) && Number.isFinite(bw)
-          ? cb.right - pr - mr - bw
-          : (pos === 'fixed' ? cb.left : hostRect.left) + ml;
-      const top = Number.isFinite(pt)
-        ? cb.top + pt + mt
-        : Number.isFinite(pb) && Number.isFinite(bh)
-          ? cb.bottom - pb - mb - bh
-          : (pos === 'fixed' ? cb.top : hostRect.top) + mt;
-      const right = Number.isFinite(bw)
-        ? left + bw
-        : Number.isFinite(pr)
-          ? cb.right - pr - mr
-          : (pos === 'fixed' ? cb.right : hostRect.right) - mr;
-      const bottom = Number.isFinite(bh)
-        ? top + bh
-        : Number.isFinite(pb)
-          ? cb.bottom - pb - mb
-          : (pos === 'fixed' ? cb.bottom : hostRect.bottom) - mb;
-      pseudoRect = new DOMRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
-    } else {
-      const dx =
-        pos === 'relative' || pos === 'sticky'
-          ? Number.isFinite(pl)
-            ? pl
-            : Number.isFinite(pr)
-              ? -pr
-              : 0
-          : 0;
-      const dy =
-        pos === 'relative' || pos === 'sticky'
-          ? Number.isFinite(pt)
-            ? pt
-            : Number.isFinite(pb)
-              ? -pb
-              : 0
-          : 0;
-      const hasTextContent = content !== '""' && content !== "''";
-      const fontSize = Number.parseFloat(ps.fontSize || '16') || 16;
-      const autoW = hExtra + (hasTextContent ? Math.max(1, content.length) * fontSize : 0);
-      const autoH = vExtra + (hasTextContent ? fontSize * 1.4 : 0);
-      const isInline = (ps.display || '').trim().toLowerCase() === 'inline';
-      const inlineTopOffset = isInline ? padTop + bTop : 0;
-      const width = Math.max(hostRect.width, Number.isFinite(bw) ? bw : autoW);
-      const height = Math.max(hostRect.height, Number.isFinite(bh) ? bh : autoH);
-      pseudoRect = new DOMRect(
-        hostRect.left + dx + ml,
-        hostRect.top + dy + mt - inlineTopOffset,
-        width,
-        height,
-      );
+    if (!hostMetrics) {
+      hostMetrics = getTransformExpansionMetrics(window.getComputedStyle(el), el, false);
     }
 
-    pseudoRect = applyPseudoTransformToRect(ps, pseudoRect);
+    let pseudoRect: DOMRect;
+    if (hostMetrics.rotated || hostMetrics.failClosed) {
+      pseudoRect = new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+    } else {
+      let psZoom = 1;
+      const psZoomRaw = ps.getPropertyValue('zoom').trim().toLowerCase();
+      if (psZoomRaw && psZoomRaw !== 'normal' && psZoomRaw !== '1') {
+        const zVal = Number.parseFloat(psZoomRaw);
+        const z = psZoomRaw.endsWith('%') ? zVal / 100 : zVal;
+        if (Number.isFinite(z) && z > 0) psZoom = z;
+      }
+      const sx = hostMetrics.scaleX * psZoom;
+      const sy = hostMetrics.scaleY * psZoom;
+
+      const pos = ps.position;
+      const cb = pos === 'fixed' || pos === 'absolute' ? findContainingRect(el, hostRect, pos === 'fixed') : hostRect;
+
+      const parseOptScaled = (raw: string | undefined, basis: number, axisScale: number): number => {
+        const t = (raw || '').trim();
+        if (!t || t === 'auto' || t === 'none') return Number.NaN;
+        const v = Number.parseFloat(t);
+        if (!Number.isFinite(v)) return Number.NaN;
+        return t.endsWith('%') ? (v / 100) * basis : v * axisScale;
+      };
+      const parseScaled = (raw: string | undefined, basis: number, axisScale: number): number => {
+        const v = parseOptScaled(raw, basis, axisScale);
+        return Number.isFinite(v) ? v : 0;
+      };
+
+      const pw = parseOptScaled(ps.width, cb.width, sx);
+      const ph = parseOptScaled(ps.height, cb.height, sy);
+      const pt = parseOptScaled(ps.top, cb.height, sy);
+      const pl = parseOptScaled(ps.left, cb.width, sx);
+      const pr = parseOptScaled(ps.right, cb.width, sx);
+      const pb = parseOptScaled(ps.bottom, cb.height, sy);
+      const ml = parseScaled(ps.marginLeft, cb.width, sx);
+      const mr = parseScaled(ps.marginRight, cb.width, sx);
+      const mt = parseScaled(ps.marginTop, cb.height, sy);
+      const mb = parseScaled(ps.marginBottom, cb.height, sy);
+
+      const bLeft = (Number.parseFloat(ps.borderLeftWidth || '0') || 0) * sx;
+      const bRight = (Number.parseFloat(ps.borderRightWidth || '0') || 0) * sx;
+      const bTop = (Number.parseFloat(ps.borderTopWidth || '0') || 0) * sy;
+      const bBottom = (Number.parseFloat(ps.borderBottomWidth || '0') || 0) * sy;
+      const padLeft = parseScaled(ps.paddingLeft, cb.width, sx);
+      const padRight = parseScaled(ps.paddingRight, cb.width, sx);
+      const padTop = parseScaled(ps.paddingTop, cb.width, sy);
+      const padBottom = parseScaled(ps.paddingBottom, cb.width, sy);
+      const hExtra = bLeft + bRight + padLeft + padRight;
+      const vExtra = bTop + bBottom + padTop + padBottom;
+      const bw = Number.isFinite(pw) ? (ps.boxSizing === 'border-box' ? pw : pw + hExtra) : Number.NaN;
+      const bh = Number.isFinite(ph) ? (ps.boxSizing === 'border-box' ? ph : ph + vExtra) : Number.NaN;
+
+      if (pos === 'fixed' || pos === 'absolute') {
+        const left = Number.isFinite(pl)
+          ? cb.left + pl + ml
+          : Number.isFinite(pr) && Number.isFinite(bw)
+            ? cb.right - pr - mr - bw
+            : (pos === 'fixed' ? cb.left : hostRect.left) + ml;
+        const top = Number.isFinite(pt)
+          ? cb.top + pt + mt
+          : Number.isFinite(pb) && Number.isFinite(bh)
+            ? cb.bottom - pb - mb - bh
+            : (pos === 'fixed' ? cb.top : hostRect.top) + mt;
+        const right = Number.isFinite(bw)
+          ? left + bw
+          : Number.isFinite(pr)
+            ? cb.right - pr - mr
+            : (pos === 'fixed' ? cb.right : hostRect.right) - mr;
+        const bottom = Number.isFinite(bh)
+          ? top + bh
+          : Number.isFinite(pb)
+            ? cb.bottom - pb - mb
+            : (pos === 'fixed' ? cb.bottom : hostRect.bottom) - mb;
+        pseudoRect = new DOMRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
+      } else {
+        const dx =
+          pos === 'relative' || pos === 'sticky'
+            ? Number.isFinite(pl)
+              ? pl
+              : Number.isFinite(pr)
+                ? -pr
+                : 0
+            : 0;
+        const dy =
+          pos === 'relative' || pos === 'sticky'
+            ? Number.isFinite(pt)
+              ? pt
+              : Number.isFinite(pb)
+                ? -pb
+                : 0
+            : 0;
+        const hasTextContent = content !== '""' && content !== "''";
+        const fontSize = Number.parseFloat(ps.fontSize || '16') || 16;
+        const autoW = hExtra + (hasTextContent ? Math.max(1, content.length) * fontSize * sx : 0);
+        const autoH = vExtra + (hasTextContent ? fontSize * 1.4 * sy : 0);
+        const isInline = (ps.display || '').trim().toLowerCase() === 'inline';
+        const inlineTopOffset = isInline ? padTop + bTop : 0;
+        const width = Math.max(hostRect.width, Number.isFinite(bw) ? bw : autoW);
+        const height = Math.max(hostRect.height, Number.isFinite(bh) ? bh : autoH);
+        pseudoRect = new DOMRect(
+          hostRect.left + dx + ml,
+          hostRect.top + dy + mt - inlineTopOffset,
+          width,
+          height,
+        );
+      }
+
+      const psHasOwnTransform =
+        Boolean(ps.transform && ps.transform !== 'none') ||
+        Boolean(ps.getPropertyValue('translate').trim() && ps.getPropertyValue('translate').trim() !== 'none') ||
+        Boolean(ps.getPropertyValue('rotate').trim() && ps.getPropertyValue('rotate').trim() !== 'none') ||
+        Boolean(ps.getPropertyValue('scale').trim() && ps.getPropertyValue('scale').trim() !== 'none') ||
+        Boolean(ps.getPropertyValue('offset-path').trim() && ps.getPropertyValue('offset-path').trim() !== 'none');
+      if (psHasOwnTransform && (sx !== 1 || sy !== 1)) {
+        pseudoRect = new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+      } else {
+        pseudoRect = applyPseudoTransformToRect(ps, pseudoRect);
+      }
+    }
 
     let paintAlpha = 0;
     if (!overflowOnly) {
@@ -1435,7 +1632,7 @@ function establishesStackingContext(
   style: CSSStyleDeclaration,
   isPseudo = false,
 ): boolean {
-  if (!isPseudo && el === safeOwnerDocument(el).documentElement) return true;
+  if (!isPseudo && el === safeDocumentElement(safeOwnerDocument(el))) return true;
   const pos = style.position;
   if (pos === 'fixed' || pos === 'sticky') return true;
   const z = Number.parseInt(style.zIndex, 10);
@@ -1784,14 +1981,9 @@ export function isHostPaintTampered(host: HTMLElement): boolean {
 }
 
 function isElementInTopLayer(el: Element, doc: Document): boolean {
-  if (el === doc.fullscreenElement) return true;
-  if (typeof el.matches !== 'function') return false;
+  if (el === safeFullscreenElement(doc)) return true;
   for (const selector of [':popover-open', ':modal']) {
-    try {
-      if (el.matches(selector)) return true;
-    } catch {
-      // Ignore unsupported pseudo-classes in minimal DOM implementations
-    }
+    if (safeMatches(el, selector)) return true;
   }
   return false;
 }
@@ -1808,21 +2000,54 @@ function isOccludedByPointerEventsNoneCover(
 
   // Track all flat-tree ancestors across shadow boundaries and slots so enclosing containers are not treated as covers
   const ancestors = new Set<Element>();
-  let targetInTopLayer = false;
   let anc: Element | null = target;
   while (anc && !ancestors.has(anc)) {
     ancestors.add(anc);
-    if (isElementInTopLayer(anc, doc)) {
-      targetInTopLayer = true;
-    }
     anc = flatParentElement(anc);
   }
+
+  const topLayerSelfCache = new Map<Element, boolean>();
+  const isSelfInTopLayer = (node: Element): boolean => {
+    const cached = topLayerSelfCache.get(node);
+    if (cached !== undefined) return cached;
+    const val = isElementInTopLayer(node, doc);
+    topLayerSelfCache.set(node, val);
+    return val;
+  };
+
+  // True if `node` or any flat-tree ancestor of `node` outside `target`'s ancestor chain is in the
+  // top layer. Top-layer elements stack in LIFO activation order (independent of DOM/z-index), so
+  // any non-ancestor top-layer subtree can paint above both normal inputs and inputs inside an
+  // earlier top-layer element, while preserving legitimate forms inside an ancestor modal/popover.
+  const nonAncestorTopLayerCache = new Map<Element, boolean>();
+  const isInNonAncestorTopLayer = (node: Element): boolean => {
+    const cached = nonAncestorTopLayerCache.get(node);
+    if (cached !== undefined) return cached;
+    const visited = new Set<Element>();
+    let cur: Element | null = node;
+    let found = false;
+    while (cur && !visited.has(cur) && !ancestors.has(cur)) {
+      visited.add(cur);
+      const curCached = nonAncestorTopLayerCache.get(cur);
+      if (curCached !== undefined) {
+        found = curCached;
+        break;
+      }
+      if (isSelfInTopLayer(cur)) {
+        found = true;
+        break;
+      }
+      cur = flatParentElement(cur);
+    }
+    nonAncestorTopLayerCache.set(node, found);
+    return found;
+  };
 
   const opacityCache = new Map<Element, number>();
   let remainingTransmittance = 1;
 
   const checkRoot = (searchRoot: Document | ShadowRoot): boolean => {
-    for (const el of Array.from(searchRoot.querySelectorAll('*'))) {
+    for (const el of Array.from(safeQuerySelectorAll(searchRoot, '*'))) {
       if (el === target || el === ignoreHost || safeContains(target, el)) continue;
 
       const style = window.getComputedStyle(el);
@@ -1838,11 +2063,11 @@ function isOccludedByPointerEventsNoneCover(
       const subtreeOpacity = getEffectiveSubtreeOpacity(el, opacityCache);
       if (subtreeOpacity <= 0) continue;
 
-      // Page-owned top-layer elements (:popover-open, :modal, fullscreenElement) paint above
-      // non-top-layer document content regardless of z-index and may paint an un-hit-tested
-      // ::backdrop. Preserve legitimate login forms inside an ancestor modal/popover.
-      const elInTopLayer = isElementInTopLayer(el, doc);
-      const topLayerAboveTarget = !isAncestor && elInTopLayer && !targetInTopLayer;
+      // Page-owned top-layer elements (:popover-open, :modal, fullscreenElement) and their
+      // descendants paint in LIFO top-layer order regardless of z-index, and top-layer elements
+      // may paint an un-hit-tested ::backdrop.
+      const elInTopLayer = isSelfInTopLayer(el);
+      const topLayerAboveTarget = !isAncestor && isInNonAncestorTopLayer(el);
       if (!isAncestor && elInTopLayer) {
         const bd = window.getComputedStyle(el, '::backdrop');
         if (
@@ -1965,7 +2190,14 @@ export function isElementUnaltered(el: HTMLElement): boolean {
 }
 
 export function isElementVisible(el: HTMLElement): boolean {
-  if (!safeIsConnected(el) || !el.checkVisibility({ visibilityProperty: true })) return false;
+  if (!safeIsConnected(el)) return false;
+  const checkVis =
+    typeof el.checkVisibility === 'function'
+      ? el.checkVisibility.bind(el)
+      : typeof Element.prototype.checkVisibility === 'function'
+        ? Element.prototype.checkVisibility.bind(el)
+        : null;
+  if (checkVis && !checkVis({ visibilityProperty: true })) return false;
   if (safeGetAttribute(el, 'aria-hidden') === 'true') return false;
 
   const rect = safeBoundingClientRect(el);
@@ -1979,6 +2211,10 @@ export function isElementVisible(el: HTMLElement): boolean {
   let visTop = rect.top;
   let visRight = rect.right;
   let visBottom = rect.bottom;
+
+  const doc = safeOwnerDocument(el);
+  const docEl = safeDocumentElement(doc);
+  const docBody = safeDocumentBody(doc);
 
   let effectiveOpacity = 1;
   let crossedFixed = false;
@@ -2021,12 +2257,7 @@ export function isElementVisible(el: HTMLElement): boolean {
       crossedFixed = false;
     }
 
-    if (
-      cur !== el &&
-      cur !== document.documentElement &&
-      cur !== document.body &&
-      !crossedFixed
-    ) {
+    if (cur !== el && cur !== docEl && cur !== docBody && !crossedFixed) {
       const clipsVal = (v: string): boolean =>
         v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
       const clipsOverflow =
@@ -2096,7 +2327,11 @@ export function isInputAccessibleAtPoint(
     return false;
   }
 
-  if (typeof document.elementsFromPoint === 'function' || typeof document.elementFromPoint === 'function') {
+  const doc = safeOwnerDocument(input);
+  const docEfps = resolveHitTestFn<(x: number, y: number) => Element[]>(doc, 'elementsFromPoint');
+  const docEfp = resolveHitTestFn<(x: number, y: number) => Element | null>(doc, 'elementFromPoint');
+
+  if (docEfps.available || docEfp.available) {
     let target: HTMLElement = input;
     const findTopNonIgnored = (stack: Element[]): Element | null =>
       stack.find(
@@ -2109,20 +2344,28 @@ export function isInputAccessibleAtPoint(
     while (!visitedTargets.has(target)) {
       visitedTargets.add(target);
       const root = safeGetRootNode(target);
-      const queryRoot: Document | ShadowRoot = root instanceof ShadowRoot ? root : document;
+      const queryRoot: Document | ShadowRoot = root instanceof ShadowRoot ? root : doc;
+      const rootEfps =
+        queryRoot === doc
+          ? docEfps
+          : resolveHitTestFn<(x: number, y: number) => Element[]>(queryRoot, 'elementsFromPoint');
+      const rootEfp =
+        queryRoot === doc
+          ? docEfp
+          : resolveHitTestFn<(x: number, y: number) => Element | null>(queryRoot, 'elementFromPoint');
       let hit: Element | null = null;
       let usedStack = false;
 
-      if (typeof queryRoot.elementsFromPoint === 'function') {
-        hit = findTopNonIgnored(queryRoot.elementsFromPoint(cx, cy));
+      if (rootEfps.available) {
+        hit = rootEfps.fn ? findTopNonIgnored(rootEfps.fn(cx, cy)) : null;
         usedStack = true;
-      } else if (typeof queryRoot.elementFromPoint === 'function') {
-        hit = queryRoot.elementFromPoint(cx, cy);
-      } else if (typeof document.elementsFromPoint === 'function') {
-        hit = findTopNonIgnored(document.elementsFromPoint(cx, cy));
+      } else if (rootEfp.available) {
+        hit = rootEfp.fn ? rootEfp.fn(cx, cy) : null;
+      } else if (docEfps.available) {
+        hit = docEfps.fn ? findTopNonIgnored(docEfps.fn(cx, cy)) : null;
         usedStack = true;
-      } else if (typeof document.elementFromPoint === 'function') {
-        hit = document.elementFromPoint(cx, cy);
+      } else if (docEfp.available) {
+        hit = docEfp.fn ? docEfp.fn(cx, cy) : null;
       }
 
       const isAllowedHit =
