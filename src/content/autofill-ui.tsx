@@ -537,7 +537,7 @@ const VERIFIED_HOST_PROPERTIES: ReadonlyArray<readonly [string, string]> = [
 ];
 
 function hasOtherTopLayerElement(root: Document | ShadowRoot, host: HTMLElement): boolean {
-  for (const selector of [':modal', ':popover-open']) {
+  for (const selector of [':modal', ':popover-open', ':fullscreen']) {
     try {
       if (Array.from(safeQuerySelectorAll(root, selector)).some((el) => el !== host)) {
         return true;

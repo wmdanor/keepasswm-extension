@@ -2085,6 +2085,104 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       expect(isInputAccessibleAtPoint(dialogInput)).toBe(false);
       secondTopLayer.remove();
       ancestorDialog.remove();
+
+      // 5a. Round-10: single-element composed anisotropic scale + rotation MUST NOT cancel expansion
+      efpSpy.mockReturnValue(input);
+      const composedSingle = document.createElement('div');
+      composedSingle.style.position = 'fixed';
+      composedSingle.style.zIndex = '9999';
+      composedSingle.style.setProperty('scale', '20 0.5');
+      composedSingle.style.transform = 'rotate(90deg) scale(0.5, 20)';
+      composedSingle.style.boxShadow = '0px 1px 0px 1px rgb(255, 255, 255)';
+      document.body.appendChild(composedSingle);
+      mockRect(composedSingle, 100, 100, 50, -300); // 400px right of -200 covers cx=210
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      composedSingle.remove();
+
+      // 5b. Round-10: parent/child composed anisotropic scale + rotation with outline MUST NOT cancel
+      const composedParent = document.createElement('div');
+      composedParent.style.position = 'fixed';
+      composedParent.style.zIndex = '9999';
+      composedParent.style.transform = 'scale(20, 0.5)';
+      const composedChild = document.createElement('div');
+      composedChild.style.transform = 'rotate(90deg) scale(0.5, 20)';
+      composedChild.style.outlineStyle = 'solid';
+      composedChild.style.outlineWidth = '2px';
+      composedChild.style.outlineColor = 'rgb(255, 255, 255)';
+      composedParent.appendChild(composedChild);
+      document.body.appendChild(composedParent);
+      mockRect(composedParent, 0, 0, 0, 0);
+      mockRect(composedChild, 100, 100, 50, -300);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      composedParent.remove();
+
+      // 6a. Round-10: sequential chained filter: drop-shadow(...) compounding shifts +600px over input
+      const chainedDrop = document.createElement('div');
+      chainedDrop.style.position = 'fixed';
+      chainedDrop.style.zIndex = '9999';
+      chainedDrop.style.filter =
+        'drop-shadow(300px 0px 0px rgb(255, 255, 255)) drop-shadow(300px 0px 0px rgb(255, 255, 255))';
+      document.body.appendChild(chainedDrop);
+      mockRect(chainedDrop, 220, 200, 50, -500);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      chainedDrop.remove();
+
+      // 6b. Round-10: 0x0 container with filter: drop-shadow(...) projecting off-screen ::after pseudo-element
+      const pseudoDropHost = document.createElement('div');
+      pseudoDropHost.style.position = 'fixed';
+      pseudoDropHost.style.zIndex = '9999';
+      pseudoDropHost.style.filter = 'drop-shadow(300px 0px 0px rgb(255, 255, 255))';
+      document.body.appendChild(pseudoDropHost);
+      mockRect(pseudoDropHost, 0, 0, 0, 0);
+      const dropOrigGcs = window.getComputedStyle.bind(window);
+      const dropPseudoSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === pseudoDropHost && pseudo === '::after') {
+            return {
+              content: '""',
+              display: 'block',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'auto',
+              position: 'absolute',
+              top: '50px',
+              left: '-200px',
+              width: '220px',
+              height: '200px',
+              backgroundColor: 'rgb(255, 255, 255)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              outlineWidth: '0px',
+              filter: 'none',
+              transform: 'none',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return dropOrigGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        dropPseudoSpy.mockRestore();
+        pseudoDropHost.remove();
+      }
+
+      // 7. Round-10: :fullscreen pseudo-class matching catches shadow-tree fullscreen top-layer covers
+      const shadowFsCover = document.createElement('div');
+      shadowFsCover.style.position = 'fixed';
+      shadowFsCover.style.pointerEvents = 'none';
+      shadowFsCover.style.zIndex = '-1';
+      shadowFsCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(shadowFsCover);
+      mockRect(shadowFsCover, 400, 200, 50, 50);
+      const origFsMatches = shadowFsCover.matches.bind(shadowFsCover);
+      vi.spyOn(shadowFsCover, 'matches').mockImplementation((sel: string) =>
+        sel === ':fullscreen' ? true : origFsMatches(sel),
+      );
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      shadowFsCover.remove();
     } finally {
       efpSpy.mockRestore();
       input.remove();

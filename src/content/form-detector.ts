@@ -351,8 +351,17 @@ function hasMaskProperty(style: CSSStyleDeclaration): boolean {
 interface TransformExpansionMetrics {
   scaleX: number;
   scaleY: number;
+  maxScale: number;
   rotated: boolean;
   failClosed: boolean;
+}
+
+/** Exact largest singular value (spectral / operator 2-norm) of a 2x2 linear matrix [[a, c], [b, d]]. */
+function matrix2dSpectralNorm(a: number, b: number, c: number, d: number): number {
+  const f2 = a * a + b * b + c * c + d * d;
+  const det = a * d - b * c;
+  const disc = Math.max(0, f2 * f2 - 4 * det * det);
+  return Math.sqrt(0.5 * (f2 + Math.sqrt(disc)));
 }
 
 function accumulateStyleTransform(
@@ -373,6 +382,7 @@ function accumulateStyleTransform(
     if (Number.isFinite(z) && z > 0) {
       metrics.scaleX *= z;
       metrics.scaleY *= z;
+      metrics.maxScale *= z;
     }
   }
 
@@ -393,8 +403,11 @@ function accumulateStyleTransform(
       metrics.rotated = true;
       return;
     }
-    metrics.scaleX *= Math.abs(sx);
-    metrics.scaleY *= Math.abs(sy);
+    const absSx = Math.abs(sx);
+    const absSy = Math.abs(sy);
+    metrics.scaleX *= absSx;
+    metrics.scaleY *= absSy;
+    metrics.maxScale *= Math.max(absSx, absSy);
     if (sx < 0 || sy < 0) {
       metrics.rotated = true;
     }
@@ -418,11 +431,15 @@ function accumulateStyleTransform(
         }
         const col1 = Math.hypot(m.a, m.b);
         const col2 = Math.hypot(m.c, m.d);
+        const norm = matrix2dSpectralNorm(m.a, m.b, m.c, m.d);
         if (Number.isFinite(col1) && col1 >= 0) {
           metrics.scaleX *= col1;
         }
         if (Number.isFinite(col2) && col2 >= 0) {
           metrics.scaleY *= col2;
+        }
+        if (Number.isFinite(norm) && norm >= 0) {
+          metrics.maxScale *= norm;
         }
         if (Math.abs(m.b) > 1e-4 || Math.abs(m.c) > 1e-4 || m.a < 0 || m.d < 0) {
           metrics.rotated = true;
@@ -444,6 +461,7 @@ function accumulateStyleTransform(
         if ([a, b, c, d].every(Number.isFinite)) {
           metrics.scaleX *= Math.hypot(a, b);
           metrics.scaleY *= Math.hypot(c, d);
+          metrics.maxScale *= matrix2dSpectralNorm(a, b, c, d);
           if (Math.abs(b) > 1e-4 || Math.abs(c) > 1e-4 || a < 0 || d < 0) {
             metrics.rotated = true;
           }
@@ -457,8 +475,11 @@ function accumulateStyleTransform(
         const sx = axis === 'Y' ? 1 : first;
         const sy = axis === 'X' ? 1 : axis === 'Y' ? first : second;
         if (Number.isFinite(sx) && Number.isFinite(sy)) {
-          metrics.scaleX *= Math.abs(sx);
-          metrics.scaleY *= Math.abs(sy);
+          const absSx = Math.abs(sx);
+          const absSy = Math.abs(sy);
+          metrics.scaleX *= absSx;
+          metrics.scaleY *= absSy;
+          metrics.maxScale *= Math.max(absSx, absSy);
           if (sx < 0 || sy < 0) metrics.rotated = true;
         } else {
           metrics.failClosed = true;
@@ -479,6 +500,7 @@ function getTransformExpansionMetrics(
   const metrics: TransformExpansionMetrics = {
     scaleX: 1,
     scaleY: 1,
+    maxScale: 1,
     rotated: false,
     failClosed: false,
   };
@@ -676,8 +698,7 @@ function getOutlineAlphaAtPoint(
   const parsedOffset = Number.parseFloat(style.outlineOffset || '0');
   const rawOffset = Number.isFinite(parsedOffset) ? parsedOffset : 0;
   if (metrics.rotated) {
-    const rotScale = Math.hypot(metrics.scaleX, metrics.scaleY);
-    const reach = (Math.max(0, rawOffset) + rawWidth) * rotScale;
+    const reach = (Math.max(0, rawOffset) + rawWidth) * metrics.maxScale;
     const inOuter =
       cx >= rect.left - reach &&
       cx <= rect.right + reach &&
@@ -800,8 +821,7 @@ function getOutsetBoxShadowAlphaAtPoint(
     if (metrics.failClosed) {
       hits = true;
     } else if (metrics.rotated) {
-      const rotScale = Math.hypot(metrics.scaleX, metrics.scaleY);
-      const reach = (Math.hypot(rawOx, rawOy) + rawExpand) * rotScale;
+      const reach = (Math.hypot(rawOx, rawOy) + rawExpand) * metrics.maxScale;
       hits =
         cx >= rect.left - reach &&
         cx <= rect.right + reach &&
@@ -846,23 +866,57 @@ function getFilterCoverAlphaAtPoint(
   if (!raw.includes('drop-shadow(')) return 0;
 
   const metrics = getTransformExpansionMetrics(style, el, isPseudo);
-  const rects: DOMRect[] = [];
-  if (rect.width > 0 && rect.height > 0) {
-    rects.push(rect);
-  }
+  const boxes: Array<{ left: number; right: number; top: number; bottom: number }> = [];
+  const pushRect = (r: DOMRect): void => {
+    if (r.width > 0 && r.height > 0) {
+      boxes.push({ left: r.left, right: r.right, top: r.top, bottom: r.bottom });
+    }
+  };
+  const pushOverflowTextEstimate = (node: Element, nodeStyle: CSSStyleDeclaration, nodeRect: DOMRect): void => {
+    if (nodeRect.width > 0 && nodeRect.height > 0) return;
+    let textLen = 0;
+    for (const ch of Array.from(safeChildNodes(node))) {
+      if (ch.nodeType === Node.TEXT_NODE) {
+        const len = (ch.textContent ?? '').trim().length;
+        if (len > textLen) textLen = len;
+      }
+    }
+    if (textLen > 0) {
+      const fontSize = Number.parseFloat(nodeStyle.fontSize || '16') || 16;
+      const m = getTransformExpansionMetrics(nodeStyle, node, false);
+      const sx = m.rotated ? m.maxScale : m.scaleX;
+      const sy = m.rotated ? m.maxScale : m.scaleY;
+      boxes.push({
+        left: nodeRect.left,
+        right: nodeRect.left + textLen * fontSize * sx,
+        top: nodeRect.top,
+        bottom: nodeRect.top + fontSize * 1.4 * sy,
+      });
+    }
+  };
+
+  pushRect(rect);
   if (el && !isPseudo) {
+    for (const pRect of getRenderedPseudoRects(el, rect)) {
+      pushRect(pRect);
+    }
     const clipsVal = (v: string): boolean =>
       v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
     const clipsBothAxes =
       clipsVal(style.overflow) || (clipsVal(style.overflowX) && clipsVal(style.overflowY));
     if (!clipsBothAxes) {
-      // Collect overflowing rendered descendants (including inside shadow roots) when at least
-      // one axis permits overflow, whether the container is 0x0 or non-zero sized.
+      pushOverflowTextEstimate(el, style, rect);
+      // Collect overflowing rendered descendants, their pseudo-elements, and shadow subtrees when
+      // at least one axis permits overflow, whether the container is 0x0 or non-zero sized.
       const collectFromRoot = (root: Element | ShadowRoot): void => {
         for (const child of Array.from(safeQuerySelectorAll(root, '*'))) {
           const cRect = safeBoundingClientRect(child);
-          if (cRect.width > 0 && cRect.height > 0) {
-            rects.push(cRect);
+          pushRect(cRect);
+          for (const pRect of getRenderedPseudoRects(child, cRect)) {
+            pushRect(pRect);
+          }
+          if (cRect.width === 0 || cRect.height === 0) {
+            pushOverflowTextEstimate(child, window.getComputedStyle(child), cRect);
           }
           const childShadow = shadowRootOf(child);
           if (childShadow) collectFromRoot(childShadow);
@@ -873,7 +927,7 @@ function getFilterCoverAlphaAtPoint(
       collectFromRoot(el);
     }
   }
-  if (rects.length === 0) return 0;
+  if (boxes.length === 0) return 0;
 
   let remaining = 1;
   const matches = raw.matchAll(/drop-shadow\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g);
@@ -888,33 +942,46 @@ function getFilterCoverAlphaAtPoint(
     const rawOx = pxMatches[0] ?? 0;
     const rawOy = pxMatches[1] ?? 0;
     const rawBlur = Math.max(0, pxMatches[2] ?? 0);
-    const hitsAny = metrics.failClosed
-      ? true
-      : metrics.rotated
-        ? (() => {
-            const rotScale = Math.hypot(metrics.scaleX, metrics.scaleY);
-            const reach = (Math.hypot(rawOx, rawOy) + rawBlur) * rotScale;
-            return rects.some(
-              (r) =>
-                cx >= r.left - reach &&
-                cx <= r.right + reach &&
-                cy >= r.top - reach &&
-                cy <= r.bottom + reach,
-            );
-          })()
-        : (() => {
-            const ox = rawOx * metrics.scaleX;
-            const oy = rawOy * metrics.scaleY;
-            const blurX = rawBlur * metrics.scaleX;
-            const blurY = rawBlur * metrics.scaleY;
-            return rects.some(
-              (r) =>
-                cx >= r.left + ox - blurX &&
-                cx <= r.right + ox + blurX &&
-                cy >= r.top + oy - blurY &&
-                cy <= r.bottom + oy + blurY,
-            );
-          })();
+
+    let hitsAny = false;
+    if (metrics.failClosed) {
+      hitsAny = true;
+    } else if (metrics.rotated) {
+      const reach = (Math.hypot(rawOx, rawOy) + rawBlur) * metrics.maxScale;
+      for (const b of boxes) {
+        const sLeft = b.left - reach;
+        const sRight = b.right + reach;
+        const sTop = b.top - reach;
+        const sBottom = b.bottom + reach;
+        if (cx >= sLeft && cx <= sRight && cy >= sTop && cy <= sBottom) {
+          hitsAny = true;
+        }
+        // Sequential CSS filters operate on the output of prior stages (source + shadow).
+        b.left = Math.min(b.left, sLeft);
+        b.right = Math.max(b.right, sRight);
+        b.top = Math.min(b.top, sTop);
+        b.bottom = Math.max(b.bottom, sBottom);
+      }
+    } else {
+      const ox = rawOx * metrics.scaleX;
+      const oy = rawOy * metrics.scaleY;
+      const blurX = rawBlur * metrics.scaleX;
+      const blurY = rawBlur * metrics.scaleY;
+      for (const b of boxes) {
+        const sLeft = b.left + ox - blurX;
+        const sRight = b.right + ox + blurX;
+        const sTop = b.top + oy - blurY;
+        const sBottom = b.bottom + oy + blurY;
+        if (cx >= sLeft && cx <= sRight && cy >= sTop && cy <= sBottom) {
+          hitsAny = true;
+        }
+        b.left = Math.min(b.left, sLeft);
+        b.right = Math.max(b.right, sRight);
+        b.top = Math.min(b.top, sTop);
+        b.bottom = Math.max(b.bottom, sBottom);
+      }
+    }
+
     if (hitsAny) {
       remaining *= 1 - alpha;
       if (remaining <= 0.001) return 1;
@@ -1189,9 +1256,8 @@ function hasOpaqueBorderImageAtPoint(
   if (requireOutset && outset <= 0) return false;
   const metrics = getTransformExpansionMetrics(style, el, isPseudo);
   if (metrics.failClosed) return true;
-  const rotScale = metrics.rotated ? Math.hypot(metrics.scaleX, metrics.scaleY) : 0;
-  const outsetX = metrics.rotated ? outset * rotScale : outset * metrics.scaleX;
-  const outsetY = metrics.rotated ? outset * rotScale : outset * metrics.scaleY;
+  const outsetX = metrics.rotated ? outset * metrics.maxScale : outset * metrics.scaleX;
+  const outsetY = metrics.rotated ? outset * metrics.maxScale : outset * metrics.scaleY;
   return (
     (rect.width > 0 || rect.height > 0 || outsetX > 0 || outsetY > 0) &&
     cx >= rect.left - outsetX &&
@@ -1219,6 +1285,159 @@ function getNonHitTestedOverflowPaintAlpha(
   if (hasOpaqueBorderImageAtPoint(style, el, rect, cx, cy, true, isPseudo)) alpha = 1;
   alpha = combineAlpha(alpha, getFilterCoverAlphaAtPoint(style, el, rect, cx, cy, isPseudo));
   return alpha;
+}
+
+function computePseudoRect(
+  el: Element,
+  hostRect: DOMRect,
+  ps: CSSStyleDeclaration,
+  content: string,
+  hostMetrics: TransformExpansionMetrics,
+): DOMRect {
+  if (hostMetrics.rotated || hostMetrics.failClosed) {
+    return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+  }
+  let psZoom = 1;
+  const psZoomRaw = ps.getPropertyValue('zoom').trim().toLowerCase();
+  if (psZoomRaw && psZoomRaw !== 'normal' && psZoomRaw !== '1') {
+    const zVal = Number.parseFloat(psZoomRaw);
+    const z = psZoomRaw.endsWith('%') ? zVal / 100 : zVal;
+    if (Number.isFinite(z) && z > 0) psZoom = z;
+  }
+  const sx = hostMetrics.scaleX * psZoom;
+  const sy = hostMetrics.scaleY * psZoom;
+
+  const pos = ps.position;
+  const cb =
+    pos === 'fixed' || pos === 'absolute'
+      ? findContainingRect(el, hostRect, pos === 'fixed')
+      : hostRect;
+
+  const parseOptScaled = (raw: string | undefined, basis: number, axisScale: number): number => {
+    const t = (raw || '').trim();
+    if (!t || t === 'auto' || t === 'none') return Number.NaN;
+    const v = Number.parseFloat(t);
+    if (!Number.isFinite(v)) return Number.NaN;
+    return t.endsWith('%') ? (v / 100) * basis : v * axisScale;
+  };
+  const parseScaled = (raw: string | undefined, basis: number, axisScale: number): number => {
+    const v = parseOptScaled(raw, basis, axisScale);
+    return Number.isFinite(v) ? v : 0;
+  };
+
+  const pw = parseOptScaled(ps.width, cb.width, sx);
+  const ph = parseOptScaled(ps.height, cb.height, sy);
+  const pt = parseOptScaled(ps.top, cb.height, sy);
+  const pl = parseOptScaled(ps.left, cb.width, sx);
+  const pr = parseOptScaled(ps.right, cb.width, sx);
+  const pb = parseOptScaled(ps.bottom, cb.height, sy);
+  const ml = parseScaled(ps.marginLeft, cb.width, sx);
+  const mr = parseScaled(ps.marginRight, cb.width, sx);
+  const mt = parseScaled(ps.marginTop, cb.height, sy);
+  const mb = parseScaled(ps.marginBottom, cb.height, sy);
+
+  const bLeft = (Number.parseFloat(ps.borderLeftWidth || '0') || 0) * sx;
+  const bRight = (Number.parseFloat(ps.borderRightWidth || '0') || 0) * sx;
+  const bTop = (Number.parseFloat(ps.borderTopWidth || '0') || 0) * sy;
+  const bBottom = (Number.parseFloat(ps.borderBottomWidth || '0') || 0) * sy;
+  const padLeft = parseScaled(ps.paddingLeft, cb.width, sx);
+  const padRight = parseScaled(ps.paddingRight, cb.width, sx);
+  const padTop = parseScaled(ps.paddingTop, cb.width, sy);
+  const padBottom = parseScaled(ps.paddingBottom, cb.width, sy);
+  const hExtra = bLeft + bRight + padLeft + padRight;
+  const vExtra = bTop + bBottom + padTop + padBottom;
+  const bw = Number.isFinite(pw) ? (ps.boxSizing === 'border-box' ? pw : pw + hExtra) : Number.NaN;
+  const bh = Number.isFinite(ph) ? (ps.boxSizing === 'border-box' ? ph : ph + vExtra) : Number.NaN;
+
+  let pseudoRect: DOMRect;
+  if (pos === 'fixed' || pos === 'absolute') {
+    const left = Number.isFinite(pl)
+      ? cb.left + pl + ml
+      : Number.isFinite(pr) && Number.isFinite(bw)
+        ? cb.right - pr - mr - bw
+        : (pos === 'fixed' ? cb.left : hostRect.left) + ml;
+    const top = Number.isFinite(pt)
+      ? cb.top + pt + mt
+      : Number.isFinite(pb) && Number.isFinite(bh)
+        ? cb.bottom - pb - mb - bh
+        : (pos === 'fixed' ? cb.top : hostRect.top) + mt;
+    const right = Number.isFinite(bw)
+      ? left + bw
+      : Number.isFinite(pr)
+        ? cb.right - pr - mr
+        : (pos === 'fixed' ? cb.right : hostRect.right) - mr;
+    const bottom = Number.isFinite(bh)
+      ? top + bh
+      : Number.isFinite(pb)
+        ? cb.bottom - pb - mb
+        : (pos === 'fixed' ? cb.bottom : hostRect.bottom) - mb;
+    pseudoRect = new DOMRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
+  } else {
+    const dx =
+      pos === 'relative' || pos === 'sticky'
+        ? Number.isFinite(pl)
+          ? pl
+          : Number.isFinite(pr)
+            ? -pr
+            : 0
+        : 0;
+    const dy =
+      pos === 'relative' || pos === 'sticky'
+        ? Number.isFinite(pt)
+          ? pt
+          : Number.isFinite(pb)
+            ? -pb
+            : 0
+        : 0;
+    const hasTextContent = content !== '""' && content !== "''";
+    const fontSize = Number.parseFloat(ps.fontSize || '16') || 16;
+    const autoW = hExtra + (hasTextContent ? Math.max(1, content.length) * fontSize * sx : 0);
+    const autoH = vExtra + (hasTextContent ? fontSize * 1.4 * sy : 0);
+    const isInline = (ps.display || '').trim().toLowerCase() === 'inline';
+    const inlineTopOffset = isInline ? padTop + bTop : 0;
+    const width = Math.max(hostRect.width, Number.isFinite(bw) ? bw : autoW);
+    const height = Math.max(hostRect.height, Number.isFinite(bh) ? bh : autoH);
+    pseudoRect = new DOMRect(
+      hostRect.left + dx + ml,
+      hostRect.top + dy + mt - inlineTopOffset,
+      width,
+      height,
+    );
+  }
+
+  const psHasOwnTransform =
+    Boolean(ps.transform && ps.transform !== 'none') ||
+    Boolean(ps.getPropertyValue('translate').trim() && ps.getPropertyValue('translate').trim() !== 'none') ||
+    Boolean(ps.getPropertyValue('rotate').trim() && ps.getPropertyValue('rotate').trim() !== 'none') ||
+    Boolean(ps.getPropertyValue('scale').trim() && ps.getPropertyValue('scale').trim() !== 'none') ||
+    Boolean(ps.getPropertyValue('offset-path').trim() && ps.getPropertyValue('offset-path').trim() !== 'none');
+  if (psHasOwnTransform && (sx !== 1 || sy !== 1)) {
+    return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+  }
+  return applyPseudoTransformToRect(ps, pseudoRect);
+}
+
+function getRenderedPseudoRects(el: Element, hostRect: DOMRect): DOMRect[] {
+  const result: DOMRect[] = [];
+  let hostMetrics: TransformExpansionMetrics | null = null;
+  for (const pseudo of ['::before', '::after'] as const) {
+    const ps = window.getComputedStyle(el, pseudo);
+    const content = (ps.content || '').trim();
+    if (!content || content === 'none' || content === 'normal') continue;
+    if (ps.display === 'none' || ps.visibility === 'hidden' || ps.visibility === 'collapse') {
+      continue;
+    }
+    const rawOp = ps.opacity === '' ? 1 : Number(ps.opacity);
+    if (Number.isFinite(rawOp) && rawOp <= 0) continue;
+    if (!hostMetrics) {
+      hostMetrics = getTransformExpansionMetrics(window.getComputedStyle(el), el, false);
+    }
+    const r = computePseudoRect(el, hostRect, ps, content, hostMetrics);
+    if (r.width > 0 && r.height > 0) {
+      result.push(r);
+    }
+  }
+  return result;
 }
 
 function getOpaquePseudosAtPoint(
@@ -1261,126 +1480,7 @@ function getOpaquePseudosAtPoint(
       hostMetrics = getTransformExpansionMetrics(window.getComputedStyle(el), el, false);
     }
 
-    let pseudoRect: DOMRect;
-    if (hostMetrics.rotated || hostMetrics.failClosed) {
-      pseudoRect = new DOMRect(0, 0, window.innerWidth, window.innerHeight);
-    } else {
-      let psZoom = 1;
-      const psZoomRaw = ps.getPropertyValue('zoom').trim().toLowerCase();
-      if (psZoomRaw && psZoomRaw !== 'normal' && psZoomRaw !== '1') {
-        const zVal = Number.parseFloat(psZoomRaw);
-        const z = psZoomRaw.endsWith('%') ? zVal / 100 : zVal;
-        if (Number.isFinite(z) && z > 0) psZoom = z;
-      }
-      const sx = hostMetrics.scaleX * psZoom;
-      const sy = hostMetrics.scaleY * psZoom;
-
-      const pos = ps.position;
-      const cb = pos === 'fixed' || pos === 'absolute' ? findContainingRect(el, hostRect, pos === 'fixed') : hostRect;
-
-      const parseOptScaled = (raw: string | undefined, basis: number, axisScale: number): number => {
-        const t = (raw || '').trim();
-        if (!t || t === 'auto' || t === 'none') return Number.NaN;
-        const v = Number.parseFloat(t);
-        if (!Number.isFinite(v)) return Number.NaN;
-        return t.endsWith('%') ? (v / 100) * basis : v * axisScale;
-      };
-      const parseScaled = (raw: string | undefined, basis: number, axisScale: number): number => {
-        const v = parseOptScaled(raw, basis, axisScale);
-        return Number.isFinite(v) ? v : 0;
-      };
-
-      const pw = parseOptScaled(ps.width, cb.width, sx);
-      const ph = parseOptScaled(ps.height, cb.height, sy);
-      const pt = parseOptScaled(ps.top, cb.height, sy);
-      const pl = parseOptScaled(ps.left, cb.width, sx);
-      const pr = parseOptScaled(ps.right, cb.width, sx);
-      const pb = parseOptScaled(ps.bottom, cb.height, sy);
-      const ml = parseScaled(ps.marginLeft, cb.width, sx);
-      const mr = parseScaled(ps.marginRight, cb.width, sx);
-      const mt = parseScaled(ps.marginTop, cb.height, sy);
-      const mb = parseScaled(ps.marginBottom, cb.height, sy);
-
-      const bLeft = (Number.parseFloat(ps.borderLeftWidth || '0') || 0) * sx;
-      const bRight = (Number.parseFloat(ps.borderRightWidth || '0') || 0) * sx;
-      const bTop = (Number.parseFloat(ps.borderTopWidth || '0') || 0) * sy;
-      const bBottom = (Number.parseFloat(ps.borderBottomWidth || '0') || 0) * sy;
-      const padLeft = parseScaled(ps.paddingLeft, cb.width, sx);
-      const padRight = parseScaled(ps.paddingRight, cb.width, sx);
-      const padTop = parseScaled(ps.paddingTop, cb.width, sy);
-      const padBottom = parseScaled(ps.paddingBottom, cb.width, sy);
-      const hExtra = bLeft + bRight + padLeft + padRight;
-      const vExtra = bTop + bBottom + padTop + padBottom;
-      const bw = Number.isFinite(pw) ? (ps.boxSizing === 'border-box' ? pw : pw + hExtra) : Number.NaN;
-      const bh = Number.isFinite(ph) ? (ps.boxSizing === 'border-box' ? ph : ph + vExtra) : Number.NaN;
-
-      if (pos === 'fixed' || pos === 'absolute') {
-        const left = Number.isFinite(pl)
-          ? cb.left + pl + ml
-          : Number.isFinite(pr) && Number.isFinite(bw)
-            ? cb.right - pr - mr - bw
-            : (pos === 'fixed' ? cb.left : hostRect.left) + ml;
-        const top = Number.isFinite(pt)
-          ? cb.top + pt + mt
-          : Number.isFinite(pb) && Number.isFinite(bh)
-            ? cb.bottom - pb - mb - bh
-            : (pos === 'fixed' ? cb.top : hostRect.top) + mt;
-        const right = Number.isFinite(bw)
-          ? left + bw
-          : Number.isFinite(pr)
-            ? cb.right - pr - mr
-            : (pos === 'fixed' ? cb.right : hostRect.right) - mr;
-        const bottom = Number.isFinite(bh)
-          ? top + bh
-          : Number.isFinite(pb)
-            ? cb.bottom - pb - mb
-            : (pos === 'fixed' ? cb.bottom : hostRect.bottom) - mb;
-        pseudoRect = new DOMRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
-      } else {
-        const dx =
-          pos === 'relative' || pos === 'sticky'
-            ? Number.isFinite(pl)
-              ? pl
-              : Number.isFinite(pr)
-                ? -pr
-                : 0
-            : 0;
-        const dy =
-          pos === 'relative' || pos === 'sticky'
-            ? Number.isFinite(pt)
-              ? pt
-              : Number.isFinite(pb)
-                ? -pb
-                : 0
-            : 0;
-        const hasTextContent = content !== '""' && content !== "''";
-        const fontSize = Number.parseFloat(ps.fontSize || '16') || 16;
-        const autoW = hExtra + (hasTextContent ? Math.max(1, content.length) * fontSize * sx : 0);
-        const autoH = vExtra + (hasTextContent ? fontSize * 1.4 * sy : 0);
-        const isInline = (ps.display || '').trim().toLowerCase() === 'inline';
-        const inlineTopOffset = isInline ? padTop + bTop : 0;
-        const width = Math.max(hostRect.width, Number.isFinite(bw) ? bw : autoW);
-        const height = Math.max(hostRect.height, Number.isFinite(bh) ? bh : autoH);
-        pseudoRect = new DOMRect(
-          hostRect.left + dx + ml,
-          hostRect.top + dy + mt - inlineTopOffset,
-          width,
-          height,
-        );
-      }
-
-      const psHasOwnTransform =
-        Boolean(ps.transform && ps.transform !== 'none') ||
-        Boolean(ps.getPropertyValue('translate').trim() && ps.getPropertyValue('translate').trim() !== 'none') ||
-        Boolean(ps.getPropertyValue('rotate').trim() && ps.getPropertyValue('rotate').trim() !== 'none') ||
-        Boolean(ps.getPropertyValue('scale').trim() && ps.getPropertyValue('scale').trim() !== 'none') ||
-        Boolean(ps.getPropertyValue('offset-path').trim() && ps.getPropertyValue('offset-path').trim() !== 'none');
-      if (psHasOwnTransform && (sx !== 1 || sy !== 1)) {
-        pseudoRect = new DOMRect(0, 0, window.innerWidth, window.innerHeight);
-      } else {
-        pseudoRect = applyPseudoTransformToRect(ps, pseudoRect);
-      }
-    }
+    const pseudoRect = computePseudoRect(el, hostRect, ps, content, hostMetrics);
 
     let paintAlpha = 0;
     if (!overflowOnly) {
@@ -1982,7 +2082,7 @@ export function isHostPaintTampered(host: HTMLElement): boolean {
 
 function isElementInTopLayer(el: Element, doc: Document): boolean {
   if (el === safeFullscreenElement(doc)) return true;
-  for (const selector of [':popover-open', ':modal']) {
+  for (const selector of [':popover-open', ':modal', ':fullscreen']) {
     if (safeMatches(el, selector)) return true;
   }
   return false;
