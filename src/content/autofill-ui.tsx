@@ -426,6 +426,7 @@ const HOST_STYLE: Readonly<Record<string, string>> = {
   'pointer-events': 'auto',
   filter: 'none',
   'backdrop-filter': 'none',
+  '-webkit-backdrop-filter': 'none',
   'mix-blend-mode': 'normal',
   'clip-path': 'none',
   clip: 'auto',
@@ -443,8 +444,9 @@ const HOST_STYLE: Readonly<Record<string, string>> = {
   contain: 'none',
   'content-visibility': 'visible',
   zoom: '1',
-  animation: 'none',
-  transition: 'none',
+  'animation-name': 'none',
+  'transition-property': 'none',
+  'transition-duration': '0s',
 };
 
 /** Longhand inline !important properties verified directly on the host before trusting user actions. */
@@ -483,6 +485,9 @@ const VERIFIED_HOST_PROPERTIES: ReadonlyArray<readonly [string, string]> = [
   ['contain', 'none'],
   ['content-visibility', 'visible'],
   ['zoom', '1'],
+  ['animation-name', 'none'],
+  ['transition-property', 'none'],
+  ['transition-duration', '0s'],
 ];
 
 function hasOtherTopLayerElement(root: Document | ShadowRoot, host: HTMLElement): boolean {
@@ -595,6 +600,8 @@ export class ShadowOverlayHost {
     const host = this.hostEl;
     if (!host || host.parentElement !== document.documentElement) return false;
     if (typeof host.showPopover === 'function' && !host.matches(':popover-open')) return false;
+    // Reject active CSS transitions/animations, which outrank !important inline styles in the CSS cascade
+    if (typeof host.getAnimations === 'function' && host.getAnimations().length > 0) return false;
     for (const [name, value] of VERIFIED_HOST_PROPERTIES) {
       if (
         host.style.getPropertyValue(name) !== value ||
@@ -602,6 +609,28 @@ export class ShadowOverlayHost {
       ) {
         return false;
       }
+    }
+    const cs = window.getComputedStyle(host);
+    if (
+      cs.position !== 'fixed' ||
+      cs.top !== '0px' ||
+      cs.left !== '0px' ||
+      cs.width !== '0px' ||
+      cs.height !== '0px' ||
+      cs.marginTop !== '0px' ||
+      cs.marginRight !== '0px' ||
+      cs.marginBottom !== '0px' ||
+      cs.marginLeft !== '0px' ||
+      cs.overflowX !== 'visible' ||
+      cs.overflowY !== 'visible' ||
+      cs.pointerEvents !== 'auto' ||
+      cs.zIndex !== '2147483647'
+    ) {
+      return false;
+    }
+    for (const prop of ['backdrop-filter', '-webkit-backdrop-filter', 'perspective', 'contain']) {
+      const val = cs.getPropertyValue(prop).trim().toLowerCase();
+      if (val && val !== 'none') return false;
     }
     if (!isElementUnaltered(host) || !isElementUnaltered(document.documentElement)) return false;
     return !pageUsesTopLayer(host);

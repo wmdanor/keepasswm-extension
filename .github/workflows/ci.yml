@@ -120,32 +120,50 @@ jobs:
           errors = []
           paths = sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml")))
           for path in paths:
-              text = open(path, encoding="utf-8").read()
-              lines = text.splitlines()
-              for lineno, line in enumerate(lines, 1):
+              raw_lines = open(path, encoding="utf-8").read().splitlines()
+              # Strip YAML comments for structural checks while keeping line numbers for uses:
+              clean_lines = [re.sub(r"(?<!\S)#.*$", "", ln) for ln in raw_lines]
+              clean_text = "\n".join(clean_lines)
+              for lineno, line in enumerate(raw_lines, 1):
                   m = re.match(r"^\s*-?\s*uses:\s*([^\s#]+)", line)
                   if m:
                       ref = m.group(1)
                       if not ref.startswith(("./", "docker://")) and not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
                           errors.append(f"{path}:{lineno}: action not pinned to 40-char SHA: {ref}")
               has_pr = bool(
-                  re.search(r"(?m)^\s{2}pull_request\s*:", text)
-                  or re.search(r"(?m)^on:\s*(?:pull_request\b|\[[^\]]*\bpull_request\b)", text)
+                  re.search(r"(?m)^\s{2}(?:-\s*)?pull_request\s*(?::|$)", clean_text)
+                  or re.search(r"(?m)^on:\s*(?:pull_request\b|\[[^\]]*\bpull_request\b)", clean_text)
               )
               if has_pr:
-                  if re.search(r"(?m)^\s*permissions\s*:\s*write-all\b", text) or re.search(
-                      r"(?m)^\s*(?:contents|statuses|pull-requests|id-token)\s*:\s*write\b", text
+                  if not re.search(r"(?m)^\s*permissions\s*:", clean_text):
+                      errors.append(f"{path}: pull_request workflow must declare explicit permissions")
+                  if re.search(r"(?m)^\s*permissions\s*:\s*write-all\b", clean_text) or re.search(
+                      r"(?m)^\s*[a-z-]+\s*:\s*write\b", clean_text
                   ):
-                      errors.append(f"{path}: pull_request workflow must not request elevated write permissions")
+                      errors.append(f"{path}: pull_request workflow must not request any write permission")
               has_prt = bool(
-                  re.search(r"(?m)^\s{2}pull_request_target\s*:", text)
-                  or re.search(r"(?m)^on:\s*(?:pull_request_target\b|\[[^\]]*\bpull_request_target\b)", text)
+                  re.search(r"(?m)^\s{2}(?:-\s*)?pull_request_target\s*(?::|$)", clean_text)
+                  or re.search(r"(?m)^on:\s*(?:pull_request_target\b|\[[^\]]*\bpull_request_target\b)", clean_text)
               )
-              if has_prt and "actions/checkout@" in text:
-                  if "persist-credentials: false" not in text:
-                      errors.append(f"{path}: pull_request_target checkout must set persist-credentials: false")
-                  if not re.search(r"(?m)^\s*ref:\s*main\b", text):
-                      errors.append(f"{path}: pull_request_target checkout must explicitly pin ref: main")
+              if has_prt:
+                  # Inspect each actions/checkout@ step block individually
+                  for idx, ln in enumerate(clean_lines):
+                      m = re.match(r"^(\s*)(?:-\s*)?uses:\s*actions/checkout@", ln)
+                      if not m:
+                          continue
+                      step_indent = len(m.group(1))
+                      block = [ln]
+                      for next_ln in clean_lines[idx + 1 :]:
+                          if next_ln.strip() and len(next_ln) - len(next_ln.lstrip()) <= step_indent and re.match(r"^\s*-\s+", next_ln):
+                              break
+                          if next_ln.strip() and len(next_ln) - len(next_ln.lstrip()) < step_indent:
+                              break
+                          block.append(next_ln)
+                      block_text = "\n".join(block)
+                      if not re.search(r"(?m)^\s*persist-credentials\s*:\s*false\b", block_text):
+                          errors.append(f"{path}:{idx + 1}: pull_request_target checkout step must set persist-credentials: false")
+                      if not re.search(r"(?m)^\s*ref\s*:\s*main\b", block_text):
+                          errors.append(f"{path}:{idx + 1}: pull_request_target checkout step must explicitly pin ref: main")
           if errors:
               print("\n".join(errors), file=sys.stderr)
               sys.exit(1)

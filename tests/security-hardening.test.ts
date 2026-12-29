@@ -485,4 +485,218 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       host.remove();
     }
   });
+
+  it('rejects active CSS animations/transitions and computed host style overrides (Round-2 #1)', () => {
+    const overlay = new ShadowOverlayHost();
+    overlay.ensureMounted('light');
+    const host = overlay.getHostElement()!;
+    expect(overlay.isPresentedToUser()).toBe(true);
+
+    // Active CSS transition/animation returned by host.getAnimations() must fail closed
+    const origGetAnimations = host.getAnimations;
+    Object.defineProperty(host, 'getAnimations', {
+      configurable: true,
+      value: () => [{} as Animation],
+    });
+    expect(overlay.isPresentedToUser()).toBe(false);
+    Object.defineProperty(host, 'getAnimations', {
+      configurable: true,
+      value: origGetAnimations ?? (() => []),
+    });
+    expect(overlay.isPresentedToUser()).toBe(true);
+
+    // Inline transition/animation property tampering must be rejected
+    for (const [prop, val] of [
+      ['animation-name', 'slide-away'],
+      ['transition-property', 'left'],
+      ['transition-duration', '10s'],
+    ] as const) {
+      host.style.setProperty(prop, val, 'important');
+      expect(overlay.isPresentedToUser(), `host ${prop}: ${val}`).toBe(false);
+      overlay.ensureMounted('light');
+      expect(overlay.isPresentedToUser()).toBe(true);
+    }
+
+    // Computed style divergence (e.g. mid-transition computed values despite intact inline !important)
+    const origGetComputedStyle = window.getComputedStyle.bind(window);
+    const computedTamperCases: Array<[string, Partial<CSSStyleDeclaration> & Record<string, string>]> = [
+      ['left', { left: '9999px' }],
+      ['overflowX', { overflowX: 'hidden' }],
+      ['backdrop-filter', { 'backdrop-filter': 'blur(24px)' }],
+      ['-webkit-backdrop-filter', { '-webkit-backdrop-filter': 'blur(24px)' }],
+      ['contain', { contain: 'paint' }],
+    ];
+    for (const [label, overrides] of computedTamperCases) {
+      const spy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+        const real = origGetComputedStyle(el, pseudo);
+        if (el !== host) return real;
+        return new Proxy(real, {
+          get(target, prop, receiver) {
+            if (typeof prop === 'string' && prop in overrides) {
+              return overrides[prop];
+            }
+            if (prop === 'getPropertyValue') {
+              return (name: string) =>
+                name in overrides ? overrides[name]! : target.getPropertyValue(name);
+            }
+            const val = Reflect.get(target, prop, receiver);
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      });
+      try {
+        expect(overlay.isPresentedToUser(), `computed ${label}`).toBe(false);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    host.remove();
+  });
+
+  it('rejects ancestor stacking-context covers, outset box-shadow, outline, and positioned pseudo-element covers (Round-2 #2)', () => {
+    const inputWrap = document.createElement('div');
+    inputWrap.style.position = 'relative';
+    inputWrap.style.zIndex = '0';
+    const input = document.createElement('input');
+    input.type = 'password';
+    inputWrap.appendChild(input);
+    document.body.appendChild(inputWrap);
+    mockRect(input, 220, 34, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+      // 1. Static child inside a preceding fixed z-index:9999 ancestor stacking context
+      const highCtx = document.createElement('div');
+      highCtx.style.position = 'fixed';
+      highCtx.style.zIndex = '9999';
+      highCtx.style.pointerEvents = 'none';
+      const staticChild = document.createElement('div');
+      staticChild.style.pointerEvents = 'none';
+      staticChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      highCtx.appendChild(staticChild);
+      document.body.insertBefore(highCtx, inputWrap);
+      mockRect(staticChild, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+
+      // 2. Child with z-index:-1 inside fixed z-index:9999 ancestor still paints above inputWrap (z-index:0)
+      staticChild.style.position = 'relative';
+      staticChild.style.zIndex = '-1';
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      highCtx.remove();
+
+      // 3. Preceding position:absolute (z-index:auto) ancestor lifting static cover over static input
+      inputWrap.style.position = '';
+      inputWrap.style.zIndex = '';
+      const absCtx = document.createElement('div');
+      absCtx.style.position = 'absolute';
+      const liftedChild = document.createElement('div');
+      liftedChild.style.pointerEvents = 'none';
+      liftedChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      absCtx.appendChild(liftedChild);
+      document.body.insertBefore(absCtx, inputWrap);
+      mockRect(liftedChild, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      absCtx.remove();
+
+      // 4. Outset box-shadow on a 1x1 off-center element reaching input center (210, 117)
+      const shadowCover = document.createElement('div');
+      shadowCover.style.position = 'fixed';
+      shadowCover.style.pointerEvents = 'none';
+      shadowCover.style.boxShadow = '0px 0px 0px 500px rgb(255, 255, 255)';
+      document.body.appendChild(shadowCover);
+      mockRect(shadowCover, 1, 1, 10, 10);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+
+      // Transparent outset box-shadow must NOT false-positive
+      shadowCover.style.boxShadow = '0px 0px 0px 500px rgba(255, 255, 255, 0)';
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+      shadowCover.remove();
+
+      // 5. Opaque outline on a 1x1 off-center element covering input center
+      const outlineCover = document.createElement('div');
+      outlineCover.style.position = 'fixed';
+      outlineCover.style.pointerEvents = 'none';
+      outlineCover.style.outlineStyle = 'solid';
+      outlineCover.style.outlineWidth = '500px';
+      outlineCover.style.outlineColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(outlineCover);
+      mockRect(outlineCover, 1, 1, 10, 10);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      outlineCover.remove();
+
+      // 6. 0x0 element with fixed opaque ::after pseudo-element covering viewport
+      const pseudoHost = document.createElement('div');
+      pseudoHost.style.position = 'fixed';
+      pseudoHost.style.pointerEvents = 'none';
+      document.body.appendChild(pseudoHost);
+      mockRect(pseudoHost, 0, 0, 0, 0);
+      const origGcs = window.getComputedStyle.bind(window);
+      const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+        if (el === pseudoHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'fixed',
+            top: '0px',
+            left: '0px',
+            width: '1000px',
+            height: '1000px',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        return origGcs(el, pseudo);
+      });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        gcsSpy.mockRestore();
+        pseudoHost.remove();
+      }
+    } finally {
+      efpSpy.mockRestore();
+    }
+  });
+
+  it('rejects opaque <label for="..."> covers while still allowing transparent covering labels (Round-2 #3)', () => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.id = 'pw-field';
+    const label = document.createElement('label');
+    label.htmlFor = 'pw-field';
+    label.textContent = 'Password';
+    document.body.appendChild(input);
+    document.body.appendChild(label);
+    mockRect(input, 220, 34, 100, 100);
+    mockRect(label, 220, 34, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(label);
+    try {
+      // Transparent covering label (e.g. floating label) remains allowed
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+      // Opaque pointer-events:auto covering label MUST be rejected
+      label.style.backgroundColor = 'rgb(255, 255, 255)';
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+
+      // Opaque pointer-events:none covering label MUST also be rejected
+      label.style.pointerEvents = 'none';
+      efpSpy.mockReturnValue(input);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+
+      // Removing opacity/background restores accessibility
+      label.style.backgroundColor = 'transparent';
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+    } finally {
+      efpSpy.mockRestore();
+    }
+  });
 });
+
