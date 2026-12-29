@@ -2374,6 +2374,101 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       mockRect(clippedOpaqueChild, 280, 200, 50, -200);
       expect(isInputAccessibleAtPoint(input)).toBe(false);
       clippedBlurParent.remove();
+
+      // 13a. Round-13: will-change: scroll-position & container-type: inline-size MUST NOT create false stacking contexts
+      const wcWrap = document.createElement('div');
+      wcWrap.style.setProperty('will-change', 'scroll-position');
+      const wcCover = document.createElement('div');
+      wcCover.style.position = 'fixed';
+      wcCover.style.pointerEvents = 'none';
+      wcCover.style.zIndex = '9999';
+      wcCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      wcWrap.appendChild(wcCover);
+      document.body.insertBefore(wcWrap, input);
+      mockRect(wcWrap, 0, 0, 0, 0);
+      mockRect(wcCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      wcWrap.remove();
+
+      const ctWrap = document.createElement('div');
+      ctWrap.style.setProperty('container-type', 'inline-size');
+      const ctCover = document.createElement('div');
+      ctCover.style.position = 'fixed';
+      ctCover.style.pointerEvents = 'none';
+      ctCover.style.zIndex = '9999';
+      ctCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      ctWrap.appendChild(ctCover);
+      document.body.insertBefore(ctWrap, input);
+      mockRect(ctWrap, 0, 0, 0, 0);
+      mockRect(ctCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      ctWrap.remove();
+
+      // 14a. Round-13: off-screen pointer-events:auto text-shadow cover with color:transparent MUST block
+      const textShadowCover = document.createElement('div');
+      textShadowCover.style.position = 'fixed';
+      textShadowCover.style.zIndex = '9999';
+      textShadowCover.style.color = 'transparent';
+      textShadowCover.style.textShadow = '400px 0px 0px rgb(255, 255, 255)';
+      textShadowCover.textContent = '████████';
+      document.body.appendChild(textShadowCover);
+      mockRect(textShadowCover, 220, 60, 90, -250);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      textShadowCover.remove();
+
+      // 14b. Round-13: color:transparent + -webkit-text-fill-color / -webkit-text-stroke cover MUST block
+      const webkitFillCover = document.createElement('div');
+      webkitFillCover.style.position = 'fixed';
+      webkitFillCover.style.pointerEvents = 'none';
+      webkitFillCover.style.zIndex = '9999';
+      webkitFillCover.style.color = 'transparent';
+      webkitFillCover.style.setProperty('-webkit-text-fill-color', 'rgb(255, 255, 255)');
+      webkitFillCover.textContent = '████████';
+      document.body.appendChild(webkitFillCover);
+      mockRect(webkitFillCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      webkitFillCover.remove();
+
+      // 15. Round-13: Shadow DOM <slot> projecting light-DOM child through 0x0 filtered wrapper MUST block
+      const slotHost = document.createElement('div');
+      const slotShadow = slotHost.attachShadow({ mode: 'open' });
+      const slotFilterWrap = document.createElement('div');
+      slotFilterWrap.style.position = 'fixed';
+      slotFilterWrap.style.zIndex = '9999';
+      slotFilterWrap.style.filter = 'drop-shadow(350px 0px 0px rgb(255, 255, 255))';
+      const slotEl = document.createElement('slot');
+      slotFilterWrap.appendChild(slotEl);
+      slotShadow.appendChild(slotFilterWrap);
+      const slottedLightChild = document.createElement('div');
+      slottedLightChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      slotHost.appendChild(slottedLightChild);
+      document.body.appendChild(slotHost);
+      mockRect(slotHost, 0, 0, 0, 0);
+      mockRect(slotFilterWrap, 0, 0, 0, 0);
+      mockRect(slotEl, 0, 0, 0, 0);
+      mockRect(slottedLightChild, 220, 80, 80, -250);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      slotHost.remove();
+
+      // 16. Round-13: inward ancestor outline (outline-offset < 0) paints over normal-flow input
+      const outlineAnc = document.createElement('div');
+      outlineAnc.style.outlineStyle = 'solid';
+      outlineAnc.style.outlineWidth = '60px';
+      outlineAnc.style.outlineOffset = '-60px';
+      outlineAnc.style.outlineColor = 'rgb(255, 255, 255)';
+      const normalFlowInput = document.createElement('input');
+      normalFlowInput.type = 'password';
+      outlineAnc.appendChild(normalFlowInput);
+      document.body.appendChild(outlineAnc);
+      mockRect(outlineAnc, 220, 34, 100, 100);
+      mockRect(normalFlowInput, 220, 34, 100, 100);
+      efpSpy.mockReturnValue(normalFlowInput);
+      expect(isInputAccessibleAtPoint(normalFlowInput)).toBe(false);
+      // Normal non-negative ancestor focus ring still allows access
+      outlineAnc.style.outlineWidth = '2px';
+      outlineAnc.style.outlineOffset = '2px';
+      expect(isInputAccessibleAtPoint(normalFlowInput)).toBe(true);
+      outlineAnc.remove();
     } finally {
       efpSpy.mockRestore();
       input.remove();
