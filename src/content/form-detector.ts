@@ -45,6 +45,16 @@ const ANTI_USERNAME_HINTS =
 
 const MIN_EFFECTIVE_OPACITY = 0.85;
 
+function safeShadowRoot(el: Element): ShadowRoot | null {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot');
+    const shadow = desc?.get ? desc.get.call(el) : el.shadowRoot;
+    return shadow instanceof ShadowRoot ? shadow : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The shadow root of an element, including a closed one, which only extensions can open. */
 function shadowRootOf(el: Element): ShadowRoot | null {
   const firefoxShadow = (el as Element & { openOrClosedShadowRoot?: unknown })
@@ -63,7 +73,7 @@ function shadowRootOf(el: Element): ShadowRoot | null {
       // Ignore elements ineligible for shadow roots
     }
   }
-  return el.shadowRoot instanceof ShadowRoot ? el.shadowRoot : null;
+  return safeShadowRoot(el);
 }
 
 export function* shadowRootsUnder(
@@ -80,13 +90,120 @@ export function* shadowRootsUnder(
   }
 }
 
+function safeAssignedSlot(el: Element): HTMLSlotElement | null {
+  try {
+    const desc =
+      Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot') ??
+      Object.getOwnPropertyDescriptor(Node.prototype, 'assignedSlot');
+    const slot = desc?.get ? desc.get.call(el) : el.assignedSlot;
+    return typeof HTMLSlotElement === 'function' && slot instanceof HTMLSlotElement ? slot : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeParentElement(el: Element): Element | null {
+  try {
+    const desc =
+      Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement') ??
+      Object.getOwnPropertyDescriptor(Element.prototype, 'parentElement');
+    const parent = desc?.get ? desc.get.call(el) : el.parentElement;
+    return parent instanceof Element ? parent : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeGetRootNode(node: Node): Node {
+  return typeof node.getRootNode === 'function'
+    ? node.getRootNode()
+    : Node.prototype.getRootNode.call(node);
+}
+
+function safeContains(parent: Node, child: Node): boolean {
+  return typeof parent.contains === 'function'
+    ? parent.contains(child)
+    : Node.prototype.contains.call(parent, child);
+}
+
+function safeCompareDocumentPosition(a: Node, b: Node): number {
+  return typeof a.compareDocumentPosition === 'function'
+    ? a.compareDocumentPosition(b)
+    : Node.prototype.compareDocumentPosition.call(a, b);
+}
+
+function safeGetAttribute(el: Element, name: string): string | null {
+  return typeof el.getAttribute === 'function'
+    ? el.getAttribute(name)
+    : Element.prototype.getAttribute.call(el, name);
+}
+
+function safeTagName(el: Element): string {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName');
+    const val = desc?.get ? desc.get.call(el) : el.tagName;
+    return typeof val === 'string' ? val : '';
+  } catch {
+    return '';
+  }
+}
+
+function safeOwnerDocument(node: Node): Document {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(Node.prototype, 'ownerDocument');
+    const doc = desc?.get ? desc.get.call(node) : node.ownerDocument;
+    return doc instanceof Document ? doc : document;
+  } catch {
+    return document;
+  }
+}
+
+function safeChildNodes(node: Node): NodeListOf<ChildNode> {
+  const desc = Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes');
+  return (desc?.get ? desc.get.call(node) : node.childNodes) as NodeListOf<ChildNode>;
+}
+
+function safeChildren(el: Element): HTMLCollection {
+  const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'children');
+  return (desc?.get ? desc.get.call(el) : el.children) as HTMLCollection;
+}
+
+function safeBoundingClientRect(el: Element): DOMRect {
+  return typeof el.getBoundingClientRect === 'function'
+    ? el.getBoundingClientRect()
+    : Element.prototype.getBoundingClientRect.call(el);
+}
+
+function safeQuerySelectorAll(el: Element, selector: string): NodeListOf<Element> {
+  return typeof el.querySelectorAll === 'function'
+    ? el.querySelectorAll(selector)
+    : Element.prototype.querySelectorAll.call(el, selector);
+}
+
+function safeIsConnected(node: Node): boolean {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
+    return Boolean(desc?.get ? desc.get.call(node) : node.isConnected);
+  } catch {
+    return false;
+  }
+}
+
+function combineAlpha(existing: number, added: number): number {
+  const clamped = Math.max(0, Math.min(1, added));
+  if (clamped <= 0) return existing;
+  if (clamped >= 1 || existing >= 1) return 1;
+  return 1 - (1 - existing) * (1 - clamped);
+}
+
 /**
  * Returns the parent element of `el` in the CSS flat tree, traversing open and closed Shadow DOM
- * `<slot>` assignments as well as shadow root hosts.
+ * `<slot>` assignments as well as shadow root hosts, immune to HTMLFormElement named-property clobbering.
  */
 function flatParentElement(el: Element): Element | null {
-  if (el.assignedSlot) return el.assignedSlot;
-  const parent = el.parentElement;
+  const assigned = safeAssignedSlot(el);
+  if (assigned) return assigned;
+  const parent = safeParentElement(el);
   if (parent) {
     const parentShadow = shadowRootOf(parent);
     if (parentShadow) {
@@ -98,7 +215,7 @@ function flatParentElement(el: Element): Element | null {
     }
     return parent;
   }
-  const root = el.getRootNode();
+  const root = safeGetRootNode(el);
   return root instanceof ShadowRoot ? root.host : null;
 }
 
@@ -110,29 +227,29 @@ function hasOpaqueBorderImage(style: CSSStyleDeclaration): boolean {
 function isSafeElementFilter(rawFilter: string): boolean {
   const trimmed = rawFilter.trim().toLowerCase();
   if (!trimmed || trimmed === 'none') return true;
-  // Strict allowlist: only drop-shadow(...) is permitted on an input or its flat-tree ancestors;
-  // color/luminance/opacity/blur/SVG filters (e.g. invert(0.5), contrast(0), brightness(0),
-  // opacity(0), blur(), url()) are rejected.
-  return /^(?:\s*drop-shadow\((?:[^()]+|\([^()]*\))*\))+\s*$/.test(trimmed);
+  // Strict linear-time allowlist (no nested quantifiers / ReDoS): only drop-shadow(...) is
+  // permitted on an input or its flat-tree ancestors; luminance/color/opacity/blur/SVG filters
+  // (e.g. invert(0.5), contrast(0), brightness(0), opacity(0), blur(), url()) are rejected.
+  return /^(?:\s*drop-shadow\([^()]*(?:\([^()]*\)[^()]*)*\))+\s*$/.test(trimmed);
 }
 
-function isTransparentColor(color: string): boolean {
+export function getColorAlpha(color: string): number {
   const normalized = color.trim().toLowerCase();
-  if (!normalized || normalized === 'transparent') return true;
-  // Matches rgba(r, g, b, a), rgb(r g b / a), hsla(..., a), hsl(... / a)
+  if (!normalized || normalized === 'transparent' || normalized === 'none') return 0;
+  // Matches rgba(r, g, b, a), rgb(r g b / a), hsla(..., a), hsl(... / a), color(... / a)
   const slashMatch = normalized.match(/\/\s*([0-9.]+)(%?)\s*\)$/);
   if (slashMatch) {
     const val = Number.parseFloat(slashMatch[1]!);
     const alpha = slashMatch[2] === '%' ? val / 100 : val;
-    return Number.isFinite(alpha) && alpha <= 0.05;
+    return Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
   }
   const commaMatch = normalized.match(/^(?:rgba|hsla)\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)(%?)\s*\)$/);
   if (commaMatch) {
     const val = Number.parseFloat(commaMatch[1]!);
     const alpha = commaMatch[2] === '%' ? val / 100 : val;
-    return Number.isFinite(alpha) && alpha <= 0.05;
+    return Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
   }
-  return false;
+  return 1;
 }
 
 function hasBackdropFilter(style: CSSStyleDeclaration): boolean {
@@ -151,12 +268,12 @@ function hasMaskProperty(style: CSSStyleDeclaration): boolean {
   return false;
 }
 
-function hasOpaqueBorderAtPoint(
+function getBorderAlphaAtPoint(
   style: CSSStyleDeclaration,
   rect: DOMRect,
   cx: number,
   cy: number,
-): boolean {
+): number {
   const sides: Array<{
     width: string;
     style: string;
@@ -188,6 +305,7 @@ function hasOpaqueBorderAtPoint(
       hits: (w) => cx > rect.right - w,
     },
   ];
+  let maxAlpha = 0;
   for (const side of sides) {
     const w = Number.parseFloat(side.width);
     if (
@@ -196,26 +314,26 @@ function hasOpaqueBorderAtPoint(
       side.style &&
       side.style !== 'none' &&
       side.style !== 'hidden' &&
-      !isTransparentColor(side.color) &&
       side.hits(w)
     ) {
-      return true;
+      maxAlpha = Math.max(maxAlpha, getColorAlpha(side.color || ''));
     }
   }
-  return false;
+  return maxAlpha;
 }
 
-function hasOpaqueOutlineAtPoint(
+function getOutlineAlphaAtPoint(
   style: CSSStyleDeclaration,
   rect: DOMRect,
   cx: number,
   cy: number,
-): boolean {
+): number {
   const outlineStyle = (style.outlineStyle || '').trim().toLowerCase();
-  if (!outlineStyle || outlineStyle === 'none' || outlineStyle === 'hidden') return false;
-  if (isTransparentColor(style.outlineColor || '')) return false;
+  if (!outlineStyle || outlineStyle === 'none' || outlineStyle === 'hidden') return 0;
+  const alpha = getColorAlpha(style.outlineColor || '');
+  if (alpha <= 0) return 0;
   const width = Number.parseFloat(style.outlineWidth || '0');
-  if (!Number.isFinite(width) || width <= 0) return false;
+  if (!Number.isFinite(width) || width <= 0) return 0;
   const parsedOffset = Number.parseFloat(style.outlineOffset || '0');
   const offset = Number.isFinite(parsedOffset) ? parsedOffset : 0;
   const midX = (rect.left + rect.right) / 2;
@@ -229,9 +347,9 @@ function hasOpaqueOutlineAtPoint(
   const outerTop = innerTop - width;
   const outerBottom = innerBottom + width;
   const inOuter = cx >= outerLeft && cx <= outerRight && cy >= outerTop && cy <= outerBottom;
-  if (!inOuter) return false;
+  if (!inOuter) return 0;
   const inInner = cx > innerLeft && cx < innerRight && cy > innerTop && cy < innerBottom;
-  return !inInner;
+  return inInner ? 0 : alpha;
 }
 
 function splitCssLayers(raw: string): string[] {
@@ -251,33 +369,41 @@ function splitCssLayers(raw: string): string[] {
   return layers;
 }
 
-function hasOpaqueInsetBoxShadow(rawShadow: string): boolean {
+function extractCssLayerAlpha(layer: string): number {
+  if (/\btransparent\b/.test(layer)) return 0;
+  const colorMatch = layer.match(/(?:rgba?|hsla?|color)\([^)]+\)/);
+  if (colorMatch) return getColorAlpha(colorMatch[0]);
+  return 1;
+}
+
+function getInsetBoxShadowAlpha(rawShadow: string): number {
   const raw = rawShadow.trim().toLowerCase();
-  if (!raw || raw === 'none') return false;
+  if (!raw || raw === 'none') return 0;
+  let remaining = 1;
   for (const layer of splitCssLayers(raw)) {
     if (!layer || !/\binset\b/.test(layer)) continue;
-    const colorMatch = layer.match(/(?:rgba?|hsla?)\([^)]+\)/);
-    if (colorMatch && isTransparentColor(colorMatch[0])) continue;
-    if (/\btransparent\b/.test(layer)) continue;
-    const withoutColor = layer.replace(/(?:rgba?|hsla?)\([^)]+\)/g, ' ');
+    const alpha = extractCssLayerAlpha(layer);
+    if (alpha <= 0) continue;
+    const withoutColor = layer.replace(/(?:rgba?|hsla?|color)\([^)]+\)/g, ' ');
     const pxValues = Array.from(withoutColor.matchAll(/(-?[0-9.]+)px\b/g)).map((m) =>
       Number.parseFloat(m[1]!),
     );
     if (pxValues.length === 0 || pxValues.some((v) => v !== 0)) {
-      return true;
+      remaining *= 1 - alpha;
+      if (remaining <= 0.001) return 1;
     }
   }
-  return false;
+  return 1 - remaining;
 }
 
-function hasOutsetBoxShadowAtPoint(
+function getOutsetBoxShadowAlphaAtPoint(
   style: CSSStyleDeclaration,
   rect: DOMRect,
   cx: number,
   cy: number,
-): boolean {
+): number {
   const raw = (style.boxShadow || '').trim().toLowerCase();
-  if (!raw || raw === 'none') return false;
+  if (!raw || raw === 'none') return 0;
 
   // CSS clips outset box-shadows outside the element's border box. Still fail closed for
   // tiny boxes (<= 8px) where a wide spread could visually cover the entire input around a
@@ -289,14 +415,14 @@ function hasOutsetBoxShadowAtPoint(
     cx < rect.right &&
     cy > rect.top &&
     cy < rect.bottom;
-  if (insideLargeBorderBox) return false;
+  if (insideLargeBorderBox) return 0;
 
+  let remaining = 1;
   for (const layer of splitCssLayers(raw)) {
     if (!layer || /\binset\b/.test(layer)) continue;
-    const colorMatch = layer.match(/(?:rgba?|hsla?)\([^)]+\)/);
-    if (colorMatch && isTransparentColor(colorMatch[0])) continue;
-    if (/\btransparent\b/.test(layer)) continue;
-    const withoutColor = layer.replace(/(?:rgba?|hsla?)\([^)]+\)/g, ' ');
+    const alpha = extractCssLayerAlpha(layer);
+    if (alpha <= 0) continue;
+    const withoutColor = layer.replace(/(?:rgba?|hsla?|color)\([^)]+\)/g, ' ');
     const pxMatches = Array.from(withoutColor.matchAll(/(-?[0-9.]+)px\b/g)).map((m) =>
       Number.parseFloat(m[1]!),
     );
@@ -312,15 +438,68 @@ function hasOutsetBoxShadowAtPoint(
       cy >= rect.top + oy - expand &&
       cy <= rect.bottom + oy + expand
     ) {
-      return true;
+      remaining *= 1 - alpha;
+      if (remaining <= 0.001) return 1;
     }
   }
-  return false;
+  return 1 - remaining;
 }
+
+function getDropShadowAlphaAtPoint(
+  style: CSSStyleDeclaration,
+  rect: DOMRect,
+  cx: number,
+  cy: number,
+): number {
+  const raw = (style.filter || '').trim().toLowerCase();
+  if (!raw || raw === 'none' || !raw.includes('drop-shadow(')) return 0;
+  if (rect.width <= 0 || rect.height <= 0) return 0;
+
+  let remaining = 1;
+  const matches = raw.matchAll(/drop-shadow\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g);
+  for (const match of matches) {
+    const body = match[1] ?? '';
+    const alpha = extractCssLayerAlpha(body);
+    if (alpha <= 0) continue;
+    const withoutColor = body.replace(/(?:rgba?|hsla?|color)\([^)]+\)/g, ' ');
+    const pxMatches = Array.from(withoutColor.matchAll(/(-?[0-9.]+)px\b/g)).map((m) =>
+      Number.parseFloat(m[1]!),
+    );
+    const ox = pxMatches[0] ?? 0;
+    const oy = pxMatches[1] ?? 0;
+    const blur = Math.max(0, pxMatches[2] ?? 0);
+    if (
+      cx >= rect.left + ox - blur &&
+      cx <= rect.right + ox + blur &&
+      cy >= rect.top + oy - blur &&
+      cy <= rect.bottom + oy + blur
+    ) {
+      remaining *= 1 - alpha;
+      if (remaining <= 0.001) return 1;
+    }
+  }
+  return 1 - remaining;
+}
+
+const SVG_PAINTABLE_TAGS = new Set([
+  'RECT',
+  'PATH',
+  'CIRCLE',
+  'ELLIPSE',
+  'POLYGON',
+  'POLYLINE',
+  'LINE',
+  'TEXT',
+  'TSPAN',
+  'IMAGE',
+  'USE',
+  'FOREIGNOBJECT',
+]);
 
 interface PseudoHit {
   pseudo: '::before' | '::after';
   style: CSSStyleDeclaration;
+  paintAlpha: number;
 }
 
 function createsTransformContainingBlock(cs: CSSStyleDeclaration): boolean {
@@ -354,14 +533,16 @@ function createsTransformContainingBlock(cs: CSSStyleDeclaration): boolean {
 }
 
 function findContainingRect(el: Element, hostRect: DOMRect, isFixed: boolean): DOMRect {
+  const visited = new Set<Element>();
   let cur: Element | null = el;
-  while (cur) {
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
     const cs = window.getComputedStyle(cur);
     if (
       (!isFixed && cs.position && cs.position !== 'static') ||
       createsTransformContainingBlock(cs)
     ) {
-      return cur === el ? hostRect : cur.getBoundingClientRect();
+      return cur === el ? hostRect : safeBoundingClientRect(cur);
     }
     cur = flatParentElement(cur);
   }
@@ -585,8 +766,9 @@ function getOpaquePseudosAtPoint(
     }
     const effectivePointerEvents = ps.pointerEvents || hostPointerEvents;
     if (requirePointerEventsNone && effectivePointerEvents !== 'none') continue;
-    const op = ps.opacity === '' ? 1 : Number(ps.opacity);
-    if (Number.isFinite(op) && (op <= 0 || (!allowLowOpacity && op <= 0.05))) continue;
+    const rawOp = ps.opacity === '' ? 1 : Number(ps.opacity);
+    const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
+    if (op <= 0 || (!allowLowOpacity && op <= 0.05)) continue;
 
     const pw = Number.parseFloat(ps.width || '');
     const ph = Number.parseFloat(ps.height || '');
@@ -680,36 +862,93 @@ function getOpaquePseudosAtPoint(
       cy >= pseudoRect.top &&
       cy <= pseudoRect.bottom;
 
-    const bgImage = (ps.backgroundImage || '').trim().toLowerCase();
-    const paintsInside =
-      insidePseudo &&
-      (!isTransparentColor(ps.backgroundColor || '') ||
-        (bgImage !== '' && bgImage !== 'none') ||
-        hasBackdropFilter(ps) ||
-        hasOpaqueInsetBoxShadow(ps.boxShadow || '') ||
-        hasOpaqueBorderAtPoint(ps, pseudoRect, cx, cy) ||
-        (content !== '""' && content !== "''"));
+    let paintAlpha = 0;
+    if (insidePseudo) {
+      paintAlpha = combineAlpha(paintAlpha, getColorAlpha(ps.backgroundColor || ''));
+      const bgImage = (ps.backgroundImage || '').trim().toLowerCase();
+      if (bgImage !== '' && bgImage !== 'none') paintAlpha = 1;
+      if (hasBackdropFilter(ps)) paintAlpha = 1;
+      paintAlpha = combineAlpha(paintAlpha, getInsetBoxShadowAlpha(ps.boxShadow || ''));
+      paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(ps, pseudoRect, cx, cy));
+      if (content !== '""' && content !== "''") {
+        paintAlpha = combineAlpha(paintAlpha, ps.color ? getColorAlpha(ps.color) : 1);
+      }
+    }
 
-    const paintsOutside =
-      hasOutsetBoxShadowAtPoint(ps, pseudoRect, cx, cy) ||
-      hasOpaqueOutlineAtPoint(ps, pseudoRect, cx, cy) ||
-      hasOpaqueBorderImageAtPoint(ps, pseudoRect, cx, cy);
+    paintAlpha = combineAlpha(paintAlpha, getOutsetBoxShadowAlphaAtPoint(ps, pseudoRect, cx, cy));
+    paintAlpha = combineAlpha(paintAlpha, getOutlineAlphaAtPoint(ps, pseudoRect, cx, cy));
+    if (hasOpaqueBorderImageAtPoint(ps, pseudoRect, cx, cy)) paintAlpha = 1;
+    paintAlpha = combineAlpha(paintAlpha, getDropShadowAlphaAtPoint(ps, pseudoRect, cx, cy));
 
-    if (paintsInside || paintsOutside) {
-      hits.push({ pseudo, style: ps });
+    if (paintAlpha > 0 && (allowLowOpacity || op * paintAlpha > 0.05)) {
+      hits.push({ pseudo, style: ps, paintAlpha });
     }
   }
   return hits;
 }
 
-function hasOpaqueOwnPaintAtPoint(
+function getSvgElementPaintAlpha(style: CSSStyleDeclaration, el: Element, tag: string): number {
+  if (tag === 'IMAGE' || tag === 'USE' || tag === 'FOREIGNOBJECT') {
+    return 1;
+  }
+
+  let alpha = 0;
+  const fillRaw = (style.getPropertyValue('fill') || safeGetAttribute(el, 'fill') || '')
+    .trim()
+    .toLowerCase();
+  const fillOpRaw = (
+    style.getPropertyValue('fill-opacity') ||
+    safeGetAttribute(el, 'fill-opacity') ||
+    '1'
+  ).trim();
+  const fillOpParsed = Number.parseFloat(fillOpRaw);
+  const fillOpacity = Number.isFinite(fillOpParsed) ? Math.max(0, Math.min(1, fillOpParsed)) : 1;
+
+  if (fillRaw === '') {
+    // SVG default fill is solid black for closed/text primitives (lines only paint stroke)
+    if (tag !== 'LINE') {
+      alpha = combineAlpha(alpha, fillOpacity);
+    }
+  } else if (fillRaw !== 'none' && fillRaw !== 'transparent') {
+    const fillBase = fillRaw.startsWith('url(') ? 1 : getColorAlpha(fillRaw);
+    alpha = combineAlpha(alpha, fillBase * fillOpacity);
+  }
+
+  const strokeRaw = (style.getPropertyValue('stroke') || safeGetAttribute(el, 'stroke') || '')
+    .trim()
+    .toLowerCase();
+  if (strokeRaw && strokeRaw !== 'none' && strokeRaw !== 'transparent') {
+    const strokeW = Number.parseFloat(
+      style.getPropertyValue('stroke-width') || safeGetAttribute(el, 'stroke-width') || '1',
+    );
+    if (!Number.isFinite(strokeW) || strokeW > 0) {
+      const strokeOpRaw = (
+        style.getPropertyValue('stroke-opacity') ||
+        safeGetAttribute(el, 'stroke-opacity') ||
+        '1'
+      ).trim();
+      const strokeOpParsed = Number.parseFloat(strokeOpRaw);
+      const strokeOpacity = Number.isFinite(strokeOpParsed)
+        ? Math.max(0, Math.min(1, strokeOpParsed))
+        : 1;
+      const strokeBase = strokeRaw.startsWith('url(') ? 1 : getColorAlpha(strokeRaw);
+      alpha = combineAlpha(alpha, strokeBase * strokeOpacity);
+    }
+  }
+
+  return alpha;
+}
+
+function getOwnPaintAlphaAtPoint(
   style: CSSStyleDeclaration,
   el: Element,
   rect: DOMRect,
   cx: number,
   cy: number,
   allowText = true,
-): boolean {
+): number {
+  let paintAlpha = 0;
+
   const insideBox =
     rect.width > 0 &&
     rect.height > 0 &&
@@ -719,32 +958,35 @@ function hasOpaqueOwnPaintAtPoint(
     cy <= rect.bottom;
 
   if (insideBox) {
-    if (!isTransparentColor(style.backgroundColor || '')) {
-      return true;
-    }
+    paintAlpha = combineAlpha(paintAlpha, getColorAlpha(style.backgroundColor || ''));
     const bgImage = (style.backgroundImage || '').trim().toLowerCase();
-    if (bgImage && bgImage !== 'none') return true;
-    if (hasBackdropFilter(style)) return true;
-    if (hasOpaqueInsetBoxShadow(style.boxShadow || '')) return true;
-    if (hasOpaqueBorderAtPoint(style, rect, cx, cy)) return true;
+    if (bgImage && bgImage !== 'none') paintAlpha = 1;
+    if (hasBackdropFilter(style)) paintAlpha = 1;
+    paintAlpha = combineAlpha(paintAlpha, getInsetBoxShadowAlpha(style.boxShadow || ''));
+    paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(style, rect, cx, cy));
 
-    const tag = el.tagName.toUpperCase();
+    const tag = safeTagName(el).toUpperCase();
     if (tag === 'IMG' || tag === 'SVG' || tag === 'CANVAS' || tag === 'IFRAME' || tag === 'VIDEO') {
-      return true;
+      paintAlpha = 1;
+    } else if (SVG_PAINTABLE_TAGS.has(tag)) {
+      paintAlpha = combineAlpha(paintAlpha, getSvgElementPaintAlpha(style, el, tag));
     }
-    if (allowText) {
-      for (const child of Array.from(el.childNodes)) {
+
+    if (allowText && paintAlpha < 1) {
+      for (const child of Array.from(safeChildNodes(el))) {
         if (child.nodeType === Node.TEXT_NODE && (child.textContent ?? '').trim().length > 0) {
-          return true;
+          paintAlpha = combineAlpha(paintAlpha, style.color ? getColorAlpha(style.color) : 1);
+          break;
         }
       }
     }
   }
 
-  if (hasOutsetBoxShadowAtPoint(style, rect, cx, cy)) return true;
-  if (hasOpaqueOutlineAtPoint(style, rect, cx, cy)) return true;
-  if (hasOpaqueBorderImageAtPoint(style, rect, cx, cy)) return true;
-  return false;
+  paintAlpha = combineAlpha(paintAlpha, getOutsetBoxShadowAlphaAtPoint(style, rect, cx, cy));
+  paintAlpha = combineAlpha(paintAlpha, getOutlineAlphaAtPoint(style, rect, cx, cy));
+  if (hasOpaqueBorderImageAtPoint(style, rect, cx, cy)) paintAlpha = 1;
+  paintAlpha = combineAlpha(paintAlpha, getDropShadowAlphaAtPoint(style, rect, cx, cy));
+  return paintAlpha;
 }
 
 function hasOpaquePaintAtPoint(
@@ -755,8 +997,10 @@ function hasOpaquePaintAtPoint(
   cy: number,
   allowText = true,
 ): boolean {
-  if (hasOpaqueOwnPaintAtPoint(style, el, rect, cx, cy, allowText)) return true;
-  if (getOpaquePseudosAtPoint(el, rect, cx, cy, false).length > 0) return true;
+  if (getOwnPaintAlphaAtPoint(style, el, rect, cx, cy, allowText) > 0.05) return true;
+  if (getOpaquePseudosAtPoint(el, rect, cx, cy, false).some((hit) => hit.paintAlpha > 0.05)) {
+    return true;
+  }
   return false;
 }
 
@@ -767,9 +1011,9 @@ function isTransparentCoveringLabel(
   cy: number,
 ): boolean {
   if (!(el instanceof HTMLLabelElement)) return false;
-  if (el.control !== input && !el.contains(input)) return false;
+  if (el.control !== input && !safeContains(el, input)) return false;
   const style = window.getComputedStyle(el);
-  const rect = el.getBoundingClientRect();
+  const rect = safeBoundingClientRect(el);
   return !hasOpaquePaintAtPoint(style, el, rect, cx, cy, false);
 }
 
@@ -781,8 +1025,10 @@ function isTransparentCoveringLabel(
  */
 function getEffectiveSubtreeOpacity(el: Element): number {
   let effectiveOpacity = 1;
+  const visited = new Set<Element>();
   let cur: Element | null = el;
-  while (cur) {
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
     const style = window.getComputedStyle(cur);
     if (style.display === 'none') {
       return 0;
@@ -805,8 +1051,10 @@ function getEffectiveSubtreeOpacity(el: Element): number {
 
 function flatAncestorChain(el: Element): Element[] {
   const chain: Element[] = [];
+  const visited = new Set<Element>();
   let cur: Element | null = el;
-  while (cur) {
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
     chain.push(cur);
     cur = flatParentElement(cur);
   }
@@ -830,8 +1078,8 @@ function isCoverFollowingInTree(target: Element, cover: Element): boolean {
   if (i >= cChain.length) return false;
   const tChild = tChain[i]!;
   const cChild = cChain[i]!;
-  if (tChild.getRootNode() === cChild.getRootNode()) {
-    return Boolean(tChild.compareDocumentPosition(cChild) & Node.DOCUMENT_POSITION_FOLLOWING);
+  if (safeGetRootNode(tChild) === safeGetRootNode(cChild)) {
+    return Boolean(safeCompareDocumentPosition(tChild, cChild) & Node.DOCUMENT_POSITION_FOLLOWING);
   }
   return true;
 }
@@ -841,7 +1089,7 @@ function establishesStackingContext(
   style: CSSStyleDeclaration,
   isPseudo = false,
 ): boolean {
-  if (!isPseudo && el === el.ownerDocument.documentElement) return true;
+  if (!isPseudo && el === safeOwnerDocument(el).documentElement) return true;
   const pos = style.position;
   if (pos === 'fixed' || pos === 'sticky') return true;
   const z = Number.parseInt(style.zIndex, 10);
@@ -901,8 +1149,10 @@ interface StackingNode {
 
 function stackingContextChain(el: Element, elStyle: CSSStyleDeclaration): StackingNode[] {
   const chain: StackingNode[] = [{ el, style: elStyle }];
+  const visited = new Set<Element>([el]);
   let cur: Element | null = flatParentElement(el);
-  while (cur) {
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
     const style = window.getComputedStyle(cur);
     if (establishesStackingContext(cur, style)) {
       chain.push({ el: cur, style });
@@ -925,7 +1175,7 @@ function hasActiveZIndex(el: Element, style: CSSStyleDeclaration): boolean {
 }
 
 function isSameElement(a: Element, b: Element | null | undefined): boolean {
-  return Boolean(b && (a === b || b.compareDocumentPosition(a) === 0));
+  return Boolean(b && (a === b || safeCompareDocumentPosition(b, a) === 0));
 }
 
 function liftToPositionedLayer(
@@ -935,8 +1185,10 @@ function liftToPositionedLayer(
 ): StackingNode {
   if (createsStackingLayer(node.el, node.style)) return node;
   let lifted = node;
+  const visited = new Set<Element>([node.el]);
   let cur: Element | null = flatParentElement(node.el);
-  while (cur && !isSameElement(cur, stopAt) && !isSameElement(cur, extraStopAt)) {
+  while (cur && !visited.has(cur) && !isSameElement(cur, stopAt) && !isSameElement(cur, extraStopAt)) {
+    visited.add(cur);
     const style = window.getComputedStyle(cur);
     if (createsStackingLayer(cur, style)) {
       lifted = { el: cur, style };
@@ -1022,6 +1274,34 @@ function paintsAboveInSharedContext(
   return compareLayerOrder(cNode, tNode, isCoverFollowingInTree(tNode.el, cNode.el), false);
 }
 
+/**
+ * Under CSS 2.1 Appendix E, an ancestor that does NOT establish a stacking context paints its own
+ * background/borders in steps 4-8 of its parent stacking context — AFTER step 3 (descendants with
+ * negative z-index). Thus a non-stacking-context ancestor with pointer-events: none obscures a
+ * target inside it whose layer in that shared stacking context has an active negative z-index.
+ */
+function ancestorObscuresNegativeZTarget(
+  targetChain: StackingNode[],
+  ancestor: Element,
+  ancestorStyle: CSSStyleDeclaration,
+): boolean {
+  if (targetChain.some((n) => isSameElement(n.el, ancestor))) {
+    return false;
+  }
+  const coverChain = stackingContextChain(ancestor, ancestorStyle);
+  let shared = 0;
+  const maxLen = Math.min(targetChain.length, coverChain.length);
+  while (shared + 1 < maxLen && isSameElement(targetChain[shared + 1]!.el, coverChain[shared + 1]!.el)) {
+    shared++;
+  }
+  if (shared + 1 >= targetChain.length) return false;
+  const targetNext = targetChain[shared + 1]!;
+  return (
+    hasActiveZIndex(targetNext.el, targetNext.style) &&
+    Number.parseInt(targetNext.style.zIndex, 10) < 0
+  );
+}
+
 function pseudoPaintsAboveTarget(
   targetChain: StackingNode[],
   host: Element,
@@ -1084,14 +1364,14 @@ function isOccludedByPointerEventsNoneCover(
   cy: number,
   ignoreHost?: HTMLElement | null,
 ): boolean {
-  const doc = target.ownerDocument;
+  const doc = safeOwnerDocument(target);
   const targetStyle = window.getComputedStyle(target);
   const targetChain = stackingContextChain(target, targetStyle);
 
   // Track all flat-tree ancestors across shadow boundaries and slots so enclosing containers are not treated as covers
   const ancestors = new Set<Element>();
   let anc: Element | null = target;
-  while (anc) {
+  while (anc && !ancestors.has(anc)) {
     ancestors.add(anc);
     anc = flatParentElement(anc);
   }
@@ -1100,7 +1380,7 @@ function isOccludedByPointerEventsNoneCover(
 
   const checkRoot = (searchRoot: Document | ShadowRoot): boolean => {
     for (const el of Array.from(searchRoot.querySelectorAll('*'))) {
-      if (el === target || el === ignoreHost || target.contains(el)) continue;
+      if (el === target || el === ignoreHost || safeContains(target, el)) continue;
 
       const style = window.getComputedStyle(el);
       if (
@@ -1110,20 +1390,23 @@ function isOccludedByPointerEventsNoneCover(
         continue;
       }
 
-      const isAncestor = ancestors.has(el) || el.contains(target);
-      const rect = el.getBoundingClientRect();
+      const isAncestor = ancestors.has(el) || safeContains(el, target);
+      const rect = safeBoundingClientRect(el);
       const subtreeOpacity = getEffectiveSubtreeOpacity(el);
       if (subtreeOpacity <= 0) continue;
 
       const elOwnVisible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
-      if (elOwnVisible && !isAncestor && style.pointerEvents === 'none') {
-        if (!isTransparentCoveringLabel(el, target, cx, cy)) {
-          if (hasOpaqueOwnPaintAtPoint(style, el, rect, cx, cy)) {
-            if (paintsAboveInSharedContext(targetChain, el, style)) {
-              if (subtreeOpacity > 0.05) return true;
-              remainingTransmittance *= 1 - subtreeOpacity;
-              if (remainingTransmittance < MIN_EFFECTIVE_OPACITY) return true;
-            }
+      if (elOwnVisible && style.pointerEvents === 'none') {
+        const ownBoxCanOcclude = isAncestor
+          ? ancestorObscuresNegativeZTarget(targetChain, el, style)
+          : paintsAboveInSharedContext(targetChain, el, style);
+        if (ownBoxCanOcclude && !isTransparentCoveringLabel(el, target, cx, cy)) {
+          const paintAlpha = getOwnPaintAlphaAtPoint(style, el, rect, cx, cy);
+          const effectiveAlpha = subtreeOpacity * paintAlpha;
+          if (effectiveAlpha > 0) {
+            if (effectiveAlpha > 0.05) return true;
+            remainingTransmittance *= 1 - effectiveAlpha;
+            if (remainingTransmittance < MIN_EFFECTIVE_OPACITY) return true;
           }
         }
       }
@@ -1134,11 +1417,12 @@ function isOccludedByPointerEventsNoneCover(
       if (pseudoHits.length > 0) {
         for (const hit of pseudoHits) {
           const psOp = hit.style.opacity === '' ? 1 : Number(hit.style.opacity);
-          const effectivePseudoOpacity = subtreeOpacity * (Number.isFinite(psOp) ? Math.max(0, Math.min(1, psOp)) : 1);
-          if (effectivePseudoOpacity <= 0) continue;
+          const clampedPsOp = Number.isFinite(psOp) ? Math.max(0, Math.min(1, psOp)) : 1;
+          const effectivePseudoAlpha = subtreeOpacity * clampedPsOp * hit.paintAlpha;
+          if (effectivePseudoAlpha <= 0) continue;
           if (pseudoPaintsAboveTarget(targetChain, el, style, hit.pseudo, hit.style, isAncestor)) {
-            if (effectivePseudoOpacity > 0.05) return true;
-            remainingTransmittance *= 1 - effectivePseudoOpacity;
+            if (effectivePseudoAlpha > 0.05) return true;
+            remainingTransmittance *= 1 - effectivePseudoAlpha;
             if (remainingTransmittance < MIN_EFFECTIVE_OPACITY) return true;
           }
         }
@@ -1148,7 +1432,7 @@ function isOccludedByPointerEventsNoneCover(
   };
 
   const visitedRoots = new Set<Document | ShadowRoot>();
-  const targetRoot = target.getRootNode();
+  const targetRoot = safeGetRootNode(target);
   const roots: Array<Document | ShadowRoot> = [];
   if (targetRoot instanceof ShadowRoot) {
     roots.push(targetRoot);
@@ -1204,10 +1488,10 @@ export function isElementUnaltered(el: HTMLElement): boolean {
 }
 
 export function isElementVisible(el: HTMLElement): boolean {
-  if (!el.isConnected || !el.checkVisibility({ visibilityProperty: true })) return false;
-  if (el.getAttribute('aria-hidden') === 'true') return false;
+  if (!safeIsConnected(el) || !el.checkVisibility({ visibilityProperty: true })) return false;
+  if (safeGetAttribute(el, 'aria-hidden') === 'true') return false;
 
-  const rect = el.getBoundingClientRect();
+  const rect = safeBoundingClientRect(el);
   if (rect.width < 20 || rect.height < 14) return false;
 
   // Reject fields shifted completely off the negative edge of the document (e.g. left: -9999px),
@@ -1221,10 +1505,12 @@ export function isElementVisible(el: HTMLElement): boolean {
 
   let effectiveOpacity = 1;
   let crossedFixed = false;
+  const visited = new Set<Element>();
   let cur: Element | null = el;
 
-  while (cur) {
-    if (cur.getAttribute('aria-hidden') === 'true') return false;
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    if (safeGetAttribute(cur, 'aria-hidden') === 'true') return false;
 
     const style = window.getComputedStyle(cur);
     if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
@@ -1277,7 +1563,7 @@ export function isElementVisible(el: HTMLElement): boolean {
         ) {
           return false;
         }
-        const aRect = cur.getBoundingClientRect();
+        const aRect = safeBoundingClientRect(cur);
         if (aRect.width > 0 || aRect.height > 0) {
           if (aRect.width < 20 || aRect.height < 14) {
             return false;
@@ -1314,7 +1600,7 @@ export function isInputAccessibleAtPoint(
 ): boolean {
   if (!isElementVisible(input)) return false;
 
-  const rect = input.getBoundingClientRect();
+  const rect = safeBoundingClientRect(input);
   const visLeft = Math.max(rect.left, 0);
   const visTop = Math.max(rect.top, 0);
   const visRight = Math.min(rect.right, window.innerWidth);
@@ -1335,12 +1621,14 @@ export function isInputAccessibleAtPoint(
     const findTopNonIgnored = (stack: Element[]): Element | null =>
       stack.find(
         (el) =>
-          !(ignoreHost && (el === ignoreHost || ignoreHost.contains(el))) &&
+          !(ignoreHost && (el === ignoreHost || safeContains(ignoreHost, el))) &&
           !(target === input && isTransparentCoveringLabel(el, input, cx, cy)),
       ) ?? null;
 
-    while (true) {
-      const root = target.getRootNode();
+    const visitedTargets = new Set<HTMLElement>();
+    while (!visitedTargets.has(target)) {
+      visitedTargets.add(target);
+      const root = safeGetRootNode(target);
       const queryRoot: Document | ShadowRoot = root instanceof ShadowRoot ? root : document;
       let hit: Element | null = null;
       let usedStack = false;
@@ -1359,7 +1647,7 @@ export function isInputAccessibleAtPoint(
 
       const isAllowedHit =
         hit === target ||
-        (hit !== null && target.contains(hit)) ||
+        (hit !== null && safeContains(target, hit)) ||
         (!usedStack &&
           target === input &&
           hit !== null &&
@@ -1389,9 +1677,9 @@ function getFieldTextSignals(input: HTMLInputElement): string {
     input.name,
     input.id,
     input.placeholder,
-    input.getAttribute('aria-label') ?? '',
-    input.getAttribute('autocomplete') ?? '',
-    input.getAttribute('data-testid') ?? '',
+    safeGetAttribute(input, 'aria-label') ?? '',
+    safeGetAttribute(input, 'autocomplete') ?? '',
+    safeGetAttribute(input, 'data-testid') ?? '',
   ];
 
   // Check associated <label>
@@ -1403,11 +1691,11 @@ function getFieldTextSignals(input: HTMLInputElement): string {
 }
 
 function isTotpInput(input: HTMLInputElement, signals: string): boolean {
-  const ac = (input.getAttribute('autocomplete') ?? '').toLowerCase();
+  const ac = (safeGetAttribute(input, 'autocomplete') ?? '').toLowerCase();
   if (ac.includes('one-time-code')) return true;
   if (input.type === 'password') return false;
 
-  const inputMode = (input.getAttribute('inputmode') ?? '').toLowerCase();
+  const inputMode = (safeGetAttribute(input, 'inputmode') ?? '').toLowerCase();
   const maxLen = input.maxLength;
   const looksLikeShortCode =
     (maxLen >= 4 && maxLen <= 8) || inputMode === 'numeric' || input.type === 'number';
@@ -1422,11 +1710,11 @@ function isUsernameCandidate(input: HTMLInputElement, signals: string, hasSiblin
   const type = (input.type || 'text').toLowerCase();
   if (EXCLUDED_INPUT_TYPES.has(type) || type === 'password') return false;
   if (input.readOnly || input.disabled) return false;
-  if (input.getAttribute('role') === 'searchbox' || input.getAttribute('role') === 'combobox') {
+  if (safeGetAttribute(input, 'role') === 'searchbox' || safeGetAttribute(input, 'role') === 'combobox') {
     return false;
   }
 
-  const ac = (input.getAttribute('autocomplete') ?? '').toLowerCase();
+  const ac = (safeGetAttribute(input, 'autocomplete') ?? '').toLowerCase();
   if (ac.includes('username') || ac.includes('email')) return true;
   if (ac.startsWith('cc-') || ac === 'one-time-code') return false;
 
@@ -1461,7 +1749,7 @@ function collectVisibleInputs(
     const shadow = node instanceof Element ? shadowRootOf(node) : null;
     if (shadow) stack.push(shadow);
 
-    const children = node.children;
+    const children = node instanceof Element ? safeChildren(node) : node.children;
     for (let i = children.length - 1; i >= 0; i--) {
       const child = children[i];
       if (child) stack.push(child);
@@ -1475,11 +1763,14 @@ function findLogicalContainer(input: HTMLInputElement): HTMLElement {
   if (input.form) return input.form;
 
   // Walk up a few ancestors looking for a modal/card/section container in SPAs without <form>
-  let cur: HTMLElement | null = input.parentElement;
+  const parent = safeParentElement(input);
+  let cur: HTMLElement | null = parent instanceof HTMLElement ? parent : null;
   let best: HTMLElement = document.body || document.documentElement;
-  for (let depth = 0; depth < 6 && cur && cur !== document.body; depth++) {
-    const role = cur.getAttribute('role');
-    const tag = cur.tagName.toLowerCase();
+  const visited = new Set<HTMLElement>();
+  for (let depth = 0; depth < 6 && cur && cur !== document.body && !visited.has(cur); depth++) {
+    visited.add(cur);
+    const role = safeGetAttribute(cur, 'role');
+    const tag = safeTagName(cur).toLowerCase();
     if (
       role === 'dialog' ||
       role === 'form' ||
@@ -1489,11 +1780,12 @@ function findLogicalContainer(input: HTMLInputElement): HTMLElement {
     ) {
       return cur;
     }
-    if (cur.querySelectorAll('input').length >= 2) {
+    if (safeQuerySelectorAll(cur, 'input').length >= 2) {
       best = cur;
       break;
     }
-    cur = cur.parentElement;
+    const next = safeParentElement(cur);
+    cur = next instanceof HTMLElement ? next : null;
   }
   return best;
 }

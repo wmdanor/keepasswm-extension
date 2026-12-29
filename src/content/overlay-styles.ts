@@ -401,6 +401,11 @@ input {
   border-color: var(--kp-accent);
 }
 
+.kp-save-error {
+  color: var(--kp-danger);
+  font-size: 12px;
+}
+
 .kp-save-actions {
   display: flex;
   align-items: center;

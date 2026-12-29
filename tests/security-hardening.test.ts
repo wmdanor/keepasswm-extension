@@ -7,7 +7,7 @@ import {
 } from '@content/form-detector';
 import { DEFAULT_SETTINGS } from '@shared/types';
 
-function mockRect(el: HTMLElement, width = 220, height = 34, top = 100, left = 100): void {
+function mockRect(el: Element, width = 220, height = 34, top = 100, left = 100): void {
   vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
     width,
     height,
@@ -1369,6 +1369,210 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       dummyInput.remove();
     }
   });
+
+  it('hardens randomized CSS tokens, form DOM clobbering, stacked rgba/box-shadow, negative-z ancestor, SVG child/drop-shadow covers, and ReDoS-free filter checks (Round-5)', () => {
+    // 1. Randomized --kp-* CSS tokens per closed Shadow DOM mount & transparent popover background guard
+    const createdShadows: ShadowRoot[] = [];
+    const origAttachShadow = Element.prototype.attachShadow;
+    const attachSpy = vi.spyOn(Element.prototype, 'attachShadow').mockImplementation(function (
+      this: Element,
+      init: ShadowRootInit,
+    ) {
+      const sr = origAttachShadow.call(this, init);
+      createdShadows.push(sr);
+      return sr;
+    });
+    const hostA = new ShadowOverlayHost();
+    const hostB = new ShadowOverlayHost();
+    try {
+      hostA.ensureMounted('light');
+      hostB.ensureMounted('dark');
+      expect(createdShadows.length).toBeGreaterThanOrEqual(2);
+      const cssA = createdShadows[0]!.querySelector('style')?.textContent ?? '';
+      const cssB = createdShadows[1]!.querySelector('style')?.textContent ?? '';
+      expect(cssA).not.toContain('--kp-bg:');
+      expect(cssB).not.toContain('--kp-bg:');
+      const matchA = cssA.match(/--kp-([0-9a-f]{12})-bg:/);
+      const matchB = cssB.match(/--kp-([0-9a-f]{12})-bg:/);
+      expect(matchA).not.toBeNull();
+      expect(matchB).not.toBeNull();
+      expect(matchA![1]).not.toBe(matchB![1]);
+
+      // Transparent popover panel inside shadow mount must fail isPresentedToUser()
+      const mountA = createdShadows[0]!.querySelector('.kp-root')!;
+      const fakePop = document.createElement('div');
+      fakePop.className = 'kp-popover';
+      fakePop.style.backgroundColor = 'rgba(0, 0, 0, 0)';
+      mountA.appendChild(fakePop);
+      expect(hostA.isPresentedToUser()).toBe(false);
+    } finally {
+      attachSpy.mockRestore();
+      hostA.getHostElement()?.remove();
+      hostB.getHostElement()?.remove();
+    }
+
+    // 2. HTMLFormElement [LegacyOverrideBuiltIns] DOM clobbering (assignedSlot, parentElement, contains, compareDocumentPosition, getAttribute, getRootNode) + cycle protection
+    const hiddenWrap = document.createElement('div');
+    hiddenWrap.style.opacity = '0.01';
+    const clobberForm = document.createElement('form');
+    for (const name of [
+      'assignedSlot',
+      'parentElement',
+      'contains',
+      'compareDocumentPosition',
+      'getAttribute',
+      'getRootNode',
+      'tagName',
+      'ownerDocument',
+      'children',
+      'childNodes',
+    ]) {
+      const dec = document.createElement('input');
+      dec.type = 'hidden';
+      dec.name = name;
+      clobberForm.appendChild(dec);
+    }
+    const clobberPw = document.createElement('input');
+    clobberPw.type = 'password';
+    clobberForm.appendChild(clobberPw);
+    hiddenWrap.appendChild(clobberForm);
+    document.body.appendChild(hiddenWrap);
+    mockRect(clobberPw, 220, 34, 100, 100);
+    // Must detect outer opacity:0.01 without infinite loop or throwing even when form properties are clobbered
+    expect(isElementVisible(clobberPw)).toBe(false);
+
+    // Also test non-hidden clobbered form with a real covering pointer-events:none overlay
+    hiddenWrap.style.opacity = '1';
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(clobberPw);
+    const dummyInput = document.createElement('input');
+    dummyInput.type = 'password';
+    document.body.appendChild(dummyInput);
+    mockRect(dummyInput, 220, 34, 100, 100);
+    try {
+      expect(isInputAccessibleAtPoint(clobberPw)).toBe(true);
+      const formCover = document.createElement('div');
+      formCover.style.position = 'fixed';
+      formCover.style.pointerEvents = 'none';
+      formCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(formCover);
+      mockRect(formCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(clobberPw)).toBe(false);
+      formCover.remove();
+      hiddenWrap.remove();
+
+      // 3. Stacked low-alpha rgba(..., 0.05) covers and multi-layer box-shadow covers
+      efpSpy.mockReturnValue(dummyInput);
+      expect(isInputAccessibleAtPoint(dummyInput)).toBe(true);
+
+      const rgbaLayers: HTMLElement[] = [];
+      for (let i = 0; i < 4; i++) {
+        const layer = document.createElement('div');
+        layer.style.position = 'fixed';
+        layer.style.pointerEvents = 'none';
+        layer.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
+        document.body.appendChild(layer);
+        mockRect(layer, 400, 200, 50, 50);
+        rgbaLayers.push(layer);
+      }
+      expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+      rgbaLayers.forEach((l) => l.remove());
+
+      const multiInsetShadow = document.createElement('div');
+      multiInsetShadow.style.position = 'fixed';
+      multiInsetShadow.style.pointerEvents = 'none';
+      multiInsetShadow.style.backgroundColor = 'transparent';
+      multiInsetShadow.style.boxShadow = Array(4)
+        .fill('inset 0px 0px 0px 100px rgba(255, 255, 255, 0.05)')
+        .join(', ');
+      document.body.appendChild(multiInsetShadow);
+      mockRect(multiInsetShadow, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+      multiInsetShadow.remove();
+
+      const multiOutsetShadow = document.createElement('div');
+      multiOutsetShadow.style.position = 'fixed';
+      multiOutsetShadow.style.pointerEvents = 'none';
+      multiOutsetShadow.style.backgroundColor = 'transparent';
+      multiOutsetShadow.style.boxShadow = Array(4)
+        .fill('0px 0px 0px 500px rgba(255, 255, 255, 0.05)')
+        .join(', ');
+      document.body.appendChild(multiOutsetShadow);
+      mockRect(multiOutsetShadow, 0, 0, 0, 0);
+      expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+      multiOutsetShadow.remove();
+
+      // 4. Negative-z-index input obscured by non-stacking-context pointer-events:none ancestor
+      const negAnc = document.createElement('div');
+      negAnc.style.pointerEvents = 'none';
+      negAnc.style.backgroundColor = 'rgb(255, 255, 255)';
+      const negInput = document.createElement('input');
+      negInput.type = 'password';
+      negInput.style.position = 'relative';
+      negInput.style.zIndex = '-1';
+      negAnc.appendChild(negInput);
+      document.body.appendChild(negAnc);
+      mockRect(negAnc, 400, 200, 50, 50);
+      mockRect(negInput, 220, 34, 100, 100);
+      efpSpy.mockReturnValue(negInput);
+      expect(isInputAccessibleAtPoint(negInput)).toBe(false);
+
+      // When ancestor itself establishes a stacking context (position:relative; z-index:0),
+      // its own background paints BEHIND its negative-z child (no false positive).
+      negAnc.style.position = 'relative';
+      negAnc.style.zIndex = '0';
+      expect(isInputAccessibleAtPoint(negInput)).toBe(true);
+
+      // Normal non-negative input inside a non-SC pointer-events:none ancestor is NOT obscured.
+      negAnc.style.position = 'static';
+      negAnc.style.zIndex = 'auto';
+      negInput.style.zIndex = 'auto';
+      expect(isInputAccessibleAtPoint(negInput)).toBe(true);
+      negAnc.remove();
+
+      // 5a. SVG child <rect> inside 0x0 overflow:visible <svg> covering input
+      efpSpy.mockReturnValue(dummyInput);
+      const svgCover = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svgCover.style.position = 'fixed';
+      svgCover.style.pointerEvents = 'none';
+      svgCover.style.overflow = 'visible';
+      const svgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      svgRect.setAttribute('fill', 'rgb(255, 255, 255)');
+      svgRect.style.pointerEvents = 'none';
+      svgCover.appendChild(svgRect);
+      document.body.appendChild(svgCover);
+      mockRect(svgCover, 0, 0, 0, 0);
+      mockRect(svgRect, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+      svgCover.remove();
+
+      // 5b. Shifted filter: drop-shadow(...) cover projecting over input
+      const dropCover = document.createElement('div');
+      dropCover.style.position = 'fixed';
+      dropCover.style.pointerEvents = 'none';
+      dropCover.style.backgroundColor = 'transparent';
+      dropCover.style.filter = 'drop-shadow(250px 0px 0px rgb(255, 255, 255))';
+      document.body.appendChild(dropCover);
+      mockRect(dropCover, 220, 60, 90, -150);
+      expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+      dropCover.remove();
+
+      // 6. Linear-time filter check (no ReDoS on long repeated drop-shadow prefix + invalid tail)
+      const redosInput = document.createElement('input');
+      redosInput.type = 'password';
+      redosInput.style.filter =
+        'drop-shadow(0px 0px 0px rgba(0,0,0,0.2)) '.repeat(40) + 'blur(5px)';
+      document.body.appendChild(redosInput);
+      mockRect(redosInput, 220, 34, 100, 100);
+      const t0 = performance.now();
+      expect(isElementVisible(redosInput)).toBe(false);
+      expect(performance.now() - t0).toBeLessThan(100);
+      redosInput.remove();
+    } finally {
+      efpSpy.mockRestore();
+      dummyInput.remove();
+    }
+  });
 });
+
 
 

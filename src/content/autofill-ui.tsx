@@ -7,7 +7,12 @@ import type {
   LoginEntry,
   PendingSavePrompt,
 } from '@shared/types';
-import { isElementUnaltered, shadowRootsUnder, type DetectedField } from './form-detector';
+import {
+  getColorAlpha,
+  isElementUnaltered,
+  shadowRootsUnder,
+  type DetectedField,
+} from './form-detector';
 import { OVERLAY_CSS } from './overlay-styles';
 
 export interface OverlayState {
@@ -370,7 +375,7 @@ function OverlayApp({
             </label>
 
             {state.saveError && (
-              <div style={{ color: 'var(--kp-danger)', fontSize: '12px' }}>{state.saveError}</div>
+              <div class="kp-save-error">{state.saveError}</div>
             )}
 
             <div class="kp-save-actions">
@@ -542,10 +547,17 @@ export class ShadowOverlayHost {
       applyHostStyle(host);
 
       // Closed shadow root prevents page scripts from reading saved titles/usernames
-      // or dispatching synthetic clicks inside the autofill UI.
+      // or dispatching synthetic clicks inside the autofill UI. Randomize custom property
+      // names per mount so document-global @property / CSS.registerProperty cannot poison them.
       const shadow = host.attachShadow({ mode: 'closed' });
       const style = document.createElement('style');
-      style.textContent = OVERLAY_CSS;
+      const tokenId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+          : Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) =>
+              b.toString(16).padStart(2, '0'),
+            ).join('');
+      style.textContent = OVERLAY_CSS.replace(/--kp-/g, `--kp-${tokenId}-`);
       const mount = document.createElement('div');
       mount.className = 'kp-root';
       mount.setAttribute('data-theme', theme);
@@ -640,6 +652,22 @@ export class ShadowOverlayHost {
       if (val && val !== 'none') return false;
     }
     if (!isElementUnaltered(host) || !isElementUnaltered(document.documentElement)) return false;
+    if (this.mountEl) {
+      for (const panel of Array.from(this.mountEl.querySelectorAll('.kp-popover, .kp-save-card'))) {
+        const panelStyle = window.getComputedStyle(panel);
+        if (
+          panelStyle.display === 'none' ||
+          panelStyle.visibility === 'hidden' ||
+          panelStyle.visibility === 'collapse'
+        ) {
+          return false;
+        }
+        const bg = (panelStyle.backgroundColor || '').trim();
+        if (bg && getColorAlpha(bg) < 0.85) {
+          return false;
+        }
+      }
+    }
     return !pageUsesTopLayer(host);
   }
 
