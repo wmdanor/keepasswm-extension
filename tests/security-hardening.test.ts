@@ -2183,6 +2183,141 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       );
       expect(isInputAccessibleAtPoint(input)).toBe(false);
       shadowFsCover.remove();
+
+      // 8a. Round-11: 3D perspective / translateZ on ::after pseudo-element fails closed
+      const perspHost = document.createElement('div');
+      perspHost.style.position = 'fixed';
+      perspHost.style.pointerEvents = 'none';
+      perspHost.style.zIndex = '9999';
+      document.body.appendChild(perspHost);
+      mockRect(perspHost, 10, 10, 0, 0);
+      const pOrigGcs = window.getComputedStyle.bind(window);
+      const perspPseudoSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === perspHost && pseudo === '::after') {
+            return {
+              content: '""',
+              display: 'block',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'none',
+              position: 'absolute',
+              top: '0px',
+              left: '0px',
+              width: '10px',
+              height: '10px',
+              backgroundColor: 'rgb(255, 255, 255)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              outlineWidth: '0px',
+              filter: 'none',
+              transform: 'perspective(10px) translateZ(9.9px)',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return pOrigGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        perspPseudoSpy.mockRestore();
+        perspHost.remove();
+      }
+
+      // 8b. Round-11: ancestor perspective + individual 3D translate Z fails closed on outset box-shadow
+      const perspParent = document.createElement('div');
+      perspParent.style.position = 'fixed';
+      perspParent.style.zIndex = '9999';
+      perspParent.style.setProperty('perspective', '10px');
+      const perspChild = document.createElement('div');
+      perspChild.style.setProperty('translate', '0px 0px 9.9px');
+      perspChild.style.boxShadow = '0px 0px 0px 5px rgb(255, 255, 255)';
+      perspParent.appendChild(perspChild);
+      document.body.appendChild(perspParent);
+      mockRect(perspParent, 0, 0, 0, 0);
+      mockRect(perspChild, 10, 10, 0, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      perspParent.remove();
+
+      // 9a. Round-11: opacity:0 top-layer element with painted ::backdrop MUST still block
+      const zeroOpPop = document.createElement('div');
+      zeroOpPop.style.position = 'fixed';
+      zeroOpPop.style.pointerEvents = 'none';
+      zeroOpPop.style.opacity = '0';
+      document.body.appendChild(zeroOpPop);
+      mockRect(zeroOpPop, 0, 0, 0, 0);
+      const origZeroMatches = zeroOpPop.matches.bind(zeroOpPop);
+      vi.spyOn(zeroOpPop, 'matches').mockImplementation((sel: string) =>
+        sel === ':popover-open' ? true : origZeroMatches(sel),
+      );
+      const zeroOrigGcs = window.getComputedStyle.bind(window);
+      const zeroBdSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === zeroOpPop && pseudo === '::backdrop') {
+            return {
+              display: 'block',
+              visibility: 'visible',
+              opacity: '1',
+              backgroundColor: 'rgb(255, 255, 255)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              outlineWidth: '0px',
+              filter: 'none',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return zeroOrigGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        zeroBdSpy.mockRestore();
+        zeroOpPop.remove();
+      }
+
+      // 9b. Round-11: opacity:0 DOM ancestor MUST NOT suppress opaque top-layer descendant cover
+      const zeroOpAnc = document.createElement('div');
+      zeroOpAnc.style.opacity = '0';
+      const opaqueTopInZeroAnc = document.createElement('div');
+      opaqueTopInZeroAnc.style.position = 'fixed';
+      opaqueTopInZeroAnc.style.pointerEvents = 'none';
+      opaqueTopInZeroAnc.style.backgroundColor = 'rgb(255, 255, 255)';
+      zeroOpAnc.appendChild(opaqueTopInZeroAnc);
+      document.body.appendChild(zeroOpAnc);
+      mockRect(zeroOpAnc, 0, 0, 0, 0);
+      mockRect(opaqueTopInZeroAnc, 400, 200, 50, 50);
+      const origAncTopMatches = opaqueTopInZeroAnc.matches.bind(opaqueTopInZeroAnc);
+      vi.spyOn(opaqueTopInZeroAnc, 'matches').mockImplementation((sel: string) =>
+        sel === ':popover-open' ? true : origAncTopMatches(sel),
+      );
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      zeroOpAnc.remove();
+
+      // 10a. Round-11: filter: blur(150px) overflow from adjacent opaque cover MUST block
+      const blurCover = document.createElement('div');
+      blurCover.style.position = 'fixed';
+      blurCover.style.zIndex = '9999';
+      blurCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      blurCover.style.filter = 'blur(150px)';
+      document.body.appendChild(blurCover);
+      mockRect(blurCover, 80, 200, 50, 0); // right edge at 80, blurred 450px over cx=210
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      blurCover.remove();
+
+      // 10b. Round-11: 0x0 element with outset box-shadow projected by filter: drop-shadow(...) MUST block
+      const shadowFilterHost = document.createElement('div');
+      shadowFilterHost.style.position = 'fixed';
+      shadowFilterHost.style.zIndex = '9999';
+      shadowFilterHost.style.boxShadow = '0px 0px 0px 60px rgb(255, 255, 255)';
+      shadowFilterHost.style.filter = 'drop-shadow(300px 0px 0px rgb(255, 255, 255))';
+      document.body.appendChild(shadowFilterHost);
+      mockRect(shadowFilterHost, 0, 0, 117, -100); // shadow [-160..-40] shifted +300 -> [140..260] covering cx=210
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      shadowFilterHost.remove();
     } finally {
       efpSpy.mockRestore();
       input.remove();

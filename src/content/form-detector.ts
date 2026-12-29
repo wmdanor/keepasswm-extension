@@ -375,6 +375,33 @@ function accumulateStyleTransform(
     return;
   }
 
+  const perspectiveRaw = cs.getPropertyValue('perspective').trim().toLowerCase();
+  if (perspectiveRaw && perspectiveRaw !== 'none') {
+    metrics.failClosed = true;
+    metrics.rotated = true;
+    return;
+  }
+
+  const transformStyleRaw = cs.getPropertyValue('transform-style').trim().toLowerCase();
+  if (transformStyleRaw === 'preserve-3d') {
+    metrics.failClosed = true;
+    metrics.rotated = true;
+    return;
+  }
+
+  const translateRaw = cs.getPropertyValue('translate').trim().toLowerCase();
+  if (translateRaw && translateRaw !== 'none') {
+    const tParts = translateRaw.split(/\s+/);
+    if (tParts.length >= 3) {
+      const tz = Number.parseFloat(tParts[2]!);
+      if (!Number.isFinite(tz) || tz !== 0) {
+        metrics.failClosed = true;
+        metrics.rotated = true;
+        return;
+      }
+    }
+  }
+
   const zoomRaw = cs.getPropertyValue('zoom').trim().toLowerCase();
   if (zoomRaw && zoomRaw !== 'normal' && zoomRaw !== '1') {
     const zVal = Number.parseFloat(zoomRaw);
@@ -415,6 +442,17 @@ function accumulateStyleTransform(
 
   const rotateRaw = cs.getPropertyValue('rotate').trim().toLowerCase();
   if (rotateRaw && rotateRaw !== 'none') {
+    const rParts = rotateRaw.split(/\s+/);
+    const is3dRotate =
+      rParts[0] === 'x' ||
+      rParts[0] === 'y' ||
+      (rParts.length >= 4 &&
+        ((Number.parseFloat(rParts[0]!) || 0) !== 0 || (Number.parseFloat(rParts[1]!) || 0) !== 0));
+    if (is3dRotate) {
+      metrics.failClosed = true;
+      metrics.rotated = true;
+      return;
+    }
     metrics.rotated = true;
   }
 
@@ -863,13 +901,139 @@ function getFilterCoverAlphaAtPoint(
     return 1;
   }
 
-  if (!raw.includes('drop-shadow(')) return 0;
+  if (!raw.includes('drop-shadow(') && !raw.includes('blur(')) return 0;
 
   const metrics = getTransformExpansionMetrics(style, el, isPseudo);
   const boxes: Array<{ left: number; right: number; top: number; bottom: number }> = [];
-  const pushRect = (r: DOMRect): void => {
-    if (r.width > 0 && r.height > 0) {
-      boxes.push({ left: r.left, right: r.right, top: r.top, bottom: r.bottom });
+  let hasVisibleSource = false;
+
+  const styleHasVisiblePaint = (cs: CSSStyleDeclaration, node: Element | null): boolean => {
+    if (getColorAlpha(cs.backgroundColor || '') > 0) return true;
+    const bgImg = (cs.backgroundImage || '').trim().toLowerCase();
+    if (bgImg && bgImg !== 'none') return true;
+    if (hasOpaqueBorderImage(cs)) return true;
+    for (const [w, s, c] of [
+      [cs.borderTopWidth, cs.borderTopStyle, cs.borderTopColor],
+      [cs.borderRightWidth, cs.borderRightStyle, cs.borderRightColor],
+      [cs.borderBottomWidth, cs.borderBottomStyle, cs.borderBottomColor],
+      [cs.borderLeftWidth, cs.borderLeftStyle, cs.borderLeftColor],
+    ]) {
+      if ((Number.parseFloat(w || '0') || 0) > 0 && s && s !== 'none' && s !== 'hidden' && getColorAlpha(c || '') > 0) {
+        return true;
+      }
+    }
+    if (getInsetBoxShadowAlpha(cs.boxShadow || '') > 0) return true;
+    if (node) {
+      const tag = safeTagName(node).toUpperCase();
+      if (
+        tag === 'IMG' ||
+        tag === 'SVG' ||
+        tag === 'CANVAS' ||
+        tag === 'IFRAME' ||
+        tag === 'VIDEO' ||
+        SVG_PAINTABLE_TAGS.has(tag)
+      ) {
+        return true;
+      }
+      for (const ch of Array.from(safeChildNodes(node))) {
+        if (ch.nodeType === Node.TEXT_NODE && (ch.textContent ?? '').trim().length > 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const pushBox = (left: number, right: number, top: number, bottom: number, visible = false): void => {
+    if (right > left && bottom > top) {
+      boxes.push({ left, right, top, bottom });
+      if (visible) hasVisibleSource = true;
+    }
+  };
+  const pushRect = (r: DOMRect, visible = false): void => {
+    pushBox(r.left, r.right, r.top, r.bottom, visible);
+  };
+  const pushOverflowStyleBoxes = (
+    nodeStyle: CSSStyleDeclaration,
+    nodeRect: DOMRect,
+    nodeMetrics: TransformExpansionMetrics,
+  ): void => {
+    // Seed filter SourceGraphic from visible outset box-shadow and outline even on 0x0 elements.
+    const rawShadow = (nodeStyle.boxShadow || '').trim().toLowerCase();
+    if (rawShadow && rawShadow !== 'none') {
+      for (const layer of splitCssLayers(rawShadow)) {
+        if (!layer || /\binset\b/.test(layer)) continue;
+        if (extractCssLayerAlpha(layer) <= 0) continue;
+        const withoutColor = layer.replace(/(?:rgba?|hsla?|color)\([^)]+\)/g, ' ');
+        const px = Array.from(withoutColor.matchAll(/(-?[0-9.]+)px\b/g)).map((m) =>
+          Number.parseFloat(m[1]!),
+        );
+        const rawOx = px[0] ?? 0;
+        const rawOy = px[1] ?? 0;
+        const rawBlur = Math.max(0, px[2] ?? 0);
+        const rawSpread = px[3] ?? 0;
+        const rawExpand = Math.max(0, rawSpread + rawBlur);
+        if (rawExpand <= 0 && nodeRect.width <= 0 && nodeRect.height <= 0) continue;
+        if (nodeMetrics.failClosed) {
+          pushBox(0, window.innerWidth, 0, window.innerHeight, true);
+        } else if (nodeMetrics.rotated) {
+          const reach = (Math.hypot(rawOx, rawOy) + rawExpand) * nodeMetrics.maxScale;
+          pushBox(
+            nodeRect.left - reach,
+            nodeRect.right + reach,
+            nodeRect.top - reach,
+            nodeRect.bottom + reach,
+            true,
+          );
+        } else {
+          const ox = rawOx * nodeMetrics.scaleX;
+          const oy = rawOy * nodeMetrics.scaleY;
+          const exX = rawExpand * nodeMetrics.scaleX;
+          const exY = rawExpand * nodeMetrics.scaleY;
+          pushBox(
+            nodeRect.left + ox - exX,
+            nodeRect.right + ox + exX,
+            nodeRect.top + oy - exY,
+            nodeRect.bottom + oy + exY,
+            true,
+          );
+        }
+      }
+    }
+    const outlineStyle = (nodeStyle.outlineStyle || '').trim().toLowerCase();
+    const rawOutlineW = Number.parseFloat(nodeStyle.outlineWidth || '0');
+    if (
+      outlineStyle &&
+      outlineStyle !== 'none' &&
+      outlineStyle !== 'hidden' &&
+      Number.isFinite(rawOutlineW) &&
+      rawOutlineW > 0 &&
+      getColorAlpha(nodeStyle.outlineColor || '') > 0
+    ) {
+      const parsedOff = Number.parseFloat(nodeStyle.outlineOffset || '0');
+      const rawOff = Number.isFinite(parsedOff) ? Math.max(0, parsedOff) : 0;
+      if (nodeMetrics.failClosed) {
+        pushBox(0, window.innerWidth, 0, window.innerHeight, true);
+      } else if (nodeMetrics.rotated) {
+        const reach = (rawOff + rawOutlineW) * nodeMetrics.maxScale;
+        pushBox(
+          nodeRect.left - reach,
+          nodeRect.right + reach,
+          nodeRect.top - reach,
+          nodeRect.bottom + reach,
+          true,
+        );
+      } else {
+        const exX = (rawOff + rawOutlineW) * nodeMetrics.scaleX;
+        const exY = (rawOff + rawOutlineW) * nodeMetrics.scaleY;
+        pushBox(
+          nodeRect.left - exX,
+          nodeRect.right + exX,
+          nodeRect.top - exY,
+          nodeRect.bottom + exY,
+          true,
+        );
+      }
     }
   };
   const pushOverflowTextEstimate = (node: Element, nodeStyle: CSSStyleDeclaration, nodeRect: DOMRect): void => {
@@ -886,19 +1050,21 @@ function getFilterCoverAlphaAtPoint(
       const m = getTransformExpansionMetrics(nodeStyle, node, false);
       const sx = m.rotated ? m.maxScale : m.scaleX;
       const sy = m.rotated ? m.maxScale : m.scaleY;
-      boxes.push({
-        left: nodeRect.left,
-        right: nodeRect.left + textLen * fontSize * sx,
-        top: nodeRect.top,
-        bottom: nodeRect.top + fontSize * 1.4 * sy,
-      });
+      pushBox(
+        nodeRect.left,
+        nodeRect.left + textLen * fontSize * sx,
+        nodeRect.top,
+        nodeRect.top + fontSize * 1.4 * sy,
+        true,
+      );
     }
   };
 
-  pushRect(rect);
+  pushRect(rect, styleHasVisiblePaint(style, el));
+  pushOverflowStyleBoxes(style, rect, metrics);
   if (el && !isPseudo) {
     for (const pRect of getRenderedPseudoRects(el, rect)) {
-      pushRect(pRect);
+      pushRect(pRect, true);
     }
     const clipsVal = (v: string): boolean =>
       v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
@@ -911,12 +1077,14 @@ function getFilterCoverAlphaAtPoint(
       const collectFromRoot = (root: Element | ShadowRoot): void => {
         for (const child of Array.from(safeQuerySelectorAll(root, '*'))) {
           const cRect = safeBoundingClientRect(child);
-          pushRect(cRect);
+          const cStyle = window.getComputedStyle(child);
+          pushRect(cRect, styleHasVisiblePaint(cStyle, child));
+          pushOverflowStyleBoxes(cStyle, cRect, getTransformExpansionMetrics(cStyle, child, false));
           for (const pRect of getRenderedPseudoRects(child, cRect)) {
-            pushRect(pRect);
+            pushRect(pRect, true);
           }
           if (cRect.width === 0 || cRect.height === 0) {
-            pushOverflowTextEstimate(child, window.getComputedStyle(child), cRect);
+            pushOverflowTextEstimate(child, cStyle, cRect);
           }
           const childShadow = shadowRootOf(child);
           if (childShadow) collectFromRoot(childShadow);
@@ -930,9 +1098,36 @@ function getFilterCoverAlphaAtPoint(
   if (boxes.length === 0) return 0;
 
   let remaining = 1;
-  const matches = raw.matchAll(/drop-shadow\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g);
+  const matches = raw.matchAll(/(drop-shadow|blur)\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g);
   for (const match of matches) {
-    const body = match[1] ?? '';
+    const fnName = match[1];
+    const body = match[2] ?? '';
+
+    if (fnName === 'blur') {
+      const rawRadius = Number.parseFloat(body);
+      if (!Number.isFinite(rawRadius) || rawRadius <= 0) continue;
+      if (metrics.failClosed) {
+        if (hasVisibleSource) return 1;
+        continue;
+      }
+      const bleedX = 3 * rawRadius * (metrics.rotated ? metrics.maxScale : metrics.scaleX);
+      const bleedY = 3 * rawRadius * (metrics.rotated ? metrics.maxScale : metrics.scaleY);
+      let hitsBlur = false;
+      for (const b of boxes) {
+        b.left -= bleedX;
+        b.right += bleedX;
+        b.top -= bleedY;
+        b.bottom += bleedY;
+        if (hasVisibleSource && cx >= b.left && cx <= b.right && cy >= b.top && cy <= b.bottom) {
+          hitsBlur = true;
+        }
+      }
+      if (hitsBlur) {
+        return 1;
+      }
+      continue;
+    }
+
     const alpha = extractCssLayerAlpha(body);
     if (alpha <= 0) continue;
     const withoutColor = body.replace(/(?:rgba?|hsla?|color)\([^)]+\)/g, ' ');
@@ -1087,8 +1282,15 @@ function parseAngleDeg(raw: string): number {
 }
 
 function applyPseudoTransformToRect(ps: CSSStyleDeclaration, rect: DOMRect): DOMRect {
-  const offsetPathRaw = ps.getPropertyValue('offset-path').trim().toLowerCase();
-  if (offsetPathRaw && offsetPathRaw !== 'none') {
+  const psMetrics: TransformExpansionMetrics = {
+    scaleX: 1,
+    scaleY: 1,
+    maxScale: 1,
+    rotated: false,
+    failClosed: false,
+  };
+  accumulateStyleTransform(ps, psMetrics);
+  if (psMetrics.failClosed) {
     return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
   }
 
@@ -1117,9 +1319,10 @@ function applyPseudoTransformToRect(ps: CSSStyleDeclaration, rect: DOMRect): DOM
     }
   }
 
-  if (typeof DOMMatrix === 'function') {
+  const MatrixCtor = typeof DOMMatrix === 'function' ? DOMMatrix : window.DOMMatrix;
+  if (typeof MatrixCtor === 'function') {
     try {
-      let matrix = new DOMMatrix().translate(originX, originY);
+      let matrix = new MatrixCtor().translate(originX, originY);
       if (hasTranslate) {
         const parts = translateRaw.split(/\s+/);
         const tx = parseLengthPx(parts[0], rect.width);
@@ -1129,21 +1332,10 @@ function applyPseudoTransformToRect(ps: CSSStyleDeclaration, rect: DOMRect): DOM
       if (hasRotate) {
         const parts = rotateRaw.split(/\s+/);
         const deg = parseAngleDeg(parts[parts.length - 1] ?? '0deg');
-        if (parts.length === 1) {
+        if (parts.length === 1 || parts[0] === 'z') {
           matrix = matrix.rotate(deg);
-        } else if (parts[0] === 'x') {
-          matrix = matrix.rotateAxisAngle(1, 0, 0, deg);
-        } else if (parts[0] === 'y') {
-          matrix = matrix.rotateAxisAngle(0, 1, 0, deg);
-        } else if (parts[0] === 'z') {
-          matrix = matrix.rotateAxisAngle(0, 0, 1, deg);
-        } else if (parts.length >= 4) {
-          matrix = matrix.rotateAxisAngle(
-            Number.parseFloat(parts[0]!) || 0,
-            Number.parseFloat(parts[1]!) || 0,
-            Number.parseFloat(parts[2]!) || 0,
-            deg,
-          );
+        } else {
+          return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
         }
       }
       if (hasScale) {
@@ -1159,9 +1351,13 @@ function applyPseudoTransformToRect(ps: CSSStyleDeclaration, rect: DOMRect): DOM
         matrix = matrix.scale(sx, sy);
       }
       if (hasTransform) {
-        matrix = matrix.multiply(new DOMMatrix(transformRaw));
+        matrix = matrix.multiply(new MatrixCtor(transformRaw));
       }
       matrix = matrix.translate(-originX, -originY);
+
+      if (!matrix.is2D) {
+        return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+      }
 
       const corners = [
         matrix.transformPoint({ x: rect.left, y: rect.top }),
@@ -1646,13 +1842,48 @@ function isTransparentCoveringLabel(
   return !hasOpaquePaintAtPoint(style, el, rect, cx, cy, false);
 }
 
+function isDisplayedInTree(el: Element | null, cache?: Map<Element, boolean>): boolean {
+  if (!el) return true;
+  const cached = cache?.get(el);
+  if (cached !== undefined) return cached;
+
+  let displayed = true;
+  const visited = new Set<Element>();
+  let cur: Element | null = el;
+  while (cur && !visited.has(cur)) {
+    const curCached = cache?.get(cur);
+    if (curCached !== undefined) {
+      displayed = curCached;
+      break;
+    }
+    visited.add(cur);
+    const style = window.getComputedStyle(cur);
+    if (
+      style.display === 'none' ||
+      style.getPropertyValue('content-visibility').trim().toLowerCase() === 'hidden'
+    ) {
+      displayed = false;
+      break;
+    }
+    cur = flatParentElement(cur);
+  }
+  cache?.set(el, displayed);
+  return displayed;
+}
+
 /**
  * Returns the cumulative subtree opacity of `el` across its flat-tree ancestors, returning `0`
  * when any ancestor suppresses the subtree via `display: none` or `content-visibility: hidden`.
- * Intentionally ignores `visibility: hidden`/`collapse` on ancestors because CSS allows
- * descendants and pseudo-elements to override `visibility: visible`.
+ * Stops multiplying ancestor `opacity` once traversal crosses a top-layer element (since top-layer
+ * elements render outside DOM ancestors' stacking contexts), while still honoring `display: none`
+ * and `content-visibility: hidden` on all ancestors.
  */
-function getEffectiveSubtreeOpacity(el: Element, cache?: Map<Element, number>): number {
+function getEffectiveSubtreeOpacity(
+  el: Element,
+  cache?: Map<Element, number>,
+  isSelfInTopLayer?: (node: Element) => boolean,
+  displayCache?: Map<Element, boolean>,
+): number {
   const cached = cache?.get(el);
   if (cached !== undefined) return cached;
 
@@ -1667,12 +1898,10 @@ function getEffectiveSubtreeOpacity(el: Element, cache?: Map<Element, number>): 
     }
     visited.add(cur);
     const style = window.getComputedStyle(cur);
-    if (style.display === 'none') {
-      effectiveOpacity = 0;
-      break;
-    }
-    const contentVis = style.getPropertyValue('content-visibility').trim().toLowerCase();
-    if (contentVis === 'hidden') {
+    if (
+      style.display === 'none' ||
+      style.getPropertyValue('content-visibility').trim().toLowerCase() === 'hidden'
+    ) {
       effectiveOpacity = 0;
       break;
     }
@@ -1684,6 +1913,12 @@ function getEffectiveSubtreeOpacity(el: Element, cache?: Map<Element, number>): 
     }
     if (effectiveOpacity <= 0) {
       effectiveOpacity = 0;
+      break;
+    }
+    if (isSelfInTopLayer && isSelfInTopLayer(cur)) {
+      if (!isDisplayedInTree(flatParentElement(cur), displayCache)) {
+        effectiveOpacity = 0;
+      }
       break;
     }
     cur = flatParentElement(cur);
@@ -2143,6 +2378,7 @@ function isOccludedByPointerEventsNoneCover(
     return found;
   };
 
+  const displayCache = new Map<Element, boolean>();
   const opacityCache = new Map<Element, number>();
   let remainingTransmittance = 1;
 
@@ -2150,28 +2386,23 @@ function isOccludedByPointerEventsNoneCover(
     for (const el of Array.from(safeQuerySelectorAll(searchRoot, '*'))) {
       if (el === target || el === ignoreHost || safeContains(target, el)) continue;
 
+      if (!isDisplayedInTree(el, displayCache)) continue;
+
       const style = window.getComputedStyle(el);
-      if (
-        style.display === 'none' ||
-        style.getPropertyValue('content-visibility').trim().toLowerCase() === 'hidden'
-      ) {
-        continue;
-      }
-
       const isAncestor = ancestors.has(el) || safeContains(el, target);
-      const rect = safeBoundingClientRect(el);
-      const subtreeOpacity = getEffectiveSubtreeOpacity(el, opacityCache);
-      if (subtreeOpacity <= 0) continue;
 
-      // Page-owned top-layer elements (:popover-open, :modal, fullscreenElement) and their
-      // descendants paint in LIFO top-layer order regardless of z-index, and top-layer elements
-      // may paint an un-hit-tested ::backdrop.
+      // Page-owned top-layer elements (:popover-open, :modal, :fullscreen, fullscreenElement)
+      // paint their ::backdrop independently of their own `opacity` (and DOM ancestor opacity),
+      // so check ::backdrop before checking `subtreeOpacity <= 0`.
       const elInTopLayer = isSelfInTopLayer(el);
       const topLayerAboveTarget = !isAncestor && isInNonAncestorTopLayer(el);
       if (!isAncestor && elInTopLayer) {
         const bd = window.getComputedStyle(el, '::backdrop');
+        const bdRawOp = bd?.opacity === '' || bd?.opacity === undefined ? 1 : Number(bd.opacity);
+        const bdOp = Number.isFinite(bdRawOp) ? Math.max(0, Math.min(1, bdRawOp)) : 1;
         if (
           bd &&
+          bdOp > 0 &&
           bd.display !== 'none' &&
           bd.visibility !== 'hidden' &&
           bd.visibility !== 'collapse' &&
@@ -2180,6 +2411,11 @@ function isOccludedByPointerEventsNoneCover(
           return true;
         }
       }
+
+      const subtreeOpacity = getEffectiveSubtreeOpacity(el, opacityCache, isSelfInTopLayer, displayCache);
+      if (subtreeOpacity <= 0) continue;
+
+      const rect = safeBoundingClientRect(el);
 
       const elOwnVisible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
       if (elOwnVisible) {
