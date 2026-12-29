@@ -122,7 +122,7 @@ for (const target of selectedTargets()) {
 
       // Focus input with a trusted user click -> popover opens in "unassociated" state
       const userRect = await focusInputTrusted(page, '#username');
-      await sleep(150);
+      await sleep(DELIBERATE_DELAY_MS);
 
       // Click "Connect Database" inside the inline popover -> triggers NaCl `associate` + `get-logins`
       const assocPromise = session.backend.waitForAction('associate');
