@@ -500,7 +500,14 @@ for (const target of selectedTargets()) {
         () => page.frames().find((f) => f.url().startsWith(`${fixtures.localhostUrl}/passkey`)) ?? null,
         { label: 'cross-origin localhost passkey iframe' },
       );
+      await waitUntil(
+        async () =>
+          (await page.evaluate(() => document.readyState === 'complete')) &&
+          (await iframe.evaluate(() => document.readyState === 'complete')),
+        { label: 'cross-origin localhost passkey iframe load' },
+      );
       await iframe.waitForSelector('#btn-get');
+      await iframe.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
       session.backend.clearReceived();
 
       await iframe.click('#btn-get');
