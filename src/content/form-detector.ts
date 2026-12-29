@@ -63,14 +63,153 @@ export function* shadowRootsUnder(root: Document | ShadowRoot): Generator<Shadow
   }
 }
 
+function hasOpaquePaint(style: CSSStyleDeclaration, el: Element): boolean {
+  const bg = (style.backgroundColor || '').replace(/\s+/g, '').toLowerCase();
+  if (bg && bg !== 'transparent' && bg !== 'rgba(0,0,0,0)') {
+    return true;
+  }
+  const bgImage = (style.backgroundImage || '').trim().toLowerCase();
+  if (bgImage && bgImage !== 'none') return true;
+  const backdrop = (
+    style.getPropertyValue('backdrop-filter') ||
+    style.getPropertyValue('-webkit-backdrop-filter') ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  if (backdrop && backdrop !== 'none') return true;
+
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'IMG' || tag === 'SVG' || tag === 'CANVAS' || tag === 'IFRAME' || tag === 'VIDEO') {
+    return true;
+  }
+  for (const child of Array.from(el.childNodes)) {
+    if (child.nodeType === Node.TEXT_NODE && (child.textContent ?? '').trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasEffectiveVisibility(el: Element): boolean {
+  let effectiveOpacity = 1;
+  let cur: HTMLElement | null = el instanceof HTMLElement ? el : el.parentElement;
+  while (cur) {
+    const style = window.getComputedStyle(cur);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+      return false;
+    }
+    if (style.opacity !== '') {
+      const op = Number(style.opacity);
+      if (Number.isFinite(op)) {
+        effectiveOpacity *= op;
+      }
+    }
+    if (effectiveOpacity <= 0.05) return false;
+    const root: Node = cur.getRootNode();
+    cur = cur.parentElement ?? (root instanceof ShadowRoot ? (root.host as HTMLElement) : null);
+  }
+  return true;
+}
+
+function isOccludedByPointerEventsNoneCover(
+  target: HTMLElement,
+  cx: number,
+  cy: number,
+  ignoreHost?: HTMLElement | null,
+): boolean {
+  const doc = target.ownerDocument;
+  const root: Document | ShadowRoot =
+    target.getRootNode() instanceof ShadowRoot ? (target.getRootNode() as ShadowRoot) : doc;
+  const targetStyle = window.getComputedStyle(target);
+  const targetZ = Number.parseInt(targetStyle.zIndex, 10);
+  const targetZNum = Number.isFinite(targetZ) ? targetZ : 0;
+
+  // Track all ancestors across shadow boundaries so an enclosing shadow host is never treated as a cover
+  const ancestors = new Set<Element>();
+  let anc: HTMLElement | null = target;
+  while (anc) {
+    ancestors.add(anc);
+    const ancRoot: Node = anc.getRootNode();
+    anc = anc.parentElement ?? (ancRoot instanceof ShadowRoot ? (ancRoot.host as HTMLElement) : null);
+  }
+
+  const checkRoot = (searchRoot: Document | ShadowRoot): boolean => {
+    for (const el of Array.from(searchRoot.querySelectorAll('*'))) {
+      if (el === target || el === ignoreHost || ancestors.has(el)) continue;
+      if (target.contains(el) || el.contains(target)) continue;
+      if (el instanceof HTMLLabelElement && (el.control === target || el.contains(target))) continue;
+
+      const style = window.getComputedStyle(el);
+      if (style.pointerEvents !== 'none') continue;
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+        continue;
+      }
+
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      if (cx < rect.left || cx > rect.right || cy < rect.top || cy > rect.bottom) continue;
+
+      if (!hasOpaquePaint(style, el) || !hasEffectiveVisibility(el)) continue;
+
+      const pos = style.position;
+      const elZ = Number.parseInt(style.zIndex, 10);
+      const isPositionedAbove =
+        pos === 'fixed' ||
+        pos === 'sticky' ||
+        pos === 'absolute' ||
+        (Number.isFinite(elZ) && elZ > targetZNum);
+      const isFollowingInDom =
+        Boolean(target.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+      if (isPositionedAbove || isFollowingInDom) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (checkRoot(root)) return true;
+  if (root !== doc && checkRoot(doc)) return true;
+  return false;
+}
+
 /**
- * Whether this element on its own is painted as is. Any filter counts as hidden, because many of
- * them can make content invisible and only the browser can tell what one ends up looking like.
+ * Whether this element on its own is painted as is. Any filter, mask, blend mode, clip,
+ * transform/zoom, or display/visibility alteration counts as altered.
  */
 export function isElementUnaltered(el: HTMLElement): boolean {
   const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+    return false;
+  }
   const opacity = style.opacity === '' ? 1 : Number(style.opacity);
-  return opacity >= MIN_EFFECTIVE_OPACITY && (!style.filter || style.filter === 'none');
+  if (!Number.isFinite(opacity) || opacity < MIN_EFFECTIVE_OPACITY) return false;
+  if (style.filter && style.filter !== 'none') return false;
+  if (style.mixBlendMode && style.mixBlendMode !== 'normal') return false;
+  if (style.clipPath && style.clipPath !== 'none') return false;
+  const maskImage = (
+    style.getPropertyValue('mask-image') ||
+    style.getPropertyValue('-webkit-mask-image') ||
+    ''
+  ).trim();
+  if (maskImage && maskImage !== 'none') return false;
+  if (style.clip && style.clip !== 'auto') return false;
+  if (style.transform && style.transform !== 'none') return false;
+  const translate = style.getPropertyValue('translate').trim();
+  if (translate && translate !== 'none') return false;
+  const rotate = style.getPropertyValue('rotate').trim();
+  if (rotate && rotate !== 'none') return false;
+  const scale = style.getPropertyValue('scale').trim();
+  if (scale && scale !== 'none') return false;
+  const contentVis = style.getPropertyValue('content-visibility').trim();
+  if (contentVis && contentVis !== 'visible') return false;
+  const zoom = style.getPropertyValue('zoom').trim();
+  if (zoom && zoom !== 'normal' && zoom !== '1') {
+    const zoomNum = Number(zoom);
+    if (!Number.isFinite(zoomNum) || zoomNum !== 1) return false;
+  }
+  return true;
 }
 
 export function isElementVisible(el: HTMLElement): boolean {
@@ -80,6 +219,13 @@ export function isElementVisible(el: HTMLElement): boolean {
   const rect = el.getBoundingClientRect();
   if (rect.width < 20 || rect.height < 14) return false;
 
+  // Element must actually intersect the viewport with a usable visible area (blocks off-screen fields)
+  let visLeft = Math.max(rect.left, 0);
+  let visTop = Math.max(rect.top, 0);
+  let visRight = Math.min(rect.right, window.innerWidth);
+  let visBottom = Math.min(rect.bottom, window.innerHeight);
+  if (visRight - visLeft < 20 || visBottom - visTop < 14) return false;
+
   let effectiveOpacity = 1;
   let cur: HTMLElement | null = el;
 
@@ -87,31 +233,56 @@ export function isElementVisible(el: HTMLElement): boolean {
     if (cur.getAttribute('aria-hidden') === 'true') return false;
 
     const style = window.getComputedStyle(cur);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+      return false;
+    }
     if (style.opacity !== '') {
       const op = Number(style.opacity);
       if (Number.isFinite(op)) {
         effectiveOpacity *= op;
       }
     }
-    // Shadows and similar filters are common around login forms, so only refuse the fading one
-    if (style.filter?.includes('opacity(')) return false;
+    // Reject filters that can hide or severely distort inputs (opacity, blur, zero brightness/contrast, SVG url)
+    const filter = (style.filter || '').toLowerCase();
+    if (
+      filter.includes('opacity(') ||
+      filter.includes('blur(') ||
+      filter.includes('brightness(0') ||
+      filter.includes('contrast(0') ||
+      filter.includes('url(')
+    ) {
+      return false;
+    }
     if (effectiveOpacity < MIN_EFFECTIVE_OPACITY) return false;
 
-    const clipPath = (style.clipPath || '').replace(/\s+/g, '');
-    if (clipPath === 'inset(100%)' || clipPath === 'circle(0px)' || clipPath === 'circle(0%)') {
-      return false;
-    }
-    const clip = (style.clip || '').replace(/\s+/g, '');
-    if (clip === 'rect(0px,0px,0px,0px)') {
-      return false;
-    }
+    if (style.mixBlendMode && style.mixBlendMode !== 'normal') return false;
+
+    const clipPath = (style.clipPath || '').trim().toLowerCase();
+    if (clipPath && clipPath !== 'none') return false;
+
+    const maskImage = (
+      style.getPropertyValue('mask-image') ||
+      style.getPropertyValue('-webkit-mask-image') ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    if (maskImage && maskImage !== 'none') return false;
+
+    const clip = (style.clip || '').trim().toLowerCase();
+    if (clip && clip !== 'auto') return false;
+
+    const contentVis = style.getPropertyValue('content-visibility').trim().toLowerCase();
+    if (contentVis === 'hidden') return false;
 
     if (cur !== el && cur !== document.documentElement) {
       const clipsOverflow =
         style.overflow === 'hidden' ||
         style.overflow === 'clip' ||
         style.overflowX === 'hidden' ||
-        style.overflowY === 'hidden';
+        style.overflowX === 'clip' ||
+        style.overflowY === 'hidden' ||
+        style.overflowY === 'clip';
       if (clipsOverflow) {
         if (
           style.width === '0px' ||
@@ -122,8 +293,17 @@ export function isElementVisible(el: HTMLElement): boolean {
           return false;
         }
         const aRect = cur.getBoundingClientRect();
-        if ((aRect.width > 0 && aRect.width < 20) || (aRect.height > 0 && aRect.height < 14)) {
-          return false;
+        if (aRect.width > 0 || aRect.height > 0) {
+          if (aRect.width < 20 || aRect.height < 14) {
+            return false;
+          }
+          visLeft = Math.max(visLeft, aRect.left);
+          visTop = Math.max(visTop, aRect.top);
+          visRight = Math.min(visRight, aRect.right);
+          visBottom = Math.min(visBottom, aRect.bottom);
+          if (visRight - visLeft < 20 || visBottom - visTop < 14) {
+            return false;
+          }
         }
       }
     }
@@ -136,7 +316,8 @@ export function isElementVisible(el: HTMLElement): boolean {
 }
 
 /**
- * Verifies the input is visible and not obscured by a clickjacking overlay at its center.
+ * Verifies the input is visible and not obscured by a clickjacking overlay at its center,
+ * walking through any enclosing shadow hosts up to the document and checking pointer-events: none covers.
  */
 export function isInputAccessibleAtPoint(
   input: HTMLInputElement,
@@ -144,7 +325,6 @@ export function isInputAccessibleAtPoint(
 ): boolean {
   if (!isElementVisible(input)) return false;
 
-  if (typeof document.elementFromPoint !== 'function') return true;
   const rect = input.getBoundingClientRect();
   const cx = rect.left + rect.width / 2;
   const cy = rect.top + rect.height / 2;
@@ -153,22 +333,40 @@ export function isInputAccessibleAtPoint(
     return false;
   }
 
-  const root = input.getRootNode();
-  const hit =
-    root instanceof ShadowRoot && typeof root.elementFromPoint === 'function'
-      ? root.elementFromPoint(cx, cy)
-      : document.elementFromPoint(cx, cy);
+  if (typeof document.elementFromPoint === 'function') {
+    let target: HTMLElement = input;
+    while (true) {
+      const root = target.getRootNode();
+      const hit =
+        root instanceof ShadowRoot && typeof root.elementFromPoint === 'function'
+          ? root.elementFromPoint(cx, cy)
+          : document.elementFromPoint(cx, cy);
 
-  if (hit === input || (hit && hit === ignoreHost) || (hit && input.contains(hit))) {
-    return true;
+      const isAllowedHit =
+        hit === target ||
+        (hit !== null && hit === ignoreHost) ||
+        (hit !== null && target.contains(hit)) ||
+        (target === input &&
+          hit instanceof HTMLLabelElement &&
+          (hit.control === input || hit.contains(input)));
+
+      if (!isAllowedHit) {
+        return false;
+      }
+
+      if (root instanceof ShadowRoot && root.host instanceof HTMLElement) {
+        target = root.host;
+      } else {
+        break;
+      }
+    }
   }
 
-  // Allow associated <label> covering/wrapping the input
-  if (hit instanceof HTMLLabelElement && (hit.control === input || hit.contains(input))) {
-    return true;
+  if (isOccludedByPointerEventsNoneCover(input, cx, cy, ignoreHost)) {
+    return false;
   }
 
-  return false;
+  return true;
 }
 
 function getFieldTextSignals(input: HTMLInputElement): string {

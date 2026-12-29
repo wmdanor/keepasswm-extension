@@ -14,7 +14,6 @@ import {
 } from './autofill-ui';
 import {
   fillInputValue,
-  isElementVisible,
   isInputAccessibleAtPoint,
   isSideButton,
   scanDocumentForFields,
@@ -70,7 +69,9 @@ function setState(patch: Partial<OverlayState>): void {
   const hasNewEntries =
     state.popoverOpen &&
     state.entries.map((e) => e.uuid).join() !== previous.entries.map((e) => e.uuid).join();
-  if (opened || hasNewEntries || state.activeField?.input !== previous.activeField?.input) {
+  const statusPhaseChanged =
+    state.popoverOpen && state.status?.phase !== previous.status?.phase;
+  if (opened || hasNewEntries || statusPhaseChanged || state.activeField?.input !== previous.activeField?.input) {
     popoverChangedAt = Date.now();
   }
   const newSaveCard = state.pendingSave !== null && state.pendingSave.id !== previous.pendingSave?.id;
@@ -177,7 +178,7 @@ function fillField(input: HTMLInputElement, value: string): void {
 }
 
 function fillVisible(input: HTMLInputElement | null, value: string | undefined | null): boolean {
-  if (!input || !value || !isElementVisible(input)) return false;
+  if (!input || !value || !isInputAccessibleAtPoint(input, overlay.getHostElement())) return false;
   fillField(input, value);
   return true;
 }
@@ -195,7 +196,7 @@ function isFilledLogin(login: string, password: string): boolean {
   return !login || !filledName || filledName === login.toLowerCase();
 }
 
-/** Fills the visible fields of a login form and reports whether anything was filled. */
+/** Fills the visible, unobstructed fields of a login form and reports whether anything was filled. */
 async function fillEntry(
   entry: LoginEntry,
   targetField: DetectedField | null,
@@ -207,7 +208,7 @@ async function fillEntry(
   if (!group) return false;
 
   const fillTotp = async (input: HTMLInputElement | null): Promise<boolean> => {
-    if (!input) return false;
+    if (!input || !isInputAccessibleAtPoint(input, overlay.getHostElement())) return false;
     const code =
       entry.totp ||
       (entry.uuid
@@ -301,6 +302,7 @@ const callbacks: OverlayCallbacks = {
   },
 
   onUnlockClick: () => {
+    if (!isDeliberate(popoverChangedAt)) return;
     setState({ loadingEntries: true });
     void sendBg<ConnectionStatus>({ type: 'WAKE', triggerUnlock: true })
       .then((status) => {
@@ -315,6 +317,7 @@ const callbacks: OverlayCallbacks = {
   },
 
   onReconnectClick: () => {
+    if (!isDeliberate(popoverChangedAt)) return;
     setState({ loadingEntries: true });
     void sendBg<ConnectionStatus>({ type: 'WAKE', triggerUnlock: false })
       .then((status) => {
@@ -329,6 +332,7 @@ const callbacks: OverlayCallbacks = {
   },
 
   onAssociateClick: () => {
+    if (!isDeliberate(popoverChangedAt)) return;
     setState({ loadingEntries: true });
     void sendBg<ConnectionStatus>({ type: 'ASSOCIATE' })
       .then((status) => {

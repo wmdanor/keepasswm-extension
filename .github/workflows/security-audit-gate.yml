@@ -1,7 +1,7 @@
 name: "Transparent Security Audit Gate"
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      # Check out the base branch gate script instead of PR head code; branch protection guards workflow edits.
+      # Runs from trusted main via pull_request_target and checks out only main (never PR head code).
       - name: Checkout trusted gate script from main
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

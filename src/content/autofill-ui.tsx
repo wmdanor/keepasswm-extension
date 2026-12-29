@@ -405,12 +405,15 @@ function OverlayApp({
 const HOST_STYLE: Readonly<Record<string, string>> = {
   display: 'block',
   position: 'fixed',
-  inset: '0 auto auto 0',
-  width: '0',
-  height: '0',
-  margin: '0',
-  padding: '0',
-  border: '0',
+  top: '0px',
+  left: '0px',
+  right: 'auto',
+  bottom: 'auto',
+  width: '0px',
+  height: '0px',
+  margin: '0px',
+  padding: '0px',
+  border: '0px',
   overflow: 'visible',
   background: 'transparent',
   'z-index': '2147483647',
@@ -421,7 +424,9 @@ const HOST_STYLE: Readonly<Record<string, string>> = {
   'backdrop-filter': 'none',
   'mix-blend-mode': 'normal',
   'clip-path': 'none',
+  clip: 'auto',
   mask: 'none',
+  'mask-image': 'none',
   transform: 'none',
   translate: 'none',
   rotate: 'none',
@@ -429,24 +434,62 @@ const HOST_STYLE: Readonly<Record<string, string>> = {
   perspective: 'none',
   contain: 'none',
   'content-visibility': 'visible',
+  zoom: '1',
   animation: 'none',
   transition: 'none',
 };
+
+/** Longhand inline !important properties verified directly on the host before trusting user actions. */
+const VERIFIED_HOST_PROPERTIES: ReadonlyArray<readonly [string, string]> = [
+  ['display', 'block'],
+  ['position', 'fixed'],
+  ['top', '0px'],
+  ['left', '0px'],
+  ['overflow', 'visible'],
+  ['z-index', '2147483647'],
+  ['opacity', '1'],
+  ['visibility', 'visible'],
+  ['pointer-events', 'auto'],
+  ['filter', 'none'],
+  ['backdrop-filter', 'none'],
+  ['mix-blend-mode', 'normal'],
+  ['clip-path', 'none'],
+  ['clip', 'auto'],
+  ['mask-image', 'none'],
+  ['transform', 'none'],
+  ['translate', 'none'],
+  ['rotate', 'none'],
+  ['scale', 'none'],
+  ['perspective', 'none'],
+  ['contain', 'none'],
+  ['content-visibility', 'visible'],
+  ['zoom', '1'],
+];
+
+function hasOtherTopLayerElement(root: Document | ShadowRoot, host: HTMLElement): boolean {
+  for (const selector of [':modal', ':popover-open']) {
+    try {
+      if (Array.from(root.querySelectorAll(selector)).some((el) => el !== host)) {
+        return true;
+      }
+    } catch {
+      // Ignore unsupported pseudo-classes in minimal DOM implementations
+    }
+  }
+  return false;
+}
 
 /**
  * Whether the page has something of its own in the top layer, where it may be painted over ours
  * while letting clicks through. The browser does not say what is on top, so any of it counts.
  */
 function pageUsesTopLayer(host: HTMLElement): boolean {
-  if (document.fullscreenElement && document.fullscreenElement !== document.documentElement) {
+  if (document.fullscreenElement) {
     return true;
   }
-  if (typeof host.showPopover !== 'function') return false;
-  const hasOpenPopover = (root: Document | ShadowRoot) =>
-    Array.from(root.querySelectorAll(':popover-open')).some((el) => el !== host);
-  if (hasOpenPopover(document)) return true;
+  if (hasOtherTopLayerElement(document, host)) return true;
   for (const shadow of shadowRootsUnder(document)) {
-    if (hasOpenPopover(shadow)) return true;
+    if (hasOtherTopLayerElement(shadow, host)) return true;
   }
   return false;
 }
@@ -533,13 +576,7 @@ export class ShadowOverlayHost {
     const host = this.hostEl;
     if (!host || host.parentElement !== document.documentElement) return false;
     if (typeof host.showPopover === 'function' && !host.matches(':popover-open')) return false;
-    for (const [name, value] of Object.entries({
-      opacity: '1',
-      visibility: 'visible',
-      filter: 'none',
-      transform: 'none',
-      'clip-path': 'none',
-    })) {
+    for (const [name, value] of VERIFIED_HOST_PROPERTIES) {
       if (
         host.style.getPropertyValue(name) !== value ||
         host.style.getPropertyPriority(name) !== 'important'
@@ -547,7 +584,7 @@ export class ShadowOverlayHost {
         return false;
       }
     }
-    if (!isElementUnaltered(document.documentElement)) return false;
+    if (!isElementUnaltered(host) || !isElementUnaltered(document.documentElement)) return false;
     return !pageUsesTopLayer(host);
   }
 

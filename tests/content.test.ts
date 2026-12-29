@@ -57,7 +57,7 @@ beforeAll(async () => {
   // happy-dom does not mark the focus events it fires as trusted, as a browser does
   document.addEventListener('focusin', (e) => Object.defineProperty(e, 'isTrusted', { value: true }), true);
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 220, 34));
-  Object.defineProperty(document, 'elementFromPoint', { value: undefined });
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: undefined });
   vi.stubGlobal('browser', {
     runtime: {
       sendMessage: async (req: BgRequest) => {
@@ -176,4 +176,62 @@ it('reports a submitted login as saved only while it is the one that was filled'
   onMessage({ type: 'STATUS_CHANGED', status: { phase: 'locked' } });
   expect(submit()).toMatchObject({ alreadySaved: false });
   onMessage({ type: 'STATUS_CHANGED', status: { phase: 'ready' } });
+});
+
+it('refuses to fill occluded password and TOTP fields and skips GET_TOTP when TOTP field is covered', async () => {
+  document.body.innerHTML = `<form action="/login">
+    <input name="username" autocomplete="username">
+    <input name="password" type="password" autocomplete="current-password">
+    <input name="otp" type="text" autocomplete="one-time-code">
+  </form><div id="cover"></div>`;
+  const inputs = Array.from(document.querySelectorAll('input'));
+  const [userEl, passEl, otpEl] = inputs as [HTMLInputElement, HTMLInputElement, HTMLInputElement];
+  const cover = document.getElementById('cover')!;
+  await vi.waitFor(() => expect(overlay.state?.fields.some((f) => f.input === otpEl)).toBe(true));
+
+  const prevEfp = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+  Object.defineProperty(document, 'elementFromPoint', {
+    configurable: true,
+    value: (x: number, y: number) => {
+      void x;
+      void y;
+      return cover;
+    },
+  });
+  try {
+    sent.length = 0;
+    const filled = await onMessage({
+      type: 'CMD_FILL_CREDENTIALS',
+      expectedOrigin: window.origin,
+      entry,
+      mode: 'credentials',
+    });
+    expect(filled).toBe(false);
+    expect(userEl.value).toBe('');
+    expect(passEl.value).toBe('');
+    expect(otpEl.value).toBe('');
+    expect(sent.some((m) => m.type === 'GET_TOTP')).toBe(false);
+  } finally {
+    if (prevEfp) {
+      Object.defineProperty(document, 'elementFromPoint', prevEfp);
+    } else {
+      Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: undefined });
+    }
+  }
+});
+
+it('guards Unlock, Reconnect, and Associate CTAs against hasty clicks before MIN_REACTION_MS', async () => {
+  click(username);
+  await vi.waitFor(() => expect(overlay.state?.popoverOpen).toBe(true));
+  sent.length = 0;
+  // Immediate clicks before 350ms reaction window must be ignored
+  overlay.callbacks!.onUnlockClick();
+  overlay.callbacks!.onReconnectClick();
+  overlay.callbacks!.onAssociateClick();
+  expect(sent.filter((m) => m.type === 'WAKE' || m.type === 'ASSOCIATE')).toHaveLength(0);
+
+  await vi.advanceTimersByTimeAsync(400);
+  overlay.callbacks!.onUnlockClick();
+  expect(sent.some((m) => m.type === 'WAKE' && m.triggerUnlock)).toBe(true);
+  overlay.callbacks!.onClosePopover();
 });

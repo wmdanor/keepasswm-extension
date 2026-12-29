@@ -183,4 +183,163 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
     expect(overlay.isPresentedToUser()).toBe(false);
     host.remove();
   });
+
+  it('rejects host and documentElement CSS disguise tampering (mask-image, translate, scale, zoom, mix-blend-mode, clip)', () => {
+    const overlay = new ShadowOverlayHost();
+    overlay.ensureMounted('light');
+    const host = overlay.getHostElement()!;
+    expect(overlay.isPresentedToUser()).toBe(true);
+
+    const hostOverrides: Array<[string, string]> = [
+      ['mask-image', 'linear-gradient(transparent, transparent)'],
+      ['translate', '9999px 0px'],
+      ['scale', '0.01'],
+      ['rotate', '180deg'],
+      ['mix-blend-mode', 'difference'],
+      ['zoom', '0.01'],
+      ['content-visibility', 'hidden'],
+      ['clip', 'rect(0px, 0px, 0px, 0px)'],
+      ['display', 'none'],
+      ['top', '9999px'],
+    ];
+    for (const [prop, val] of hostOverrides) {
+      host.style.setProperty(prop, val, 'important');
+      expect(overlay.isPresentedToUser(), `host ${prop}: ${val}`).toBe(false);
+      overlay.ensureMounted('light');
+      expect(overlay.isPresentedToUser()).toBe(true);
+    }
+
+    const rootOverrides: Array<[string, string]> = [
+      ['mask-image', 'linear-gradient(transparent, transparent)'],
+      ['mix-blend-mode', 'multiply'],
+      ['clip-path', 'inset(50%)'],
+      ['transform', 'scale(0.1)'],
+      ['translate', '500px 0px'],
+      ['scale', '0.1'],
+      ['zoom', '0.5'],
+    ];
+    for (const [prop, val] of rootOverrides) {
+      document.documentElement.style.setProperty(prop, val);
+      expect(overlay.isPresentedToUser(), `root ${prop}: ${val}`).toBe(false);
+      document.documentElement.style.removeProperty(prop);
+      expect(overlay.isPresentedToUser()).toBe(true);
+    }
+
+    host.remove();
+  });
+
+  it('rejects overlay presentation when a page modal dialog or fullscreen element uses the top layer', () => {
+    const overlay = new ShadowOverlayHost();
+    overlay.ensureMounted('light');
+    const host = overlay.getHostElement()!;
+    expect(overlay.isPresentedToUser()).toBe(true);
+
+    const dialog = document.createElement('dialog');
+    document.body.appendChild(dialog);
+    const origQsa = document.querySelectorAll.bind(document);
+    const qsaSpy = vi.spyOn(document, 'querySelectorAll').mockImplementation((selector: string) => {
+      if (selector === ':modal') return [dialog] as unknown as NodeListOf<Element>;
+      return origQsa(selector);
+    });
+    expect(overlay.isPresentedToUser()).toBe(false);
+    qsaSpy.mockRestore();
+    dialog.remove();
+    expect(overlay.isPresentedToUser()).toBe(true);
+
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      value: document.documentElement,
+    });
+    expect(overlay.isPresentedToUser()).toBe(false);
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      value: null,
+    });
+    expect(overlay.isPresentedToUser()).toBe(true);
+
+    host.remove();
+  });
+
+  it('rejects off-screen, overflow-shifted, clip-path, and mask-image hidden inputs', () => {
+    // Off-screen input (left: -9999px)
+    const offscreen = document.createElement('input');
+    offscreen.type = 'password';
+    document.body.appendChild(offscreen);
+    mockRect(offscreen, 220, 34, 100, -9999);
+    expect(isElementVisible(offscreen)).toBe(false);
+
+    // Input shifted outside an overflow: hidden ancestor
+    const clipParent = document.createElement('div');
+    clipParent.style.overflow = 'hidden';
+    const shifted = document.createElement('input');
+    shifted.type = 'password';
+    clipParent.appendChild(shifted);
+    document.body.appendChild(clipParent);
+    mockRect(clipParent, 200, 40, 100, 100);
+    mockRect(shifted, 200, 34, 100, 400);
+    expect(isElementVisible(shifted)).toBe(false);
+
+    // Non-exact clip-path and mask-image
+    const clipped = document.createElement('input');
+    clipped.type = 'password';
+    clipped.style.clipPath = 'inset(50%)';
+    document.body.appendChild(clipped);
+    mockRect(clipped);
+    expect(isElementVisible(clipped)).toBe(false);
+
+    const masked = document.createElement('input');
+    masked.type = 'password';
+    masked.style.setProperty('mask-image', 'linear-gradient(transparent, transparent)');
+    document.body.appendChild(masked);
+    mockRect(masked);
+    expect(isElementVisible(masked)).toBe(false);
+  });
+
+  it('rejects opaque pointer-events: none clickjacking covers and occluded outer shadow hosts', () => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+    // Hidden opacity:0 pointer-events:none wrapper must NOT false-positive
+    const hiddenBackdrop = document.createElement('div');
+    hiddenBackdrop.style.position = 'fixed';
+    hiddenBackdrop.style.pointerEvents = 'none';
+    hiddenBackdrop.style.backgroundColor = 'rgb(255, 255, 255)';
+    hiddenBackdrop.style.opacity = '0';
+    document.body.appendChild(hiddenBackdrop);
+    mockRect(hiddenBackdrop, 400, 200, 50, 50);
+    expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+    // Visible opaque pointer-events:none cover over the input center MUST be rejected
+    hiddenBackdrop.style.opacity = '1';
+    expect(isInputAccessibleAtPoint(input)).toBe(false);
+    hiddenBackdrop.remove();
+    efpSpy.mockRestore();
+
+    // Input inside a shadow root whose outer host is occluded in the document
+    const shadowHost = document.createElement('div');
+    document.body.appendChild(shadowHost);
+    const shadow = shadowHost.attachShadow({ mode: 'open' });
+    const shadowInput = document.createElement('input');
+    shadowInput.type = 'password';
+    shadow.appendChild(shadowInput);
+    mockRect(shadowInput, 220, 34, 100, 100);
+
+    const blocker = document.createElement('div');
+    document.body.appendChild(blocker);
+    Object.defineProperty(shadow, 'elementFromPoint', {
+      configurable: true,
+      value: vi.fn().mockReturnValue(shadowInput),
+    });
+    const docEfp = vi.spyOn(document, 'elementFromPoint').mockReturnValue(blocker);
+    expect(isInputAccessibleAtPoint(shadowInput)).toBe(false);
+
+    docEfp.mockReturnValue(shadowHost);
+    expect(isInputAccessibleAtPoint(shadowInput)).toBe(true);
+    docEfp.mockRestore();
+  });
 });
