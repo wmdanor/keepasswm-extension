@@ -9,6 +9,7 @@ import {
 } from '@shared/types';
 import {
   ShadowOverlayHost,
+  computePopoverRect,
   type OverlayCallbacks,
   type OverlayState,
 } from './autofill-ui';
@@ -48,20 +49,20 @@ let repositionScheduled = false;
 let entriesFetchedAt = 0;
 const ENTRIES_CACHE_MS = 10_000;
 
-let lastPopoverAnchor: { top: number; left: number; bottom: number } | null = null;
+let lastPopoverAnchor: { top: number; left: number; width: number } | null = null;
 
 function renderOverlay(): void {
   if (state.popoverOpen && state.activeField) {
-    const rect = state.activeField.input.getBoundingClientRect();
+    const pos = computePopoverRect(state.activeField.input);
     if (!lastPopoverAnchor) {
-      lastPopoverAnchor = { top: rect.top, left: rect.left, bottom: rect.bottom };
+      lastPopoverAnchor = pos;
     } else if (
-      Math.abs(rect.top - lastPopoverAnchor.top) >= 4 ||
-      Math.abs(rect.left - lastPopoverAnchor.left) >= 4 ||
-      Math.abs(rect.bottom - lastPopoverAnchor.bottom) >= 4
+      Math.abs(pos.top - lastPopoverAnchor.top) >= 4 ||
+      Math.abs(pos.left - lastPopoverAnchor.left) >= 4 ||
+      Math.abs(pos.width - lastPopoverAnchor.width) >= 4
     ) {
       popoverChangedAt = Date.now();
-      lastPopoverAnchor = { top: rect.top, left: rect.left, bottom: rect.bottom };
+      lastPopoverAnchor = pos;
     }
   } else {
     lastPopoverAnchor = null;

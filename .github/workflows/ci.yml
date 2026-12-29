@@ -146,13 +146,27 @@ jobs:
                   or re.search(r"(?m)^on:\s*(?:pull_request_target\b|\[[^\]]*\bpull_request_target\b)", clean_text)
               )
               if has_prt:
-                  # Inspect each actions/checkout@ step block individually
+                  # Inspect each full YAML step block containing actions/checkout@
                   for idx, ln in enumerate(clean_lines):
                       m = re.match(r"^(\s*)(?:-\s*)?uses:\s*actions/checkout@", ln)
                       if not m:
                           continue
                       step_indent = len(m.group(1))
-                      block = [ln]
+                      start = idx
+                      if not re.match(r"^\s*-\s+", ln):
+                          # Walk backward to the enclosing "- " step list marker
+                          for prev_idx in range(idx - 1, -1, -1):
+                              prev_ln = clean_lines[prev_idx]
+                              if not prev_ln.strip():
+                                  continue
+                              prev_indent = len(prev_ln) - len(prev_ln.lstrip())
+                              if prev_indent < step_indent and re.match(r"^\s*-\s+", prev_ln):
+                                  start = prev_idx
+                                  step_indent = prev_indent
+                                  break
+                              if prev_indent < step_indent:
+                                  break
+                      block = clean_lines[start : idx + 1]
                       for next_ln in clean_lines[idx + 1 :]:
                           if next_ln.strip() and len(next_ln) - len(next_ln.lstrip()) <= step_indent and re.match(r"^\s*-\s+", next_ln):
                               break

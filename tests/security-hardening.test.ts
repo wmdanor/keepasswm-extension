@@ -858,6 +858,254 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       cover.remove();
     }
   });
+
+  it('catches pointer-events:none host pseudos, positioned ancestor ::before, slotted shadow covers, scrolled/transformed/outset pseudos, static stacking contexts, and DOM clobbering', () => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.style.position = 'relative';
+    input.style.zIndex = '1';
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      // 1. Preceding pointer-events:none static host with fixed z-index:9999 ::after MUST be caught
+      const peNoneHost = document.createElement('div');
+      peNoneHost.style.pointerEvents = 'none';
+      document.body.insertBefore(peNoneHost, input);
+      mockRect(peNoneHost, 0, 0, 0, 0);
+
+      const origGcs = window.getComputedStyle.bind(window);
+      let mode: 'host-pseudo' | 'ancestor-before' | 'scrolled-decor' | 'pseudo-outset' | 'pseudo-transform' | 'pseudo-relative' =
+        'host-pseudo';
+
+      const form = document.createElement('form');
+      form.style.position = 'relative';
+      const innerInput = document.createElement('input');
+      innerInput.type = 'password';
+      form.appendChild(innerInput);
+      document.body.appendChild(form);
+      mockRect(form, 300, 100, 80, 80);
+      mockRect(innerInput, 220, 34, 100, 100);
+
+      const decorTop = document.createElement('div');
+      document.body.appendChild(decorTop);
+      mockRect(decorTop, 0, 0, -500, 0);
+
+      const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+        if (mode === 'host-pseudo' && el === peNoneHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'fixed',
+            top: '0px',
+            left: '0px',
+            width: '1000px',
+            height: '1000px',
+            zIndex: '9999',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        if (mode === 'ancestor-before' && el === form && pseudo === '::before') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'absolute',
+            top: '0px',
+            left: '0px',
+            width: '300px',
+            height: '100px',
+            zIndex: 'auto',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        if (mode === 'scrolled-decor' && el === decorTop && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'absolute',
+            top: '0px',
+            left: '0px',
+            width: '1000px',
+            height: '200px',
+            zIndex: '999',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        if (mode === 'pseudo-outset' && el === peNoneHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'transparent',
+            backgroundImage: 'none',
+            boxShadow: '0px 0px 0px 500px rgb(255, 255, 255)',
+            position: 'fixed',
+            top: '0px',
+            left: '0px',
+            width: '0px',
+            height: '0px',
+            zIndex: '9999',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        if (mode === 'pseudo-transform' && el === peNoneHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'fixed',
+            top: '-500px',
+            left: '0px',
+            width: '400px',
+            height: '200px',
+            transform: 'translateY(550px)',
+            zIndex: '9999',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        if (mode === 'pseudo-relative' && el === peNoneHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'relative',
+            top: '90px',
+            left: '90px',
+            width: '300px',
+            height: '100px',
+            zIndex: '9999',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        return origGcs(el, pseudo);
+      });
+
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+
+        // 2. Positioned ancestor <form> (z-index: auto) with ::before covering static <input>
+        mode = 'ancestor-before';
+        efpSpy.mockReturnValue(innerInput);
+        expect(isInputAccessibleAtPoint(innerInput)).toBe(false);
+
+        // 3. Scrolled page: top-of-document absolute ::after (top:0 height:200px) scrolled offscreen
+        //    at scrollY=1000 MUST NOT block an input at viewport y=100
+        mode = 'scrolled-decor';
+        efpSpy.mockReturnValue(input);
+        const origScrollY = Object.getOwnPropertyDescriptor(window, 'scrollY');
+        Object.defineProperty(window, 'scrollY', { configurable: true, value: 1000 });
+        try {
+          expect(isInputAccessibleAtPoint(input)).toBe(true);
+        } finally {
+          if (origScrollY) {
+            Object.defineProperty(window, 'scrollY', origScrollY);
+          } else {
+            Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 });
+          }
+        }
+
+        // 4. 0x0 pseudo-element with outset box-shadow covering input
+        mode = 'pseudo-outset';
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+
+        // 5. Transformed offscreen pseudo-element shifted onto input
+        mode = 'pseudo-transform';
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+
+        // 6. position: relative pseudo-element shifted outside hostRect onto input
+        mode = 'pseudo-relative';
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        gcsSpy.mockRestore();
+        peNoneHost.remove();
+        form.remove();
+        decorTop.remove();
+      }
+
+      // 7. Preceding static cover with will-change: transform (stacking context) paints above static input
+      const staticInput = document.createElement('input');
+      staticInput.type = 'password';
+      const willChangeCover = document.createElement('div');
+      willChangeCover.style.pointerEvents = 'none';
+      willChangeCover.style.willChange = 'transform';
+      willChangeCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(willChangeCover);
+      document.body.appendChild(staticInput);
+      mockRect(willChangeCover, 300, 100, 80, 80);
+      mockRect(staticInput, 220, 34, 100, 100);
+      efpSpy.mockReturnValue(staticInput);
+      expect(isInputAccessibleAtPoint(staticInput)).toBe(false);
+      willChangeCover.remove();
+      staticInput.remove();
+
+      // 8. Slotted light-DOM input covered by a shadow-DOM cover after <slot> MUST be rejected
+      const slotHost = document.createElement('div');
+      const shadow = slotHost.attachShadow({ mode: 'open' });
+      const slot = document.createElement('slot');
+      const shadowCover = document.createElement('div');
+      shadowCover.style.position = 'relative';
+      shadowCover.style.pointerEvents = 'none';
+      shadowCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      shadow.appendChild(slot);
+      shadow.appendChild(shadowCover);
+      const slottedInput = document.createElement('input');
+      slottedInput.type = 'password';
+      slottedInput.style.position = 'relative';
+      slotHost.appendChild(slottedInput);
+      document.body.appendChild(slotHost);
+      mockRect(slotHost, 300, 100, 80, 80);
+      mockRect(shadowCover, 300, 100, 80, 80);
+      mockRect(slottedInput, 220, 34, 100, 100);
+      efpSpy.mockReturnValue(slottedInput);
+      expect(isInputAccessibleAtPoint(slottedInput)).toBe(false);
+      slotHost.remove();
+
+      // 9. DOM clobbering <form><input name="openOrClosedShadowRoot"></form> must not break scanning
+      const clobberForm = document.createElement('form');
+      const clobberInput = document.createElement('input');
+      clobberInput.type = 'password';
+      clobberInput.name = 'openOrClosedShadowRoot';
+      clobberForm.appendChild(clobberInput);
+      document.body.appendChild(clobberForm);
+      mockRect(clobberInput, 220, 34, 100, 100);
+      expect(() => scanDocumentForFields(document)).not.toThrow();
+      clobberForm.remove();
+    } finally {
+      efpSpy.mockRestore();
+      input.remove();
+    }
+  });
 });
 
 

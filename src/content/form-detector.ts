@@ -47,9 +47,9 @@ const MIN_EFFECTIVE_OPACITY = 0.85;
 
 /** The shadow root of an element, including a closed one, which only extensions can open. */
 function shadowRootOf(el: Element): ShadowRoot | null {
-  const firefoxShadow = (el as Element & { openOrClosedShadowRoot?: ShadowRoot | null })
+  const firefoxShadow = (el as Element & { openOrClosedShadowRoot?: unknown })
     .openOrClosedShadowRoot;
-  if (firefoxShadow) return firefoxShadow;
+  if (firefoxShadow instanceof ShadowRoot) return firefoxShadow;
   const domApi = (
     globalThis as typeof globalThis & {
       browser?: { dom?: { openOrClosedShadowRoot?: (node: Element) => ShadowRoot | null } };
@@ -58,12 +58,12 @@ function shadowRootOf(el: Element): ShadowRoot | null {
   if (typeof domApi?.openOrClosedShadowRoot === 'function') {
     try {
       const shadow = domApi.openOrClosedShadowRoot(el);
-      if (shadow) return shadow;
+      if (shadow instanceof ShadowRoot) return shadow;
     } catch {
       // Ignore elements ineligible for shadow roots
     }
   }
-  return el.shadowRoot;
+  return el.shadowRoot instanceof ShadowRoot ? el.shadowRoot : null;
 }
 
 export function* shadowRootsUnder(
@@ -215,11 +215,11 @@ function splitCssLayers(raw: string): string[] {
   return layers;
 }
 
-function hasOpaqueBoxShadow(rawShadow: string): boolean {
+function hasOpaqueInsetBoxShadow(rawShadow: string): boolean {
   const raw = rawShadow.trim().toLowerCase();
   if (!raw || raw === 'none') return false;
   for (const layer of splitCssLayers(raw)) {
-    if (!layer) continue;
+    if (!layer || !/\binset\b/.test(layer)) continue;
     const colorMatch = layer.match(/(?:rgba?|hsla?)\([^)]+\)/);
     if (colorMatch && isTransparentColor(colorMatch[0])) continue;
     if (/\btransparent\b/.test(layer)) continue;
@@ -242,6 +242,18 @@ function hasOutsetBoxShadowAtPoint(
 ): boolean {
   const raw = (style.boxShadow || '').trim().toLowerCase();
   if (!raw || raw === 'none') return false;
+
+  // CSS clips outset box-shadows outside the element's border box. Still fail closed for
+  // tiny boxes (<= 8px) where a wide spread could visually cover the entire input around a
+  // single transparent pixel at the center probe.
+  const insideLargeBorderBox =
+    rect.width > 8 &&
+    rect.height > 8 &&
+    cx > rect.left &&
+    cx < rect.right &&
+    cy > rect.top &&
+    cy < rect.bottom;
+  if (insideLargeBorderBox) return false;
 
   for (const layer of splitCssLayers(raw)) {
     if (!layer || /\binset\b/.test(layer)) continue;
@@ -275,22 +287,211 @@ interface PseudoHit {
   style: CSSStyleDeclaration;
 }
 
-function findAbsoluteContainingRect(el: Element, hostRect: DOMRect): DOMRect {
+function createsTransformContainingBlock(cs: CSSStyleDeclaration): boolean {
+  if (cs.transform && cs.transform !== 'none') return true;
+  if (cs.filter && cs.filter !== 'none') return true;
+  if (hasBackdropFilter(cs)) return true;
+  for (const prop of ['translate', 'rotate', 'scale', 'perspective']) {
+    const val = cs.getPropertyValue(prop).trim().toLowerCase();
+    if (val && val !== 'none') return true;
+  }
+  const contain = cs.getPropertyValue('contain').trim().toLowerCase();
+  if (
+    contain &&
+    (contain.includes('layout') ||
+      contain.includes('paint') ||
+      contain === 'strict' ||
+      contain === 'content')
+  ) {
+    return true;
+  }
+  const willChange = cs.getPropertyValue('will-change').trim().toLowerCase();
+  if (
+    willChange &&
+    (willChange.includes('transform') ||
+      willChange.includes('perspective') ||
+      willChange.includes('filter'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function findContainingRect(el: Element, hostRect: DOMRect, isFixed: boolean): DOMRect {
   let cur: Element | null = el;
   while (cur) {
     const cs = window.getComputedStyle(cur);
     if (
-      (cs.position && cs.position !== 'static') ||
-      (cs.transform && cs.transform !== 'none') ||
-      (cs.filter && cs.filter !== 'none') ||
-      hasBackdropFilter(cs)
+      (!isFixed && cs.position && cs.position !== 'static') ||
+      createsTransformContainingBlock(cs)
     ) {
       return cur === el ? hostRect : cur.getBoundingClientRect();
     }
     const root: Node = cur.getRootNode();
     cur = cur.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
   }
-  return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+  return isFixed
+    ? new DOMRect(0, 0, window.innerWidth, window.innerHeight)
+    : new DOMRect(-window.scrollX, -window.scrollY, window.innerWidth, window.innerHeight);
+}
+
+function parseLengthPx(raw: string | undefined, basis: number): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'none' || trimmed === 'auto') return 0;
+  if (trimmed.endsWith('%')) {
+    const pct = Number.parseFloat(trimmed);
+    return Number.isFinite(pct) ? (pct / 100) * basis : 0;
+  }
+  const val = Number.parseFloat(trimmed);
+  return Number.isFinite(val) ? val : 0;
+}
+
+function parseAngleDeg(raw: string): number {
+  const trimmed = raw.trim().toLowerCase();
+  const val = Number.parseFloat(trimmed);
+  if (!Number.isFinite(val)) return 0;
+  if (trimmed.endsWith('rad')) return (val * 180) / Math.PI;
+  if (trimmed.endsWith('grad')) return val * 0.9;
+  if (trimmed.endsWith('turn')) return val * 360;
+  return val;
+}
+
+function applyPseudoTransformToRect(ps: CSSStyleDeclaration, rect: DOMRect): DOMRect {
+  const transformRaw = (ps.transform || '').trim();
+  const translateRaw = ps.getPropertyValue('translate').trim().toLowerCase();
+  const rotateRaw = ps.getPropertyValue('rotate').trim().toLowerCase();
+  const scaleRaw = ps.getPropertyValue('scale').trim().toLowerCase();
+
+  const hasTransform = Boolean(transformRaw && transformRaw !== 'none');
+  const hasTranslate = Boolean(translateRaw && translateRaw !== 'none');
+  const hasRotate = Boolean(rotateRaw && rotateRaw !== 'none');
+  const hasScale = Boolean(scaleRaw && scaleRaw !== 'none');
+  if (!hasTransform && !hasTranslate && !hasRotate && !hasScale) {
+    return rect;
+  }
+
+  let originX = rect.left + rect.width / 2;
+  let originY = rect.top + rect.height / 2;
+  const originParts = (ps.transformOrigin || '').trim().split(/\s+/);
+  if (originParts.length >= 2) {
+    const ox = parseLengthPx(originParts[0], rect.width);
+    const oy = parseLengthPx(originParts[1], rect.height);
+    if (Number.isFinite(ox) && Number.isFinite(oy)) {
+      originX = rect.left + ox;
+      originY = rect.top + oy;
+    }
+  }
+
+  if (typeof DOMMatrix === 'function') {
+    try {
+      let matrix = new DOMMatrix().translate(originX, originY);
+      if (hasTranslate) {
+        const parts = translateRaw.split(/\s+/);
+        const tx = parseLengthPx(parts[0], rect.width);
+        const ty = parts[1] ? parseLengthPx(parts[1], rect.height) : 0;
+        matrix = matrix.translate(tx, ty);
+      }
+      if (hasRotate) {
+        const parts = rotateRaw.split(/\s+/);
+        const deg = parseAngleDeg(parts[parts.length - 1] ?? '0deg');
+        if (parts.length === 1) {
+          matrix = matrix.rotate(deg);
+        } else if (parts[0] === 'x') {
+          matrix = matrix.rotateAxisAngle(1, 0, 0, deg);
+        } else if (parts[0] === 'y') {
+          matrix = matrix.rotateAxisAngle(0, 1, 0, deg);
+        } else if (parts[0] === 'z') {
+          matrix = matrix.rotateAxisAngle(0, 0, 1, deg);
+        } else if (parts.length >= 4) {
+          matrix = matrix.rotateAxisAngle(
+            Number.parseFloat(parts[0]!) || 0,
+            Number.parseFloat(parts[1]!) || 0,
+            Number.parseFloat(parts[2]!) || 0,
+            deg,
+          );
+        }
+      }
+      if (hasScale) {
+        const parts = scaleRaw.split(/\s+/);
+        const parseScaleVal = (s: string | undefined, fallback: number): number => {
+          if (!s) return fallback;
+          const v = Number.parseFloat(s);
+          if (!Number.isFinite(v)) return fallback;
+          return s.endsWith('%') ? v / 100 : v;
+        };
+        const sx = parseScaleVal(parts[0], 1);
+        const sy = parseScaleVal(parts[1], sx);
+        matrix = matrix.scale(sx, sy);
+      }
+      if (hasTransform) {
+        matrix = matrix.multiply(new DOMMatrix(transformRaw));
+      }
+      matrix = matrix.translate(-originX, -originY);
+
+      const corners = [
+        matrix.transformPoint({ x: rect.left, y: rect.top }),
+        matrix.transformPoint({ x: rect.right, y: rect.top }),
+        matrix.transformPoint({ x: rect.left, y: rect.bottom }),
+        matrix.transformPoint({ x: rect.right, y: rect.bottom }),
+      ];
+      const xs = corners.map((p) => p.x);
+      const ys = corners.map((p) => p.y);
+      const minX = Math.min(...xs);
+      const maxX = Math.max(...xs);
+      const minY = Math.min(...ys);
+      const maxY = Math.max(...ys);
+      if (
+        Number.isFinite(minX) &&
+        Number.isFinite(maxX) &&
+        Number.isFinite(minY) &&
+        Number.isFinite(maxY)
+      ) {
+        return new DOMRect(minX, minY, Math.max(0, maxX - minX), Math.max(0, maxY - minY));
+      }
+    } catch {
+      // Fail closed if the transform string cannot be parsed by DOMMatrix
+      return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+    }
+  }
+
+  // Fallback for test environments without DOMMatrix (e.g. jsdom): handle common translations,
+  // otherwise fail closed to the viewport.
+  let dx = 0;
+  let dy = 0;
+  let handled = true;
+  if (hasTranslate) {
+    const parts = translateRaw.split(/\s+/);
+    dx += parseLengthPx(parts[0], rect.width);
+    dy += parts[1] ? parseLengthPx(parts[1], rect.height) : 0;
+  }
+  if (hasTransform) {
+    const m2d = transformRaw.match(
+      /^matrix\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)$/,
+    );
+    const t2d = transformRaw.match(/^translate\(\s*([^,)]+)(?:,\s*([^)]+))?\)$/);
+    const txOnly = transformRaw.match(/^translateX\(\s*([^)]+)\)$/);
+    const tyOnly = transformRaw.match(/^translateY\(\s*([^)]+)\)$/);
+    if (m2d && Number(m2d[1]) === 1 && Number(m2d[2]) === 0 && Number(m2d[3]) === 0 && Number(m2d[4]) === 1) {
+      dx += Number.parseFloat(m2d[5]!) || 0;
+      dy += Number.parseFloat(m2d[6]!) || 0;
+    } else if (t2d) {
+      dx += parseLengthPx(t2d[1], rect.width);
+      dy += parseLengthPx(t2d[2], rect.height);
+    } else if (txOnly) {
+      dx += parseLengthPx(txOnly[1], rect.width);
+    } else if (tyOnly) {
+      dy += parseLengthPx(tyOnly[1], rect.height);
+    } else {
+      handled = false;
+    }
+  }
+  if (hasRotate || hasScale) {
+    handled = false;
+  }
+  return handled
+    ? new DOMRect(rect.left + dx, rect.top + dy, rect.width, rect.height)
+    : new DOMRect(0, 0, window.innerWidth, window.innerHeight);
 }
 
 function getOpaquePseudosAtPoint(
@@ -299,15 +500,9 @@ function getOpaquePseudosAtPoint(
   cx: number,
   cy: number,
   requirePointerEventsNone: boolean,
+  hostPointerEvents = '',
 ): PseudoHit[] {
   const hits: PseudoHit[] = [];
-  const insideHost =
-    hostRect.width > 0 &&
-    hostRect.height > 0 &&
-    cx >= hostRect.left &&
-    cx <= hostRect.right &&
-    cy >= hostRect.top &&
-    cy <= hostRect.bottom;
 
   for (const pseudo of ['::before', '::after'] as const) {
     const ps = window.getComputedStyle(el, pseudo);
@@ -316,75 +511,118 @@ function getOpaquePseudosAtPoint(
     if (ps.display === 'none' || ps.visibility === 'hidden' || ps.visibility === 'collapse') {
       continue;
     }
-    if (requirePointerEventsNone && ps.pointerEvents !== 'none') continue;
+    const effectivePointerEvents = ps.pointerEvents || hostPointerEvents;
+    if (requirePointerEventsNone && effectivePointerEvents !== 'none') continue;
     const op = ps.opacity === '' ? 1 : Number(ps.opacity);
     if (Number.isFinite(op) && op <= 0.05) continue;
 
-    const opaque =
-      !isTransparentColor(ps.backgroundColor || '') ||
-      ((ps.backgroundImage || '').trim().toLowerCase() !== '' &&
-        (ps.backgroundImage || '').trim().toLowerCase() !== 'none') ||
-      hasOpaqueBoxShadow(ps.boxShadow || '') ||
-      hasBackdropFilter(ps) ||
-      (content !== '""' && content !== "''");
-    if (!opaque) continue;
+    const pw = Number.parseFloat(ps.width || '');
+    const ph = Number.parseFloat(ps.height || '');
+    const pt = Number.parseFloat(ps.top || '');
+    const pl = Number.parseFloat(ps.left || '');
+    const pr = Number.parseFloat(ps.right || '');
+    const pb = Number.parseFloat(ps.bottom || '');
+
+    const hExtra =
+      (Number.parseFloat(ps.borderLeftWidth || '0') || 0) +
+      (Number.parseFloat(ps.borderRightWidth || '0') || 0) +
+      (Number.parseFloat(ps.paddingLeft || '0') || 0) +
+      (Number.parseFloat(ps.paddingRight || '0') || 0);
+    const vExtra =
+      (Number.parseFloat(ps.borderTopWidth || '0') || 0) +
+      (Number.parseFloat(ps.borderBottomWidth || '0') || 0) +
+      (Number.parseFloat(ps.paddingTop || '0') || 0) +
+      (Number.parseFloat(ps.paddingBottom || '0') || 0);
+    const bw = Number.isFinite(pw) ? (ps.boxSizing === 'border-box' ? pw : pw + hExtra) : Number.NaN;
+    const bh = Number.isFinite(ph) ? (ps.boxSizing === 'border-box' ? ph : ph + vExtra) : Number.NaN;
 
     const pos = ps.position;
+    let pseudoRect: DOMRect;
     if (pos === 'fixed' || pos === 'absolute') {
-      const cb =
-        pos === 'fixed'
-          ? new DOMRect(0, 0, window.innerWidth, window.innerHeight)
-          : findAbsoluteContainingRect(el, hostRect);
-      const pw = Number.parseFloat(ps.width || '');
-      const ph = Number.parseFloat(ps.height || '');
-      const pt = Number.parseFloat(ps.top || '');
-      const pl = Number.parseFloat(ps.left || '');
-      const pr = Number.parseFloat(ps.right || '');
-      const pb = Number.parseFloat(ps.bottom || '');
-
+      const cb = findContainingRect(el, hostRect, pos === 'fixed');
       const left = Number.isFinite(pl)
         ? cb.left + pl
-        : Number.isFinite(pr) && Number.isFinite(pw)
-          ? cb.right - pr - pw
+        : Number.isFinite(pr) && Number.isFinite(bw)
+          ? cb.right - pr - bw
           : pos === 'fixed'
-            ? 0
+            ? cb.left
             : hostRect.left;
       const top = Number.isFinite(pt)
         ? cb.top + pt
-        : Number.isFinite(pb) && Number.isFinite(ph)
-          ? cb.bottom - pb - ph
+        : Number.isFinite(pb) && Number.isFinite(bh)
+          ? cb.bottom - pb - bh
           : pos === 'fixed'
-            ? 0
+            ? cb.top
             : hostRect.top;
-      const right = Number.isFinite(pw)
-        ? left + pw
+      const right = Number.isFinite(bw)
+        ? left + bw
         : Number.isFinite(pr)
           ? cb.right - pr
           : pos === 'fixed'
             ? cb.right
             : hostRect.right;
-      const bottom = Number.isFinite(ph)
-        ? top + ph
+      const bottom = Number.isFinite(bh)
+        ? top + bh
         : Number.isFinite(pb)
           ? cb.bottom - pb
           : pos === 'fixed'
             ? cb.bottom
             : hostRect.bottom;
-
-      if (right > left && bottom > top && cx >= left && cx <= right && cy >= top && cy <= bottom) {
-        hits.push({ pseudo, style: ps });
-      }
-      continue;
+      pseudoRect = new DOMRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
+    } else {
+      const dx =
+        pos === 'relative' || pos === 'sticky'
+          ? Number.isFinite(pl)
+            ? pl
+            : Number.isFinite(pr)
+              ? -pr
+              : 0
+          : 0;
+      const dy =
+        pos === 'relative' || pos === 'sticky'
+          ? Number.isFinite(pt)
+            ? pt
+            : Number.isFinite(pb)
+              ? -pb
+              : 0
+          : 0;
+      const width = Math.max(hostRect.width, Number.isFinite(bw) ? bw : 0);
+      const height = Math.max(hostRect.height, Number.isFinite(bh) ? bh : 0);
+      pseudoRect = new DOMRect(hostRect.left + dx, hostRect.top + dy, width, height);
     }
 
-    if (insideHost) {
+    pseudoRect = applyPseudoTransformToRect(ps, pseudoRect);
+
+    const insidePseudo =
+      pseudoRect.width > 0 &&
+      pseudoRect.height > 0 &&
+      cx >= pseudoRect.left &&
+      cx <= pseudoRect.right &&
+      cy >= pseudoRect.top &&
+      cy <= pseudoRect.bottom;
+
+    const bgImage = (ps.backgroundImage || '').trim().toLowerCase();
+    const paintsInside =
+      insidePseudo &&
+      (!isTransparentColor(ps.backgroundColor || '') ||
+        (bgImage !== '' && bgImage !== 'none') ||
+        hasBackdropFilter(ps) ||
+        hasOpaqueInsetBoxShadow(ps.boxShadow || '') ||
+        hasOpaqueBorderAtPoint(ps, pseudoRect, cx, cy) ||
+        (content !== '""' && content !== "''"));
+
+    const paintsOutside =
+      hasOutsetBoxShadowAtPoint(ps, pseudoRect, cx, cy) ||
+      hasOpaqueOutlineAtPoint(ps, pseudoRect, cx, cy);
+
+    if (paintsInside || paintsOutside) {
       hits.push({ pseudo, style: ps });
     }
   }
   return hits;
 }
 
-function hasOpaquePaintAtPoint(
+function hasOpaqueOwnPaintAtPoint(
   style: CSSStyleDeclaration,
   el: Element,
   rect: DOMRect,
@@ -407,7 +645,7 @@ function hasOpaquePaintAtPoint(
     const bgImage = (style.backgroundImage || '').trim().toLowerCase();
     if (bgImage && bgImage !== 'none') return true;
     if (hasBackdropFilter(style)) return true;
-    if (hasOpaqueBoxShadow(style.boxShadow || '')) return true;
+    if (hasOpaqueInsetBoxShadow(style.boxShadow || '')) return true;
     if (hasOpaqueBorderAtPoint(style, rect, cx, cy)) return true;
 
     const tag = el.tagName.toUpperCase();
@@ -425,6 +663,18 @@ function hasOpaquePaintAtPoint(
 
   if (hasOutsetBoxShadowAtPoint(style, rect, cx, cy)) return true;
   if (hasOpaqueOutlineAtPoint(style, rect, cx, cy)) return true;
+  return false;
+}
+
+function hasOpaquePaintAtPoint(
+  style: CSSStyleDeclaration,
+  el: Element,
+  rect: DOMRect,
+  cx: number,
+  cy: number,
+  allowText = true,
+): boolean {
+  if (hasOpaqueOwnPaintAtPoint(style, el, rect, cx, cy, allowText)) return true;
   if (getOpaquePseudosAtPoint(el, rect, cx, cy, false).length > 0) return true;
   return false;
 }
@@ -464,58 +714,52 @@ function hasEffectiveVisibility(el: Element): boolean {
 }
 
 /**
- * Compares document paint order of `cover` relative to `target`, lifting across Shadow DOM boundaries
- * until both nodes share the same root. Returns true when `cover` follows `target` (or sits in a
- * shadow tree on an enclosing host where it can paint over slotted light-DOM children).
+ * Compares flat-tree paint order of `cover` relative to `target`, crossing open Shadow DOM
+ * slots via `assignedSlot` and lifting across Shadow DOM host boundaries until both nodes share
+ * a root. Fails closed when `cover` sits inside a closed shadow tree on an enclosing host.
  */
 function isCoverFollowingInTree(target: Element, cover: Element): boolean {
-  const targetChain: Array<{ root: Node; node: Element }> = [];
+  const targetRoots = new Map<Node, Element>();
   let cur: Element | null = target;
   while (cur) {
     const r = cur.getRootNode();
-    targetChain.push({ root: r, node: cur });
-    cur = r instanceof ShadowRoot ? r.host : null;
+    if (!targetRoots.has(r)) {
+      targetRoots.set(r, cur);
+    }
+    cur = cur.assignedSlot ?? cur.parentElement ?? (r instanceof ShadowRoot ? r.host : null);
   }
 
   let coverCur: Element | null = cover;
   while (coverCur) {
     const coverRoot = coverCur.getRootNode();
-    const match = targetChain.find((item) => item.root === coverRoot);
-    if (match) {
-      if (match.node === coverCur) {
+    const matchNode = targetRoots.get(coverRoot);
+    if (matchNode) {
+      if (matchNode === coverCur) {
         return true;
       }
-      return Boolean(match.node.compareDocumentPosition(coverCur) & Node.DOCUMENT_POSITION_FOLLOWING);
+      if (coverCur !== cover && coverCur.contains(matchNode)) {
+        return true;
+      }
+      return Boolean(matchNode.compareDocumentPosition(coverCur) & Node.DOCUMENT_POSITION_FOLLOWING);
     }
     coverCur = coverRoot instanceof ShadowRoot ? coverRoot.host : null;
   }
   return true;
 }
 
-function createsStackingLayer(style: CSSStyleDeclaration): boolean {
-  const pos = style.position;
-  if (pos === 'fixed' || pos === 'sticky' || pos === 'absolute' || pos === 'relative') {
-    return true;
-  }
-  if (style.transform && style.transform !== 'none') return true;
-  if (style.filter && style.filter !== 'none') return true;
-  if (style.mixBlendMode && style.mixBlendMode !== 'normal') return true;
-  if (style.getPropertyValue('isolation').trim() === 'isolate') return true;
-  if (style.opacity !== '') {
-    const op = Number(style.opacity);
-    if (Number.isFinite(op) && op < 1) return true;
-  }
-  return false;
-}
-
-function establishesStackingContext(el: Element, style: CSSStyleDeclaration): boolean {
-  if (el === el.ownerDocument.documentElement) return true;
+function establishesStackingContext(
+  el: Element,
+  style: CSSStyleDeclaration,
+  isPseudo = false,
+): boolean {
+  if (!isPseudo && el === el.ownerDocument.documentElement) return true;
   const pos = style.position;
   if (pos === 'fixed' || pos === 'sticky') return true;
   const z = Number.parseInt(style.zIndex, 10);
   if (Number.isFinite(z)) {
     if (pos === 'relative' || pos === 'absolute') return true;
-    const parent = el.parentElement;
+    const root: Node = el.getRootNode();
+    const parent = isPseudo ? el : (el.parentElement ?? (root instanceof ShadowRoot ? root.host : null));
     if (parent) {
       const pDisp = window.getComputedStyle(parent).display;
       if (pDisp.includes('flex') || pDisp.includes('grid')) return true;
@@ -536,12 +780,30 @@ function establishesStackingContext(el: Element, style: CSSStyleDeclaration): bo
   if (style.mixBlendMode && style.mixBlendMode !== 'normal') return true;
   if (style.getPropertyValue('isolation').trim() === 'isolate') return true;
   const contain = style.getPropertyValue('contain').trim().toLowerCase();
-  if (contain && (contain.includes('layout') || contain.includes('paint') || contain === 'strict' || contain === 'content')) {
+  if (
+    contain &&
+    (contain.includes('layout') ||
+      contain.includes('paint') ||
+      contain === 'strict' ||
+      contain === 'content')
+  ) {
     return true;
   }
   const willChange = style.getPropertyValue('will-change').trim().toLowerCase();
   if (willChange && willChange !== 'auto') return true;
   return false;
+}
+
+function createsStackingLayer(
+  el: Element,
+  style: CSSStyleDeclaration,
+  isPseudo = false,
+): boolean {
+  const pos = style.position;
+  if (pos === 'fixed' || pos === 'sticky' || pos === 'absolute' || pos === 'relative') {
+    return true;
+  }
+  return establishesStackingContext(el, style, isPseudo);
 }
 
 interface StackingNode {
@@ -577,15 +839,23 @@ function hasActiveZIndex(el: Element, style: CSSStyleDeclaration): boolean {
   return false;
 }
 
-function liftToPositionedLayer(node: StackingNode, stopAt: Element): StackingNode {
-  if (createsStackingLayer(node.style)) return node;
+function isSameElement(a: Element, b: Element | null | undefined): boolean {
+  return Boolean(b && (a === b || b.compareDocumentPosition(a) === 0));
+}
+
+function liftToPositionedLayer(
+  node: StackingNode,
+  stopAt: Element,
+  extraStopAt?: Element | null,
+): StackingNode {
+  if (createsStackingLayer(node.el, node.style)) return node;
   let lifted = node;
   const startRoot: Node = node.el.getRootNode();
   let cur: Element | null =
     node.el.parentElement ?? (startRoot instanceof ShadowRoot ? startRoot.host : null);
-  while (cur && cur !== stopAt) {
+  while (cur && !isSameElement(cur, stopAt) && !isSameElement(cur, extraStopAt)) {
     const style = window.getComputedStyle(cur);
-    if (createsStackingLayer(style)) {
+    if (createsStackingLayer(cur, style)) {
       lifted = { el: cur, style };
     }
     const curRoot: Node = cur.getRootNode();
@@ -611,8 +881,8 @@ function compareLayerOrder(
   const elZ = elHasZ ? Number.parseInt(cNode.style.zIndex, 10) : Number.NaN;
   const targetHasZ = hasActiveZIndex(tNode.el, tNode.style);
   const targetZ = targetHasZ ? Number.parseInt(tNode.style.zIndex, 10) : Number.NaN;
-  const elLayer = createsStackingLayer(cNode.style);
-  const targetLayer = createsStackingLayer(tNode.style);
+  const elLayer = createsStackingLayer(cNode.el, cNode.style, coverStyleIsPseudo);
+  const targetLayer = createsStackingLayer(tNode.el, tNode.style);
 
   // Respect explicit negative z-index (e.g. fixed z-index: -1 page backgrounds)
   if (elHasZ && elZ < 0 && (!targetHasZ || targetZ >= 0 || elZ < targetZ)) {
@@ -691,9 +961,12 @@ function pseudoPaintsAboveTarget(
   }
 
   const sharedEl = targetChain[shared]!.el;
+  // When `host` is an ancestor of `target`, never lift `target` up to `host` itself: `host`'s
+  // positioned ::before/::after paints above non-positioned descendants inside `host`.
   const tNode = liftToPositionedLayer(
     targetChain[Math.min(shared + 1, targetChain.length - 1)]!,
     sharedEl,
+    hostIsAncestor ? host : null,
   );
   const cIdx = Math.min(shared + 1, pseudoChain.length - 1);
   const cIsPseudoLeaf = cIdx === pseudoChain.length - 1;
@@ -740,18 +1013,18 @@ function isOccludedByPointerEventsNoneCover(
 
       if (!isAncestor && style.pointerEvents === 'none') {
         if (!isTransparentCoveringLabel(el, target, cx, cy)) {
-          if (hasOpaquePaintAtPoint(style, el, rect, cx, cy) && hasEffectiveVisibility(el)) {
+          if (hasOpaqueOwnPaintAtPoint(style, el, rect, cx, cy) && hasEffectiveVisibility(el)) {
             if (paintsAboveInSharedContext(targetChain, el, style)) {
               return true;
             }
           }
         }
-        continue;
       }
 
-      // Even when an element has pointer-events: auto (or is an ancestor such as body/form),
-      // its ::before / ::after pseudo-element can declare pointer-events: none and cover target.
-      const pseudoHits = getOpaquePseudosAtPoint(el, rect, cx, cy, true);
+      // Evaluate ::before / ::after pseudo-elements independently with their own computed style
+      // (covering both pointer-events: auto hosts/ancestors and pointer-events: none hosts whose
+      // pseudo-elements have higher positioning or z-index than the host itself).
+      const pseudoHits = getOpaquePseudosAtPoint(el, rect, cx, cy, true, style.pointerEvents);
       if (pseudoHits.length > 0 && hasEffectiveVisibility(el)) {
         for (const hit of pseudoHits) {
           if (pseudoPaintsAboveTarget(targetChain, el, style, hit.pseudo, hit.style, isAncestor)) {

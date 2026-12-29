@@ -8,6 +8,10 @@ const overlay = vi.hoisted(() => ({
 }));
 
 vi.mock('@content/autofill-ui', () => ({
+  computePopoverRect: (input: HTMLInputElement) => {
+    const rect = input.getBoundingClientRect();
+    return { top: rect.bottom + 6, left: Math.max(8, rect.left), width: Math.max(296, Math.min(340, rect.width)) };
+  },
   ShadowOverlayHost: class {
     renderState(state: OverlayState, callbacks: OverlayCallbacks): void {
       Object.assign(overlay, { state, callbacks });

@@ -52,7 +52,11 @@ function ShieldKeyIcon({ size = 15 }: { size?: number }) {
   );
 }
 
-function computePopoverRect(input: HTMLInputElement): { top: number; left: number; width: number } {
+export function computePopoverRect(input: HTMLInputElement): {
+  top: number;
+  left: number;
+  width: number;
+} {
   const rect = input.getBoundingClientRect();
   const width = Math.max(296, Math.min(340, rect.width));
   const estimatedHeight = 290;
