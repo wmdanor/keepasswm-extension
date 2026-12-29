@@ -24,7 +24,7 @@
     "@preact/preset-vite": "^2.9.3",
     "@types/firefox-webext-browser": "^120.0.4",
     "@types/node": "^26.6.12",
-    "happy-dom": "^16.7.3",
+    "happy-dom": "^21.0.4",
     "puppeteer": "^26.3.0",
     "typescript": "^5.7.3",
     "vite": "^6.0.11",
