@@ -1106,6 +1106,269 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       input.remove();
     }
   });
+
+  it('blocks visibility:hidden ancestor overrides, slotted hidden inputs, border-image/margin/offset-path pseudos, positioned-host static pseudos, negative-z targets, invert(0.5), stacked low-opacity covers, and outer CSS token tampering', () => {
+    // 1. Overlay tokens live on closed-shadow .kp-root, not overridable via :host custom properties
+    const overlay = new ShadowOverlayHost();
+    const outerStyle = document.createElement('style');
+    outerStyle.textContent = 'html > div[popover="manual"] { --kp-bg: transparent !important; --kp-text: transparent !important; }';
+    document.head.appendChild(outerStyle);
+    const dummyInput = document.createElement('input');
+    dummyInput.type = 'password';
+    document.body.appendChild(dummyInput);
+    mockRect(dummyInput, 220, 34, 100, 100);
+    overlay.renderState(
+      {
+        fields: [
+          {
+            input: dummyInput,
+            kind: 'password',
+            group: {
+              container: document.body,
+              usernameField: null,
+              passwordField: dummyInput,
+              confirmPasswordField: null,
+              totpField: null,
+              isNewPasswordFlow: false,
+            },
+          },
+        ],
+        activeField: null,
+        popoverOpen: false,
+        showGeneratorInPopover: false,
+        loadingEntries: false,
+        entries: [],
+        status: null,
+        settings: { ...DEFAULT_SETTINGS },
+        pendingSave: null,
+        savingPending: false,
+        saveError: null,
+        activeIndex: 0,
+      },
+      makeCallbacks(),
+    );
+    const overlayHost = overlay.getHostElement();
+    expect(overlayHost).not.toBeNull();
+    // Ensure mount is isolated and host itself remains presented cleanly
+    expect(overlay.isPresentedToUser()).toBe(true);
+    overlay.renderState(
+      {
+        fields: [],
+        activeField: null,
+        popoverOpen: false,
+        showGeneratorInPopover: false,
+        loadingEntries: false,
+        entries: [],
+        status: null,
+        settings: { ...DEFAULT_SETTINGS },
+        pendingSave: null,
+        savingPending: false,
+        saveError: null,
+        activeIndex: 0,
+      },
+      makeCallbacks(),
+    );
+    outerStyle.remove();
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(dummyInput);
+    try {
+      // 2. visibility:hidden wrapper containing visibility:visible pointer-events:none cover MUST be rejected
+      const hiddenWrap = document.createElement('div');
+      hiddenWrap.style.visibility = 'hidden';
+      const visChild = document.createElement('div');
+      visChild.style.position = 'fixed';
+      visChild.style.visibility = 'visible';
+      visChild.style.pointerEvents = 'none';
+      visChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      hiddenWrap.appendChild(visChild);
+      document.body.appendChild(hiddenWrap);
+      mockRect(hiddenWrap, 0, 0, 0, 0);
+      mockRect(visChild, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+      hiddenWrap.remove();
+
+      // 3. visibility:hidden host with visibility:visible ::after pseudo-element MUST be rejected
+      const visHiddenHost = document.createElement('div');
+      visHiddenHost.style.visibility = 'hidden';
+      document.body.appendChild(visHiddenHost);
+      mockRect(visHiddenHost, 400, 200, 50, 50);
+
+      // 4. Preceding position:absolute (z-index:auto) host with static ::after covering static input
+      const absHost = document.createElement('div');
+      absHost.style.position = 'absolute';
+      document.body.insertBefore(absHost, dummyInput);
+      mockRect(absHost, 400, 200, 50, 50);
+
+      const origGcs = window.getComputedStyle.bind(window);
+      let mode: 'vis-pseudo' | 'margin-pseudo' | 'offset-path-pseudo' | 'abs-host-static-pseudo' = 'vis-pseudo';
+      const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+        if (mode === 'vis-pseudo' && el === visHiddenHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'fixed',
+            top: '0px',
+            left: '0px',
+            width: '1000px',
+            height: '1000px',
+            zIndex: 'auto',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        if (mode === 'margin-pseudo' && el === visHiddenHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'fixed',
+            top: '-500px',
+            left: '0px',
+            marginTop: '550px',
+            width: '400px',
+            height: '200px',
+            zIndex: 'auto',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        if (mode === 'offset-path-pseudo' && el === visHiddenHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'fixed',
+            top: '-500px',
+            left: '-500px',
+            width: '10px',
+            height: '10px',
+            zIndex: 'auto',
+            getPropertyValue: (p: string) => (p === 'offset-path' ? 'path("M 0 0 L 800 800")' : ''),
+          } as unknown as CSSStyleDeclaration;
+        }
+        if (mode === 'abs-host-static-pseudo' && el === absHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'static',
+            zIndex: 'auto',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        return origGcs(el, pseudo);
+      });
+      try {
+        expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+        mode = 'margin-pseudo';
+        expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+        mode = 'offset-path-pseudo';
+        expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+        mode = 'abs-host-static-pseudo';
+        expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+      } finally {
+        gcsSpy.mockRestore();
+        visHiddenHost.remove();
+        absHost.remove();
+      }
+
+      // 5. border-image fill cover with transparent background/border MUST be rejected
+      const borderImgCover = document.createElement('div');
+      borderImgCover.style.position = 'fixed';
+      borderImgCover.style.pointerEvents = 'none';
+      borderImgCover.style.backgroundColor = 'transparent';
+      borderImgCover.style.border = '1px solid transparent';
+      borderImgCover.style.setProperty('border-image-source', 'linear-gradient(white, white)');
+      document.body.appendChild(borderImgCover);
+      mockRect(borderImgCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+      borderImgCover.remove();
+
+      // 6. Preceding normal-flow cover paints above a negative z-index target regardless of DOM order
+      const negTarget = document.createElement('input');
+      negTarget.type = 'password';
+      negTarget.style.position = 'relative';
+      negTarget.style.zIndex = '-1';
+      const precedingFlowCover = document.createElement('div');
+      precedingFlowCover.style.pointerEvents = 'none';
+      precedingFlowCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(precedingFlowCover);
+      document.body.appendChild(negTarget);
+      mockRect(precedingFlowCover, 400, 200, 50, 50);
+      mockRect(negTarget, 220, 34, 100, 100);
+      efpSpy.mockReturnValue(negTarget);
+      expect(isInputAccessibleAtPoint(negTarget)).toBe(false);
+      precedingFlowCover.remove();
+      negTarget.remove();
+
+      // 7. Strict filter allowlist: reject invert(0.5), allow pure drop-shadow(...)
+      const filterInput = document.createElement('input');
+      filterInput.type = 'password';
+      document.body.appendChild(filterInput);
+      mockRect(filterInput, 220, 34, 100, 100);
+      filterInput.style.filter = 'drop-shadow(0px 2px 4px rgba(0, 0, 0, 0.2))';
+      expect(isElementVisible(filterInput)).toBe(true);
+      filterInput.style.filter = 'invert(0.5)';
+      expect(isElementVisible(filterInput)).toBe(false);
+      filterInput.remove();
+
+      // 8. Slotted light-DOM input wrapped in opacity:0.01 inside Shadow DOM MUST be rejected
+      const slotHost = document.createElement('div');
+      const shadow = slotHost.attachShadow({ mode: 'open' });
+      const hiddenShadowWrap = document.createElement('div');
+      hiddenShadowWrap.style.opacity = '0.01';
+      const slot = document.createElement('slot');
+      hiddenShadowWrap.appendChild(slot);
+      shadow.appendChild(hiddenShadowWrap);
+      const slottedInput = document.createElement('input');
+      slottedInput.type = 'password';
+      slotHost.appendChild(slottedInput);
+      document.body.appendChild(slotHost);
+      mockRect(slotHost, 300, 100, 80, 80);
+      mockRect(hiddenShadowWrap, 300, 100, 80, 80);
+      mockRect(slottedInput, 220, 34, 100, 100);
+      expect(isElementVisible(slottedInput)).toBe(false);
+      slotHost.remove();
+
+      // 9. Stacked low-opacity (0.05) pointer-events:none covers exceeding 15% cumulative occlusion MUST be rejected
+      efpSpy.mockReturnValue(dummyInput);
+      const stacked: HTMLElement[] = [];
+      for (let i = 0; i < 4; i++) {
+        const layer = document.createElement('div');
+        layer.style.position = 'fixed';
+        layer.style.pointerEvents = 'none';
+        layer.style.opacity = '0.05';
+        layer.style.backgroundColor = 'rgb(255, 255, 255)';
+        document.body.appendChild(layer);
+        mockRect(layer, 400, 200, 50, 50);
+        stacked.push(layer);
+      }
+      expect(isInputAccessibleAtPoint(dummyInput)).toBe(false);
+      stacked.forEach((l) => l.remove());
+    } finally {
+      efpSpy.mockRestore();
+      dummyInput.remove();
+    }
+  });
 });
 
 

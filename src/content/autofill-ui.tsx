@@ -547,6 +547,8 @@ export class ShadowOverlayHost {
       const style = document.createElement('style');
       style.textContent = OVERLAY_CSS;
       const mount = document.createElement('div');
+      mount.className = 'kp-root';
+      mount.setAttribute('data-theme', theme);
       shadow.appendChild(style);
       shadow.appendChild(mount);
 
@@ -556,6 +558,7 @@ export class ShadowOverlayHost {
       this.mountEl = mount;
     } else {
       this.hostEl.setAttribute('data-theme', theme);
+      this.mountEl?.setAttribute('data-theme', theme);
       applyHostStyle(this.hostEl);
     }
     this.raise(false);

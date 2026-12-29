@@ -4,7 +4,12 @@
  */
 export const OVERLAY_CSS = `
 :host {
+  all: initial !important;
+}
+
+.kp-root {
   all: initial;
+  display: block;
   font-family: system-ui, "Segoe UI", Inter, Roboto, Ubuntu, sans-serif;
   color-scheme: light;
   scrollbar-width: thin;
@@ -32,8 +37,8 @@ export const OVERLAY_CSS = `
 }
 
 @media (prefers-color-scheme: dark) {
-  :host([data-theme="system"]),
-  :host(:not([data-theme])) {
+  .kp-root[data-theme="system"],
+  .kp-root:not([data-theme]) {
     color-scheme: dark;
     --kp-bg: #1e2228;
     --kp-bg-elevated: #262b33;
@@ -54,7 +59,7 @@ export const OVERLAY_CSS = `
   }
 }
 
-:host([data-theme="dark"]) {
+.kp-root[data-theme="dark"] {
   color-scheme: dark;
   --kp-bg: #1e2228;
   --kp-bg-elevated: #262b33;
