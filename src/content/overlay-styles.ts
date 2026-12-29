@@ -4,7 +4,7 @@
  */
 export const OVERLAY_CSS = `
 :host {
-  all: initial !important;
+  all: initial;
 }
 
 .kp-root {
