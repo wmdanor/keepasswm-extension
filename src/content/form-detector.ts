@@ -396,6 +396,21 @@ function getInsetBoxShadowAlpha(rawShadow: string): number {
   return 1 - remaining;
 }
 
+function hasRoundedOrTransformedBorderBox(style: CSSStyleDeclaration): boolean {
+  for (const radius of [
+    style.borderTopLeftRadius,
+    style.borderTopRightRadius,
+    style.borderBottomRightRadius,
+    style.borderBottomLeftRadius,
+  ]) {
+    if (radius && Number.parseFloat(radius) > 0) return true;
+  }
+  if (style.transform && style.transform !== 'none') return true;
+  const rotate = style.getPropertyValue('rotate').trim().toLowerCase();
+  if (rotate && rotate !== 'none') return true;
+  return false;
+}
+
 function getOutsetBoxShadowAlphaAtPoint(
   style: CSSStyleDeclaration,
   rect: DOMRect,
@@ -405,17 +420,18 @@ function getOutsetBoxShadowAlphaAtPoint(
   const raw = (style.boxShadow || '').trim().toLowerCase();
   if (!raw || raw === 'none') return 0;
 
-  // CSS clips outset box-shadows outside the element's border box. Still fail closed for
-  // tiny boxes (<= 8px) where a wide spread could visually cover the entire input around a
-  // single transparent pixel at the center probe.
-  const insideLargeBorderBox =
+  // CSS clips outset box-shadows outside the element's border box. Only skip when the border
+  // box is a large (> 8px), unrounded, unrotated rectangle matching the axis-aligned DOMRect;
+  // rounded corners (border-radius) or transforms leave exposed corner area inside the AABB.
+  const insideLargeAxisAlignedRect =
+    !hasRoundedOrTransformedBorderBox(style) &&
     rect.width > 8 &&
     rect.height > 8 &&
     cx > rect.left &&
     cx < rect.right &&
     cy > rect.top &&
     cy < rect.bottom;
-  if (insideLargeBorderBox) return 0;
+  if (insideLargeAxisAlignedRect) return 0;
 
   let remaining = 1;
   for (const layer of splitCssLayers(raw)) {
@@ -445,15 +461,38 @@ function getOutsetBoxShadowAlphaAtPoint(
   return 1 - remaining;
 }
 
-function getDropShadowAlphaAtPoint(
+function getFilterCoverAlphaAtPoint(
   style: CSSStyleDeclaration,
+  el: Element | null,
   rect: DOMRect,
   cx: number,
   cy: number,
 ): number {
   const raw = (style.filter || '').trim().toLowerCase();
-  if (!raw || raw === 'none' || !raw.includes('drop-shadow(')) return 0;
-  if (rect.width <= 0 || rect.height <= 0) return 0;
+  if (!raw || raw === 'none') return 0;
+
+  // SVG url(#...) filters (e.g. feFlood) can paint arbitrary opaque pixels across their filter
+  // region even on transparent elements; fail closed when an SVG filter is applied to a cover.
+  if (raw.includes('url(')) {
+    return 1;
+  }
+
+  if (!raw.includes('drop-shadow(')) return 0;
+
+  const rects: DOMRect[] = [];
+  if (rect.width > 0 && rect.height > 0) {
+    rects.push(rect);
+  } else if (el) {
+    // A 0x0 overflow:visible container with filter: drop-shadow(...) casts shadows from rendered
+    // descendants even when the container's own bounding box is empty.
+    for (const child of Array.from(safeQuerySelectorAll(el, '*'))) {
+      const cRect = safeBoundingClientRect(child);
+      if (cRect.width > 0 && cRect.height > 0) {
+        rects.push(cRect);
+      }
+    }
+  }
+  if (rects.length === 0) return 0;
 
   let remaining = 1;
   const matches = raw.matchAll(/drop-shadow\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g);
@@ -468,12 +507,14 @@ function getDropShadowAlphaAtPoint(
     const ox = pxMatches[0] ?? 0;
     const oy = pxMatches[1] ?? 0;
     const blur = Math.max(0, pxMatches[2] ?? 0);
-    if (
-      cx >= rect.left + ox - blur &&
-      cx <= rect.right + ox + blur &&
-      cy >= rect.top + oy - blur &&
-      cy <= rect.bottom + oy + blur
-    ) {
+    const hitsAny = rects.some(
+      (r) =>
+        cx >= r.left + ox - blur &&
+        cx <= r.right + ox + blur &&
+        cy >= r.top + oy - blur &&
+        cy <= r.bottom + oy + blur,
+    );
+    if (hitsAny) {
       remaining *= 1 - alpha;
       if (remaining <= 0.001) return 1;
     }
@@ -510,6 +551,10 @@ function createsTransformContainingBlock(cs: CSSStyleDeclaration): boolean {
     const val = cs.getPropertyValue(prop).trim().toLowerCase();
     if (val && val !== 'none') return true;
   }
+  const contentVis = cs.getPropertyValue('content-visibility').trim().toLowerCase();
+  if (contentVis === 'auto') return true;
+  const containerType = cs.getPropertyValue('container-type').trim().toLowerCase();
+  if (containerType && containerType !== 'normal') return true;
   const contain = cs.getPropertyValue('contain').trim().toLowerCase();
   if (
     contain &&
@@ -720,6 +765,7 @@ function hasOpaqueBorderImageAtPoint(
   rect: DOMRect,
   cx: number,
   cy: number,
+  requireOutset = false,
 ): boolean {
   if (!hasOpaqueBorderImage(style)) return false;
   const maxBorderW = Math.max(
@@ -737,6 +783,7 @@ function hasOpaqueBorderImageAtPoint(
       outset = Math.max(outset, tok.endsWith('px') ? v : v * Math.max(1, maxBorderW));
     }
   }
+  if (requireOutset && outset <= 0) return false;
   return (
     (rect.width > 0 || rect.height > 0 || outset > 0) &&
     cx >= rect.left - outset &&
@@ -746,12 +793,31 @@ function hasOpaqueBorderImageAtPoint(
   );
 }
 
+/**
+ * Paint effects that never participate in CSS hit-testing (elementsFromPoint) even when
+ * pointer-events is `auto`: outset box-shadow, outline, border-image-outset, and CSS/SVG filters.
+ */
+function getNonHitTestedOverflowPaintAlpha(
+  style: CSSStyleDeclaration,
+  el: Element | null,
+  rect: DOMRect,
+  cx: number,
+  cy: number,
+): number {
+  let alpha = 0;
+  alpha = combineAlpha(alpha, getOutsetBoxShadowAlphaAtPoint(style, rect, cx, cy));
+  alpha = combineAlpha(alpha, getOutlineAlphaAtPoint(style, rect, cx, cy));
+  if (hasOpaqueBorderImageAtPoint(style, rect, cx, cy, true)) alpha = 1;
+  alpha = combineAlpha(alpha, getFilterCoverAlphaAtPoint(style, el, rect, cx, cy));
+  return alpha;
+}
+
 function getOpaquePseudosAtPoint(
   el: Element,
   hostRect: DOMRect,
   cx: number,
   cy: number,
-  requirePointerEventsNone: boolean,
+  onlyNonHitTested: boolean,
   hostPointerEvents = '',
   allowLowOpacity = false,
 ): PseudoHit[] {
@@ -764,11 +830,22 @@ function getOpaquePseudosAtPoint(
     if (ps.display === 'none' || ps.visibility === 'hidden' || ps.visibility === 'collapse') {
       continue;
     }
-    const effectivePointerEvents = ps.pointerEvents || hostPointerEvents;
-    if (requirePointerEventsNone && effectivePointerEvents !== 'none') continue;
+    const effectivePointerEvents = (ps.pointerEvents || hostPointerEvents).trim().toLowerCase();
+    const isPointerEventsNone = effectivePointerEvents === 'none';
+    const overflowOnly = onlyNonHitTested && !isPointerEventsNone;
     const rawOp = ps.opacity === '' ? 1 : Number(ps.opacity);
     const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
     if (op <= 0 || (!allowLowOpacity && op <= 0.05)) continue;
+
+    // Fast path for pointer-events:auto pseudo-elements when scanning only non-hit-tested covers
+    if (overflowOnly) {
+      const hasPotentialOverflow =
+        Boolean(ps.boxShadow && ps.boxShadow !== 'none') ||
+        Boolean(ps.outlineStyle && ps.outlineStyle !== 'none' && ps.outlineStyle !== 'hidden') ||
+        hasOpaqueBorderImage(ps) ||
+        Boolean(ps.filter && ps.filter !== 'none');
+      if (!hasPotentialOverflow) continue;
+    }
 
     const pw = Number.parseFloat(ps.width || '');
     const ph = Number.parseFloat(ps.height || '');
@@ -854,31 +931,34 @@ function getOpaquePseudosAtPoint(
 
     pseudoRect = applyPseudoTransformToRect(ps, pseudoRect);
 
-    const insidePseudo =
-      pseudoRect.width > 0 &&
-      pseudoRect.height > 0 &&
-      cx >= pseudoRect.left &&
-      cx <= pseudoRect.right &&
-      cy >= pseudoRect.top &&
-      cy <= pseudoRect.bottom;
-
     let paintAlpha = 0;
-    if (insidePseudo) {
-      paintAlpha = combineAlpha(paintAlpha, getColorAlpha(ps.backgroundColor || ''));
-      const bgImage = (ps.backgroundImage || '').trim().toLowerCase();
-      if (bgImage !== '' && bgImage !== 'none') paintAlpha = 1;
-      if (hasBackdropFilter(ps)) paintAlpha = 1;
-      paintAlpha = combineAlpha(paintAlpha, getInsetBoxShadowAlpha(ps.boxShadow || ''));
-      paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(ps, pseudoRect, cx, cy));
-      if (content !== '""' && content !== "''") {
-        paintAlpha = combineAlpha(paintAlpha, ps.color ? getColorAlpha(ps.color) : 1);
+    if (!overflowOnly) {
+      const insidePseudo =
+        pseudoRect.width > 0 &&
+        pseudoRect.height > 0 &&
+        cx >= pseudoRect.left &&
+        cx <= pseudoRect.right &&
+        cy >= pseudoRect.top &&
+        cy <= pseudoRect.bottom;
+
+      if (insidePseudo) {
+        paintAlpha = combineAlpha(paintAlpha, getColorAlpha(ps.backgroundColor || ''));
+        const bgImage = (ps.backgroundImage || '').trim().toLowerCase();
+        if (bgImage !== '' && bgImage !== 'none') paintAlpha = 1;
+        if (hasBackdropFilter(ps)) paintAlpha = 1;
+        paintAlpha = combineAlpha(paintAlpha, getInsetBoxShadowAlpha(ps.boxShadow || ''));
+        paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(ps, pseudoRect, cx, cy));
+        if (content !== '""' && content !== "''") {
+          paintAlpha = combineAlpha(paintAlpha, ps.color ? getColorAlpha(ps.color) : 1);
+        }
       }
+      if (hasOpaqueBorderImageAtPoint(ps, pseudoRect, cx, cy, false)) paintAlpha = 1;
     }
 
-    paintAlpha = combineAlpha(paintAlpha, getOutsetBoxShadowAlphaAtPoint(ps, pseudoRect, cx, cy));
-    paintAlpha = combineAlpha(paintAlpha, getOutlineAlphaAtPoint(ps, pseudoRect, cx, cy));
-    if (hasOpaqueBorderImageAtPoint(ps, pseudoRect, cx, cy)) paintAlpha = 1;
-    paintAlpha = combineAlpha(paintAlpha, getDropShadowAlphaAtPoint(ps, pseudoRect, cx, cy));
+    paintAlpha = combineAlpha(
+      paintAlpha,
+      getNonHitTestedOverflowPaintAlpha(ps, null, pseudoRect, cx, cy),
+    );
 
     if (paintAlpha > 0 && (allowLowOpacity || op * paintAlpha > 0.05)) {
       hits.push({ pseudo, style: ps, paintAlpha });
@@ -982,10 +1062,8 @@ function getOwnPaintAlphaAtPoint(
     }
   }
 
-  paintAlpha = combineAlpha(paintAlpha, getOutsetBoxShadowAlphaAtPoint(style, rect, cx, cy));
-  paintAlpha = combineAlpha(paintAlpha, getOutlineAlphaAtPoint(style, rect, cx, cy));
-  if (hasOpaqueBorderImageAtPoint(style, rect, cx, cy)) paintAlpha = 1;
-  paintAlpha = combineAlpha(paintAlpha, getDropShadowAlphaAtPoint(style, rect, cx, cy));
+  if (hasOpaqueBorderImageAtPoint(style, rect, cx, cy, false)) paintAlpha = 1;
+  paintAlpha = combineAlpha(paintAlpha, getNonHitTestedOverflowPaintAlpha(style, el, rect, cx, cy));
   return paintAlpha;
 }
 
@@ -1023,19 +1101,29 @@ function isTransparentCoveringLabel(
  * Intentionally ignores `visibility: hidden`/`collapse` on ancestors because CSS allows
  * descendants and pseudo-elements to override `visibility: visible`.
  */
-function getEffectiveSubtreeOpacity(el: Element): number {
+function getEffectiveSubtreeOpacity(el: Element, cache?: Map<Element, number>): number {
+  const cached = cache?.get(el);
+  if (cached !== undefined) return cached;
+
   let effectiveOpacity = 1;
   const visited = new Set<Element>();
   let cur: Element | null = el;
   while (cur && !visited.has(cur)) {
+    const curCached = cache?.get(cur);
+    if (curCached !== undefined) {
+      effectiveOpacity *= curCached;
+      break;
+    }
     visited.add(cur);
     const style = window.getComputedStyle(cur);
     if (style.display === 'none') {
-      return 0;
+      effectiveOpacity = 0;
+      break;
     }
     const contentVis = style.getPropertyValue('content-visibility').trim().toLowerCase();
     if (contentVis === 'hidden') {
-      return 0;
+      effectiveOpacity = 0;
+      break;
     }
     if (style.opacity !== '') {
       const op = Number(style.opacity);
@@ -1043,9 +1131,13 @@ function getEffectiveSubtreeOpacity(el: Element): number {
         effectiveOpacity *= Math.max(0, Math.min(1, op));
       }
     }
-    if (effectiveOpacity <= 0) return 0;
+    if (effectiveOpacity <= 0) {
+      effectiveOpacity = 0;
+      break;
+    }
     cur = flatParentElement(cur);
   }
+  cache?.set(el, effectiveOpacity);
   return effectiveOpacity;
 }
 
@@ -1115,6 +1207,10 @@ function establishesStackingContext(
   if (hasMaskProperty(style)) return true;
   if (style.mixBlendMode && style.mixBlendMode !== 'normal') return true;
   if (style.getPropertyValue('isolation').trim() === 'isolate') return true;
+  const contentVis = style.getPropertyValue('content-visibility').trim().toLowerCase();
+  if (contentVis === 'auto') return true;
+  const containerType = style.getPropertyValue('container-type').trim().toLowerCase();
+  if (containerType && containerType !== 'normal') return true;
   const contain = style.getPropertyValue('contain').trim().toLowerCase();
   if (
     contain &&
@@ -1358,6 +1454,40 @@ function pseudoPaintsAboveTarget(
   return compareLayerOrder(cNode, tNode, isFollowing, cIsPseudoLeaf);
 }
 
+function isHostPaintTampered(host: HTMLElement): boolean {
+  const cs = window.getComputedStyle(host);
+  if (getColorAlpha(cs.backgroundColor || '') > 0) return true;
+  if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
+  if (cs.boxShadow && cs.boxShadow !== 'none') return true;
+  if (
+    cs.outlineStyle &&
+    cs.outlineStyle !== 'none' &&
+    cs.outlineStyle !== 'hidden' &&
+    cs.outlineWidth !== '0px'
+  ) {
+    return true;
+  }
+  if (hasOpaqueBorderImage(cs)) return true;
+  if (cs.filter && cs.filter !== 'none') return true;
+  for (const [w, s, c] of [
+    [cs.borderTopWidth, cs.borderTopStyle, cs.borderTopColor],
+    [cs.borderRightWidth, cs.borderRightStyle, cs.borderRightColor],
+    [cs.borderBottomWidth, cs.borderBottomStyle, cs.borderBottomColor],
+    [cs.borderLeftWidth, cs.borderLeftStyle, cs.borderLeftColor],
+  ] as const) {
+    if (
+      (Number.parseFloat(w || '0') || 0) > 0 &&
+      s &&
+      s !== 'none' &&
+      s !== 'hidden' &&
+      getColorAlpha(c || '') > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isOccludedByPointerEventsNoneCover(
   target: HTMLInputElement,
   cx: number,
@@ -1376,6 +1506,7 @@ function isOccludedByPointerEventsNoneCover(
     anc = flatParentElement(anc);
   }
 
+  const opacityCache = new Map<Element, number>();
   let remainingTransmittance = 1;
 
   const checkRoot = (searchRoot: Document | ShadowRoot): boolean => {
@@ -1392,18 +1523,28 @@ function isOccludedByPointerEventsNoneCover(
 
       const isAncestor = ancestors.has(el) || safeContains(el, target);
       const rect = safeBoundingClientRect(el);
-      const subtreeOpacity = getEffectiveSubtreeOpacity(el);
+      const subtreeOpacity = getEffectiveSubtreeOpacity(el, opacityCache);
       if (subtreeOpacity <= 0) continue;
 
       const elOwnVisible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
-      if (elOwnVisible && style.pointerEvents === 'none') {
-        const ownBoxCanOcclude = isAncestor
-          ? ancestorObscuresNegativeZTarget(targetChain, el, style)
-          : paintsAboveInSharedContext(targetChain, el, style);
-        if (ownBoxCanOcclude && !isTransparentCoveringLabel(el, target, cx, cy)) {
-          const paintAlpha = getOwnPaintAlphaAtPoint(style, el, rect, cx, cy);
-          const effectiveAlpha = subtreeOpacity * paintAlpha;
-          if (effectiveAlpha > 0) {
+      if (elOwnVisible) {
+        const pe = (style.pointerEvents || '').trim().toLowerCase();
+        const isPartialSvgPe =
+          SVG_PAINTABLE_TAGS.has(safeTagName(el).toUpperCase()) &&
+          pe !== '' &&
+          pe !== 'auto' &&
+          pe !== 'all' &&
+          pe !== 'bounding-box';
+        const isNonHitTestedBox = pe === 'none' || isPartialSvgPe;
+        const paintAlpha = isNonHitTestedBox
+          ? getOwnPaintAlphaAtPoint(style, el, rect, cx, cy)
+          : getNonHitTestedOverflowPaintAlpha(style, el, rect, cx, cy);
+        if (paintAlpha > 0) {
+          const ownBoxCanOcclude = isAncestor
+            ? ancestorObscuresNegativeZTarget(targetChain, el, style)
+            : paintsAboveInSharedContext(targetChain, el, style);
+          if (ownBoxCanOcclude && !isTransparentCoveringLabel(el, target, cx, cy)) {
+            const effectiveAlpha = subtreeOpacity * paintAlpha;
             if (effectiveAlpha > 0.05) return true;
             remainingTransmittance *= 1 - effectiveAlpha;
             if (remainingTransmittance < MIN_EFFECTIVE_OPACITY) return true;
@@ -1412,7 +1553,8 @@ function isOccludedByPointerEventsNoneCover(
       }
 
       // Evaluate ::before / ::after pseudo-elements independently with their own computed style
-      // (including on visibility: hidden hosts, since pseudo-elements can override visibility: visible).
+      // (including on visibility: hidden hosts, since pseudo-elements can override visibility: visible,
+      // and including non-hit-tested overflow paint on pointer-events: auto pseudo-elements).
       const pseudoHits = getOpaquePseudosAtPoint(el, rect, cx, cy, true, style.pointerEvents, true);
       if (pseudoHits.length > 0) {
         for (const hit of pseudoHits) {
@@ -1599,6 +1741,9 @@ export function isInputAccessibleAtPoint(
   ignoreHost?: HTMLElement | null,
 ): boolean {
   if (!isElementVisible(input)) return false;
+  if (ignoreHost && safeIsConnected(ignoreHost) && isHostPaintTampered(ignoreHost)) {
+    return false;
+  }
 
   const rect = safeBoundingClientRect(input);
   const visLeft = Math.max(rect.left, 0);

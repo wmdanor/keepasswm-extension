@@ -1572,7 +1572,180 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       dummyInput.remove();
     }
   });
+
+  it('blocks pointer-events:auto overflow/SVG-stroke covers, host box-shadow tampering, SVG url filters, 0x0 drop-shadow containers, rounded outset shadows, and content-visibility:auto covers (Round-6)', () => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100);
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+
+    try {
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+      // 1a. Default pointer-events:auto 1x1 element with outset box-shadow covering input
+      const autoBoxShadow = document.createElement('div');
+      autoBoxShadow.style.position = 'fixed';
+      autoBoxShadow.style.zIndex = '9999';
+      autoBoxShadow.style.boxShadow = '0px 0px 0px 500px rgb(255, 255, 255)';
+      document.body.appendChild(autoBoxShadow);
+      mockRect(autoBoxShadow, 1, 1, 10, 10);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      autoBoxShadow.remove();
+
+      // 1b. Default pointer-events:auto 1x1 element with outline covering input
+      const autoOutline = document.createElement('div');
+      autoOutline.style.position = 'fixed';
+      autoOutline.style.zIndex = '9999';
+      autoOutline.style.outlineStyle = 'solid';
+      autoOutline.style.outlineWidth = '500px';
+      autoOutline.style.outlineColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(autoOutline);
+      mockRect(autoOutline, 1, 1, 10, 10);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      autoOutline.remove();
+
+      // 1c. Default pointer-events:auto ::after pseudo-element with outset box-shadow covering input
+      const autoPseudoHost = document.createElement('div');
+      autoPseudoHost.style.position = 'fixed';
+      autoPseudoHost.style.zIndex = '9999';
+      document.body.appendChild(autoPseudoHost);
+      mockRect(autoPseudoHost, 1, 1, 10, 10);
+      const origGcs = window.getComputedStyle.bind(window);
+      const pseudoSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === autoPseudoHost && pseudo === '::after') {
+            return {
+              content: '""',
+              display: 'block',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'auto',
+              backgroundColor: 'transparent',
+              backgroundImage: 'none',
+              boxShadow: '0px 0px 0px 500px rgb(255, 255, 255)',
+              position: 'fixed',
+              top: '10px',
+              left: '10px',
+              width: '1px',
+              height: '1px',
+              zIndex: '9999',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return origGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        pseudoSpy.mockRestore();
+        autoPseudoHost.remove();
+      }
+
+      // 1d. SVG <rect fill="white" style="pointer-events: stroke"> paints without hit-testing
+      const svgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svgEl.style.position = 'fixed';
+      svgEl.style.zIndex = '9999';
+      const svgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      svgRect.setAttribute('fill', 'rgb(255, 255, 255)');
+      svgRect.style.pointerEvents = 'stroke';
+      svgEl.appendChild(svgRect);
+      document.body.appendChild(svgEl);
+      mockRect(svgEl, 0, 0, 0, 0);
+      mockRect(svgRect, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      svgEl.remove();
+
+      // 2. Overlay host paint tampering (box-shadow / outline / padding+background) & root animations
+      const overlay = new ShadowOverlayHost();
+      overlay.ensureMounted('light');
+      const hostEl = overlay.getHostElement()!;
+      expect(hostEl.style.getPropertyValue('box-shadow')).toBe('none');
+      expect(hostEl.style.getPropertyPriority('box-shadow')).toBe('important');
+      expect(hostEl.style.getPropertyValue('outline-style')).toBe('none');
+      expect(hostEl.style.getPropertyPriority('outline-style')).toBe('important');
+      expect(overlay.isPresentedToUser()).toBe(true);
+      expect(isInputAccessibleAtPoint(input, hostEl)).toBe(true);
+
+      // Tamper host with box-shadow: both isPresentedToUser and isInputAccessibleAtPoint must reject
+      hostEl.style.setProperty('box-shadow', '210px 167px 0px 120px rgb(255, 255, 255)', 'important');
+      expect(overlay.isPresentedToUser()).toBe(false);
+      expect(isInputAccessibleAtPoint(input, hostEl)).toBe(false);
+      overlay.ensureMounted('light');
+      expect(overlay.isPresentedToUser()).toBe(true);
+
+      // Active animation on documentElement must reject isPresentedToUser
+      const prevRootAnim = Object.getOwnPropertyDescriptor(document.documentElement, 'getAnimations');
+      Object.defineProperty(document.documentElement, 'getAnimations', {
+        configurable: true,
+        value: () => [{}],
+      });
+      try {
+        expect(overlay.isPresentedToUser()).toBe(false);
+      } finally {
+        if (prevRootAnim) {
+          Object.defineProperty(document.documentElement, 'getAnimations', prevRootAnim);
+        } else {
+          delete (document.documentElement as unknown as Record<string, unknown>).getAnimations;
+        }
+        hostEl.remove();
+      }
+
+      // 3a. Transparent cover with SVG filter: url(#flood) must be rejected
+      const svgFilterCover = document.createElement('div');
+      svgFilterCover.style.position = 'fixed';
+      svgFilterCover.style.pointerEvents = 'none';
+      svgFilterCover.style.zIndex = '9999';
+      svgFilterCover.style.filter = 'url(#flood)';
+      document.body.appendChild(svgFilterCover);
+      mockRect(svgFilterCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      svgFilterCover.remove();
+
+      // 3b. 0x0 overflow:visible container with filter: drop-shadow(...) wrapping an off-screen child
+      const zeroDropParent = document.createElement('div');
+      zeroDropParent.style.position = 'fixed';
+      zeroDropParent.style.pointerEvents = 'none';
+      zeroDropParent.style.zIndex = '9999';
+      zeroDropParent.style.filter = 'drop-shadow(250px 0px 0px rgb(255, 255, 255))';
+      const offscreenChild = document.createElement('div');
+      offscreenChild.style.backgroundColor = 'rgb(0, 0, 0)';
+      zeroDropParent.appendChild(offscreenChild);
+      document.body.appendChild(zeroDropParent);
+      mockRect(zeroDropParent, 0, 0, 0, 0);
+      mockRect(offscreenChild, 220, 60, 90, -150);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      zeroDropParent.remove();
+
+      // 3c. Large border-radius: 50% element with outset box-shadow covering corner area inside AABB
+      const roundedShadowCover = document.createElement('div');
+      roundedShadowCover.style.position = 'fixed';
+      roundedShadowCover.style.pointerEvents = 'none';
+      roundedShadowCover.style.zIndex = '9999';
+      roundedShadowCover.style.borderTopLeftRadius = '50%';
+      roundedShadowCover.style.boxShadow = '0px 0px 0px 500px rgb(255, 255, 255)';
+      document.body.appendChild(roundedShadowCover);
+      mockRect(roundedShadowCover, 1000, 1000, 0, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      roundedShadowCover.remove();
+
+      // 4. Preceding cover with content-visibility: auto establishes a stacking context above a following static input
+      const cvCover = document.createElement('div');
+      cvCover.style.pointerEvents = 'none';
+      cvCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      cvCover.style.setProperty('content-visibility', 'auto');
+      document.body.insertBefore(cvCover, input);
+      mockRect(cvCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      cvCover.remove();
+    } finally {
+      efpSpy.mockRestore();
+      input.remove();
+    }
+  });
 });
+
 
 
 

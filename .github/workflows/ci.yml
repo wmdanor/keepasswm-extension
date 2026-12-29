@@ -137,8 +137,10 @@ jobs:
               if has_pr:
                   if not re.search(r"(?m)^\s*permissions\s*:", clean_text):
                       errors.append(f"{path}: pull_request workflow must declare explicit permissions")
-                  if re.search(r"(?m)^\s*permissions\s*:\s*write-all\b", clean_text) or re.search(
-                      r"(?m)^\s*[a-z-]+\s*:\s*write\b", clean_text
+                  if (
+                      re.search(r"(?m)^\s*permissions\s*:\s*write-all\b", clean_text)
+                      or re.search(r"(?m)^\s*[a-z-]+\s*:\s*write\b", clean_text)
+                      or re.search(r"(?m)^\s*permissions\s*:\s*\{[^}]*\b[a-z-]+\s*:\s*write\b", clean_text)
                   ):
                       errors.append(f"{path}: pull_request workflow must not request any write permission")
               has_prt = bool(

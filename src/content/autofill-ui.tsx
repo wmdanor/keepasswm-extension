@@ -424,11 +424,26 @@ const HOST_STYLE: Readonly<Record<string, string>> = {
   'margin-right': '0px',
   'margin-bottom': '0px',
   'margin-left': '0px',
-  padding: '0px',
-  border: '0px',
+  'padding-top': '0px',
+  'padding-right': '0px',
+  'padding-bottom': '0px',
+  'padding-left': '0px',
+  'border-top-width': '0px',
+  'border-right-width': '0px',
+  'border-bottom-width': '0px',
+  'border-left-width': '0px',
+  'border-top-style': 'none',
+  'border-right-style': 'none',
+  'border-bottom-style': 'none',
+  'border-left-style': 'none',
+  'border-image-source': 'none',
   'overflow-x': 'visible',
   'overflow-y': 'visible',
-  background: 'transparent',
+  'background-color': 'transparent',
+  'background-image': 'none',
+  'box-shadow': 'none',
+  'outline-style': 'none',
+  'outline-width': '0px',
   'z-index': '2147483647',
   opacity: '1',
   visibility: 'visible',
@@ -472,8 +487,26 @@ const VERIFIED_HOST_PROPERTIES: ReadonlyArray<readonly [string, string]> = [
   ['margin-right', '0px'],
   ['margin-bottom', '0px'],
   ['margin-left', '0px'],
+  ['padding-top', '0px'],
+  ['padding-right', '0px'],
+  ['padding-bottom', '0px'],
+  ['padding-left', '0px'],
+  ['border-top-width', '0px'],
+  ['border-right-width', '0px'],
+  ['border-bottom-width', '0px'],
+  ['border-left-width', '0px'],
+  ['border-top-style', 'none'],
+  ['border-right-style', 'none'],
+  ['border-bottom-style', 'none'],
+  ['border-left-style', 'none'],
+  ['border-image-source', 'none'],
   ['overflow-x', 'visible'],
   ['overflow-y', 'visible'],
+  ['background-color', 'transparent'],
+  ['background-image', 'none'],
+  ['box-shadow', 'none'],
+  ['outline-style', 'none'],
+  ['outline-width', '0px'],
   ['z-index', '2147483647'],
   ['opacity', '1'],
   ['visibility', 'visible'],
@@ -621,6 +654,12 @@ export class ShadowOverlayHost {
     if (typeof host.showPopover === 'function' && !host.matches(':popover-open')) return false;
     // Reject active CSS transitions/animations, which outrank !important inline styles in the CSS cascade
     if (typeof host.getAnimations === 'function' && host.getAnimations().length > 0) return false;
+    if (
+      typeof document.documentElement.getAnimations === 'function' &&
+      document.documentElement.getAnimations().length > 0
+    ) {
+      return false;
+    }
     for (const [name, value] of VERIFIED_HOST_PROPERTIES) {
       if (
         host.style.getPropertyValue(name) !== value ||
@@ -640,6 +679,14 @@ export class ShadowOverlayHost {
       cs.marginRight !== '0px' ||
       cs.marginBottom !== '0px' ||
       cs.marginLeft !== '0px' ||
+      cs.paddingTop !== '0px' ||
+      cs.paddingRight !== '0px' ||
+      cs.paddingBottom !== '0px' ||
+      cs.paddingLeft !== '0px' ||
+      cs.borderTopWidth !== '0px' ||
+      cs.borderRightWidth !== '0px' ||
+      cs.borderBottomWidth !== '0px' ||
+      cs.borderLeftWidth !== '0px' ||
       cs.overflowX !== 'visible' ||
       cs.overflowY !== 'visible' ||
       cs.pointerEvents !== 'auto' ||
@@ -647,7 +694,18 @@ export class ShadowOverlayHost {
     ) {
       return false;
     }
-    for (const prop of ['backdrop-filter', '-webkit-backdrop-filter', 'perspective', 'contain']) {
+    if (getColorAlpha(cs.backgroundColor || '') > 0) return false;
+    if (cs.backgroundImage && cs.backgroundImage !== 'none') return false;
+    if (cs.boxShadow && cs.boxShadow !== 'none') return false;
+    if (cs.outlineStyle && cs.outlineStyle !== 'none') return false;
+    if (cs.outlineWidth && cs.outlineWidth !== '0px') return false;
+    for (const prop of [
+      'border-image-source',
+      'backdrop-filter',
+      '-webkit-backdrop-filter',
+      'perspective',
+      'contain',
+    ]) {
       const val = cs.getPropertyValue(prop).trim().toLowerCase();
       if (val && val !== 'none') return false;
     }
