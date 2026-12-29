@@ -322,8 +322,39 @@ function getBorderAlphaAtPoint(
   return maxAlpha;
 }
 
+function hasRoundedOrTransformedBorderBox(
+  style: CSSStyleDeclaration,
+  el: Element | null = null,
+): boolean {
+  for (const radius of [
+    style.borderTopLeftRadius,
+    style.borderTopRightRadius,
+    style.borderBottomRightRadius,
+    style.borderBottomLeftRadius,
+  ]) {
+    if (radius && Number.parseFloat(radius) > 0) return true;
+  }
+  if (style.transform && style.transform !== 'none') return true;
+  const rotate = style.getPropertyValue('rotate').trim().toLowerCase();
+  if (rotate && rotate !== 'none') return true;
+  if (el) {
+    const visited = new Set<Element>([el]);
+    let cur = flatParentElement(el);
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      const ancStyle = window.getComputedStyle(cur);
+      if (ancStyle.transform && ancStyle.transform !== 'none') return true;
+      const ancRotate = ancStyle.getPropertyValue('rotate').trim().toLowerCase();
+      if (ancRotate && ancRotate !== 'none') return true;
+      cur = flatParentElement(cur);
+    }
+  }
+  return false;
+}
+
 function getOutlineAlphaAtPoint(
   style: CSSStyleDeclaration,
+  el: Element | null,
   rect: DOMRect,
   cx: number,
   cy: number,
@@ -348,7 +379,12 @@ function getOutlineAlphaAtPoint(
   const outerBottom = innerBottom + width;
   const inOuter = cx >= outerLeft && cx <= outerRight && cy >= outerTop && cy <= outerBottom;
   if (!inOuter) return 0;
-  const inInner = cx > innerLeft && cx < innerRight && cy > innerTop && cy < innerBottom;
+  const inInner =
+    !hasRoundedOrTransformedBorderBox(style, el) &&
+    cx > innerLeft &&
+    cx < innerRight &&
+    cy > innerTop &&
+    cy < innerBottom;
   return inInner ? 0 : alpha;
 }
 
@@ -396,23 +432,9 @@ function getInsetBoxShadowAlpha(rawShadow: string): number {
   return 1 - remaining;
 }
 
-function hasRoundedOrTransformedBorderBox(style: CSSStyleDeclaration): boolean {
-  for (const radius of [
-    style.borderTopLeftRadius,
-    style.borderTopRightRadius,
-    style.borderBottomRightRadius,
-    style.borderBottomLeftRadius,
-  ]) {
-    if (radius && Number.parseFloat(radius) > 0) return true;
-  }
-  if (style.transform && style.transform !== 'none') return true;
-  const rotate = style.getPropertyValue('rotate').trim().toLowerCase();
-  if (rotate && rotate !== 'none') return true;
-  return false;
-}
-
 function getOutsetBoxShadowAlphaAtPoint(
   style: CSSStyleDeclaration,
+  el: Element | null,
   rect: DOMRect,
   cx: number,
   cy: number,
@@ -424,7 +446,7 @@ function getOutsetBoxShadowAlphaAtPoint(
   // box is a large (> 8px), unrounded, unrotated rectangle matching the axis-aligned DOMRect;
   // rounded corners (border-radius) or transforms leave exposed corner area inside the AABB.
   const insideLargeAxisAlignedRect =
-    !hasRoundedOrTransformedBorderBox(style) &&
+    !hasRoundedOrTransformedBorderBox(style, el) &&
     rect.width > 8 &&
     rect.height > 8 &&
     cx > rect.left &&
@@ -482,13 +504,20 @@ function getFilterCoverAlphaAtPoint(
   const rects: DOMRect[] = [];
   if (rect.width > 0 && rect.height > 0) {
     rects.push(rect);
-  } else if (el) {
-    // A 0x0 overflow:visible container with filter: drop-shadow(...) casts shadows from rendered
-    // descendants even when the container's own bounding box is empty.
-    for (const child of Array.from(safeQuerySelectorAll(el, '*'))) {
-      const cRect = safeBoundingClientRect(child);
-      if (cRect.width > 0 && cRect.height > 0) {
-        rects.push(cRect);
+  }
+  if (el) {
+    const clipsVal = (v: string): boolean =>
+      v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
+    const clipsOverflow =
+      clipsVal(style.overflow) || clipsVal(style.overflowX) || clipsVal(style.overflowY);
+    if (!clipsOverflow) {
+      // An overflow:visible container (whether 0x0 or 1x1) with filter: drop-shadow(...) casts
+      // shadows from any overflowing rendered descendants.
+      for (const child of Array.from(safeQuerySelectorAll(el, '*'))) {
+        const cRect = safeBoundingClientRect(child);
+        if (cRect.width > 0 && cRect.height > 0) {
+          rects.push(cRect);
+        }
       }
     }
   }
@@ -805,8 +834,8 @@ function getNonHitTestedOverflowPaintAlpha(
   cy: number,
 ): number {
   let alpha = 0;
-  alpha = combineAlpha(alpha, getOutsetBoxShadowAlphaAtPoint(style, rect, cx, cy));
-  alpha = combineAlpha(alpha, getOutlineAlphaAtPoint(style, rect, cx, cy));
+  alpha = combineAlpha(alpha, getOutsetBoxShadowAlphaAtPoint(style, el, rect, cx, cy));
+  alpha = combineAlpha(alpha, getOutlineAlphaAtPoint(style, el, rect, cx, cy));
   if (hasOpaqueBorderImageAtPoint(style, rect, cx, cy, true)) alpha = 1;
   alpha = combineAlpha(alpha, getFilterCoverAlphaAtPoint(style, el, rect, cx, cy));
   return alpha;
@@ -1454,10 +1483,10 @@ function pseudoPaintsAboveTarget(
   return compareLayerOrder(cNode, tNode, isFollowing, cIsPseudoLeaf);
 }
 
-function isHostPaintTampered(host: HTMLElement): boolean {
-  const cs = window.getComputedStyle(host);
+function hasAnyStylePaint(cs: CSSStyleDeclaration): boolean {
   if (getColorAlpha(cs.backgroundColor || '') > 0) return true;
   if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
+  if (hasBackdropFilter(cs)) return true;
   if (cs.boxShadow && cs.boxShadow !== 'none') return true;
   if (
     cs.outlineStyle &&
@@ -1485,6 +1514,47 @@ function isHostPaintTampered(host: HTMLElement): boolean {
       return true;
     }
   }
+  return false;
+}
+
+export function isHostPaintTampered(host: HTMLElement): boolean {
+  const cs = window.getComputedStyle(host);
+  if (hasAnyStylePaint(cs)) return true;
+  for (const dim of [
+    cs.width,
+    cs.height,
+    cs.paddingTop,
+    cs.paddingRight,
+    cs.paddingBottom,
+    cs.paddingLeft,
+  ]) {
+    if ((Number.parseFloat(dim || '0') || 0) > 0) return true;
+  }
+
+  // Top-layer popover ::backdrop cannot be locked via inline style on host; fail closed if painted
+  const bd = window.getComputedStyle(host, '::backdrop');
+  if (
+    bd &&
+    bd.display !== 'none' &&
+    bd.visibility !== 'hidden' &&
+    bd.visibility !== 'collapse' &&
+    hasAnyStylePaint(bd)
+  ) {
+    return true;
+  }
+
+  for (const pseudo of ['::before', '::after'] as const) {
+    const ps = window.getComputedStyle(host, pseudo);
+    const content = (ps?.content || '').trim();
+    if (!content || content === 'none' || content === 'normal') continue;
+    if (ps.display === 'none' || ps.visibility === 'hidden' || ps.visibility === 'collapse') {
+      continue;
+    }
+    if (hasAnyStylePaint(ps) || (content !== '""' && content !== "''")) {
+      return true;
+    }
+  }
+
   return false;
 }
 

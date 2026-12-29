@@ -10,6 +10,7 @@ import type {
 import {
   getColorAlpha,
   isElementUnaltered,
+  isHostPaintTampered,
   shadowRootsUnder,
   type DetectedField,
 } from './form-detector';
@@ -709,6 +710,7 @@ export class ShadowOverlayHost {
       const val = cs.getPropertyValue(prop).trim().toLowerCase();
       if (val && val !== 'none') return false;
     }
+    if (isHostPaintTampered(host)) return false;
     if (!isElementUnaltered(host) || !isElementUnaltered(document.documentElement)) return false;
     if (this.mountEl) {
       for (const panel of Array.from(this.mountEl.querySelectorAll('.kp-popover, .kp-save-card'))) {

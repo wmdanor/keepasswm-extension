@@ -1739,6 +1739,72 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       mockRect(cvCover, 400, 200, 50, 50);
       expect(isInputAccessibleAtPoint(input)).toBe(false);
       cvCover.remove();
+
+      // 5. Round-7: host::backdrop and host backdrop-filter/dimension tampering MUST fail both checks
+      const overlay2 = new ShadowOverlayHost();
+      overlay2.ensureMounted('light');
+      const host2 = overlay2.getHostElement()!;
+      expect(overlay2.isPresentedToUser()).toBe(true);
+      expect(isInputAccessibleAtPoint(input, host2)).toBe(true);
+
+      const bdOrigGcs = window.getComputedStyle.bind(window);
+      const bdSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === host2 && pseudo === '::backdrop') {
+            return {
+              display: 'block',
+              visibility: 'visible',
+              backgroundColor: 'rgb(255, 255, 255)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              outlineWidth: '0px',
+              filter: 'none',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return bdOrigGcs(el, pseudo);
+        });
+      try {
+        expect(overlay2.isPresentedToUser()).toBe(false);
+        expect(isInputAccessibleAtPoint(input, host2)).toBe(false);
+      } finally {
+        bdSpy.mockRestore();
+      }
+
+      // Host backdrop-filter + non-zero width tampering (toolbar-popup CMD_FILL_CREDENTIALS path)
+      host2.style.setProperty('width', '500px', 'important');
+      host2.style.setProperty('backdrop-filter', 'brightness(0)', 'important');
+      expect(isInputAccessibleAtPoint(input, host2)).toBe(false);
+      host2.remove();
+
+      // 6. Round-7: 1x1 overflow:visible container with filter: drop-shadow(...) wrapping off-screen child
+      const oneByOneDrop = document.createElement('div');
+      oneByOneDrop.style.position = 'fixed';
+      oneByOneDrop.style.zIndex = '9999';
+      oneByOneDrop.style.filter = 'drop-shadow(250px 0px 0px rgb(255, 255, 255))';
+      const offChild2 = document.createElement('div');
+      offChild2.style.backgroundColor = 'rgb(0, 0, 0)';
+      oneByOneDrop.appendChild(offChild2);
+      document.body.appendChild(oneByOneDrop);
+      mockRect(oneByOneDrop, 1, 1, 0, 0);
+      mockRect(offChild2, 220, 60, 90, -150);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      oneByOneDrop.remove();
+
+      // 7. Round-7: rounded (border-radius: 50%) outline cover painting inside AABB corner
+      const roundedOutline = document.createElement('div');
+      roundedOutline.style.position = 'fixed';
+      roundedOutline.style.zIndex = '9999';
+      roundedOutline.style.borderTopLeftRadius = '50%';
+      roundedOutline.style.outlineStyle = 'solid';
+      roundedOutline.style.outlineWidth = '500px';
+      roundedOutline.style.outlineColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(roundedOutline);
+      mockRect(roundedOutline, 1000, 1000, 0, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      roundedOutline.remove();
     } finally {
       efpSpy.mockRestore();
       input.remove();
