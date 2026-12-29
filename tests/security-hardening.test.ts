@@ -2318,6 +2318,62 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       mockRect(shadowFilterHost, 0, 0, 117, -100); // shadow [-160..-40] shifted +300 -> [140..260] covering cx=210
       expect(isInputAccessibleAtPoint(input)).toBe(false);
       shadowFilterHost.remove();
+
+      // 11a. Round-12: 45-degree rotated box-shadow spread extends SQRT2 * spread vertically onto input
+      const rot45Shadow = document.createElement('div');
+      rot45Shadow.style.position = 'fixed';
+      rot45Shadow.style.zIndex = '9999';
+      rot45Shadow.style.transform = 'rotate(45deg)';
+      rot45Shadow.style.boxShadow = '0px 0px 0px 600px rgb(255, 255, 255)';
+      document.body.appendChild(rot45Shadow);
+      mockRect(rot45Shadow, 2, 2, -500, 210); // bottom -498 + 600 = 102 < 117, but SQRT2*600 = 848 reaches +350
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      rot45Shadow.remove();
+
+      // 11b. Round-12: 45-degree rotated outline extends SQRT2 * outlineWidth vertically onto input
+      const rot45Outline = document.createElement('div');
+      rot45Outline.style.position = 'fixed';
+      rot45Outline.style.zIndex = '9999';
+      rot45Outline.style.transform = 'rotate(45deg)';
+      rot45Outline.style.outlineStyle = 'solid';
+      rot45Outline.style.outlineWidth = '600px';
+      rot45Outline.style.outlineColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(rot45Outline);
+      mockRect(rot45Outline, 2, 2, -500, 210);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      rot45Outline.remove();
+
+      // 12a. Round-12: visibility:hidden parent with filter:drop-shadow still projects visibility:visible child
+      const visHiddenFilterParent = document.createElement('div');
+      visHiddenFilterParent.style.position = 'fixed';
+      visHiddenFilterParent.style.zIndex = '9999';
+      visHiddenFilterParent.style.visibility = 'hidden';
+      visHiddenFilterParent.style.filter = 'drop-shadow(350px 0px 0px rgb(255, 255, 255))';
+      const visVisibleChild = document.createElement('div');
+      visVisibleChild.style.visibility = 'visible';
+      visVisibleChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      visHiddenFilterParent.appendChild(visVisibleChild);
+      document.body.appendChild(visHiddenFilterParent);
+      mockRect(visHiddenFilterParent, 220, 80, 80, -250);
+      mockRect(visVisibleChild, 220, 80, 80, -250);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      visHiddenFilterParent.remove();
+
+      // 12b. Round-12: overflow:hidden transparent parent with opaque child and filter:blur(150px) MUST block
+      const clippedBlurParent = document.createElement('div');
+      clippedBlurParent.style.position = 'fixed';
+      clippedBlurParent.style.zIndex = '9999';
+      clippedBlurParent.style.overflow = 'hidden';
+      clippedBlurParent.style.backgroundColor = 'transparent';
+      clippedBlurParent.style.filter = 'blur(150px)';
+      const clippedOpaqueChild = document.createElement('div');
+      clippedOpaqueChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      clippedBlurParent.appendChild(clippedOpaqueChild);
+      document.body.appendChild(clippedBlurParent);
+      mockRect(clippedBlurParent, 280, 200, 50, -200); // right edge at +80, blurred 450px across cx=210
+      mockRect(clippedOpaqueChild, 280, 200, 50, -200);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      clippedBlurParent.remove();
     } finally {
       efpSpy.mockRestore();
       input.remove();

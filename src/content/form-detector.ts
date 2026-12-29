@@ -736,7 +736,7 @@ function getOutlineAlphaAtPoint(
   const parsedOffset = Number.parseFloat(style.outlineOffset || '0');
   const rawOffset = Number.isFinite(parsedOffset) ? parsedOffset : 0;
   if (metrics.rotated) {
-    const reach = (Math.max(0, rawOffset) + rawWidth) * metrics.maxScale;
+    const reach = Math.SQRT2 * (Math.max(0, rawOffset) + rawWidth) * metrics.maxScale;
     const inOuter =
       cx >= rect.left - reach &&
       cx <= rect.right + reach &&
@@ -859,7 +859,7 @@ function getOutsetBoxShadowAlphaAtPoint(
     if (metrics.failClosed) {
       hits = true;
     } else if (metrics.rotated) {
-      const reach = (Math.hypot(rawOx, rawOy) + rawExpand) * metrics.maxScale;
+      const reach = (Math.hypot(rawOx, rawOy) + Math.SQRT2 * rawExpand) * metrics.maxScale;
       hits =
         cx >= rect.left - reach &&
         cx <= rect.right + reach &&
@@ -891,6 +891,7 @@ function getFilterCoverAlphaAtPoint(
   cx: number,
   cy: number,
   isPseudo = false,
+  elOwnVisible = true,
 ): number {
   const raw = (style.filter || '').trim().toLowerCase();
   if (!raw || raw === 'none') return 0;
@@ -977,7 +978,7 @@ function getFilterCoverAlphaAtPoint(
         if (nodeMetrics.failClosed) {
           pushBox(0, window.innerWidth, 0, window.innerHeight, true);
         } else if (nodeMetrics.rotated) {
-          const reach = (Math.hypot(rawOx, rawOy) + rawExpand) * nodeMetrics.maxScale;
+          const reach = (Math.hypot(rawOx, rawOy) + Math.SQRT2 * rawExpand) * nodeMetrics.maxScale;
           pushBox(
             nodeRect.left - reach,
             nodeRect.right + reach,
@@ -1015,7 +1016,7 @@ function getFilterCoverAlphaAtPoint(
       if (nodeMetrics.failClosed) {
         pushBox(0, window.innerWidth, 0, window.innerHeight, true);
       } else if (nodeMetrics.rotated) {
-        const reach = (rawOff + rawOutlineW) * nodeMetrics.maxScale;
+        const reach = Math.SQRT2 * (rawOff + rawOutlineW) * nodeMetrics.maxScale;
         pushBox(
           nodeRect.left - reach,
           nodeRect.right + reach,
@@ -1048,6 +1049,10 @@ function getFilterCoverAlphaAtPoint(
     if (textLen > 0) {
       const fontSize = Number.parseFloat(nodeStyle.fontSize || '16') || 16;
       const m = getTransformExpansionMetrics(nodeStyle, node, false);
+      if (m.failClosed) {
+        pushBox(0, window.innerWidth, 0, window.innerHeight, true);
+        return;
+      }
       const sx = m.rotated ? m.maxScale : m.scaleX;
       const sy = m.rotated ? m.maxScale : m.scaleY;
       pushBox(
@@ -1060,8 +1065,10 @@ function getFilterCoverAlphaAtPoint(
     }
   };
 
-  pushRect(rect, styleHasVisiblePaint(style, el));
-  pushOverflowStyleBoxes(style, rect, metrics);
+  if (elOwnVisible) {
+    pushRect(rect, styleHasVisiblePaint(style, el));
+    pushOverflowStyleBoxes(style, rect, metrics);
+  }
   if (el && !isPseudo) {
     for (const pRect of getRenderedPseudoRects(el, rect)) {
       pushRect(pRect, true);
@@ -1071,20 +1078,31 @@ function getFilterCoverAlphaAtPoint(
     const clipsBothAxes =
       clipsVal(style.overflow) || (clipsVal(style.overflowX) && clipsVal(style.overflowY));
     if (!clipsBothAxes) {
-      pushOverflowTextEstimate(el, style, rect);
+      if (elOwnVisible) {
+        pushOverflowTextEstimate(el, style, rect);
+      }
       // Collect overflowing rendered descendants, their pseudo-elements, and shadow subtrees when
       // at least one axis permits overflow, whether the container is 0x0 or non-zero sized.
       const collectFromRoot = (root: Element | ShadowRoot): void => {
         for (const child of Array.from(safeQuerySelectorAll(root, '*'))) {
-          const cRect = safeBoundingClientRect(child);
           const cStyle = window.getComputedStyle(child);
-          pushRect(cRect, styleHasVisiblePaint(cStyle, child));
-          pushOverflowStyleBoxes(cStyle, cRect, getTransformExpansionMetrics(cStyle, child, false));
+          if (
+            cStyle.display === 'none' ||
+            cStyle.getPropertyValue('content-visibility').trim().toLowerCase() === 'hidden'
+          ) {
+            continue;
+          }
+          const cRect = safeBoundingClientRect(child);
+          const cOwnVisible = cStyle.visibility !== 'hidden' && cStyle.visibility !== 'collapse';
+          if (cOwnVisible) {
+            pushRect(cRect, styleHasVisiblePaint(cStyle, child));
+            pushOverflowStyleBoxes(cStyle, cRect, getTransformExpansionMetrics(cStyle, child, false));
+            if (cRect.width === 0 || cRect.height === 0) {
+              pushOverflowTextEstimate(child, cStyle, cRect);
+            }
+          }
           for (const pRect of getRenderedPseudoRects(child, cRect)) {
             pushRect(pRect, true);
-          }
-          if (cRect.width === 0 || cRect.height === 0) {
-            pushOverflowTextEstimate(child, cStyle, cRect);
           }
           const childShadow = shadowRootOf(child);
           if (childShadow) collectFromRoot(childShadow);
@@ -1093,6 +1111,43 @@ function getFilterCoverAlphaAtPoint(
       const ownShadow = shadowRootOf(el);
       if (ownShadow) collectFromRoot(ownShadow);
       collectFromRoot(el);
+    } else if (rect.width > 0 && rect.height > 0 && (!hasVisibleSource || !elOwnVisible)) {
+      // overflow:hidden clips contents BEFORE filter runs, so a visible descendant inside a
+      // transparent or visibility:hidden clipped container still feeds SourceGraphic within `rect`.
+      const hasVisibleDescendantInRoot = (root: Element | ShadowRoot): boolean => {
+        for (const child of Array.from(safeQuerySelectorAll(root, '*'))) {
+          const cStyle = window.getComputedStyle(child);
+          if (
+            cStyle.display === 'none' ||
+            cStyle.getPropertyValue('content-visibility').trim().toLowerCase() === 'hidden'
+          ) {
+            continue;
+          }
+          const cOwnVisible = cStyle.visibility !== 'hidden' && cStyle.visibility !== 'collapse';
+          if (cOwnVisible) {
+            if (
+              styleHasVisiblePaint(cStyle, child) ||
+              (cStyle.boxShadow && cStyle.boxShadow !== 'none') ||
+              (cStyle.outlineStyle && cStyle.outlineStyle !== 'none' && cStyle.outlineStyle !== 'hidden')
+            ) {
+              return true;
+            }
+          }
+          if (getRenderedPseudoRects(child, safeBoundingClientRect(child)).length > 0) {
+            return true;
+          }
+          const childShadow = shadowRootOf(child);
+          if (childShadow && hasVisibleDescendantInRoot(childShadow)) return true;
+        }
+        return false;
+      };
+      const ownShadow = shadowRootOf(el);
+      if (hasVisibleDescendantInRoot(el) || (ownShadow && hasVisibleDescendantInRoot(ownShadow))) {
+        hasVisibleSource = true;
+        if (!elOwnVisible) {
+          pushRect(rect, true);
+        }
+      }
     }
   }
   if (boxes.length === 0) return 0;
@@ -1110,8 +1165,8 @@ function getFilterCoverAlphaAtPoint(
         if (hasVisibleSource) return 1;
         continue;
       }
-      const bleedX = 3 * rawRadius * (metrics.rotated ? metrics.maxScale : metrics.scaleX);
-      const bleedY = 3 * rawRadius * (metrics.rotated ? metrics.maxScale : metrics.scaleY);
+      const bleedX = 3 * rawRadius * (metrics.rotated ? Math.SQRT2 * metrics.maxScale : metrics.scaleX);
+      const bleedY = 3 * rawRadius * (metrics.rotated ? Math.SQRT2 * metrics.maxScale : metrics.scaleY);
       let hitsBlur = false;
       for (const b of boxes) {
         b.left -= bleedX;
@@ -1142,7 +1197,7 @@ function getFilterCoverAlphaAtPoint(
     if (metrics.failClosed) {
       hitsAny = true;
     } else if (metrics.rotated) {
-      const reach = (Math.hypot(rawOx, rawOy) + rawBlur) * metrics.maxScale;
+      const reach = (Math.hypot(rawOx, rawOy) + Math.SQRT2 * rawBlur) * metrics.maxScale;
       for (const b of boxes) {
         const sLeft = b.left - reach;
         const sRight = b.right + reach;
@@ -1452,8 +1507,8 @@ function hasOpaqueBorderImageAtPoint(
   if (requireOutset && outset <= 0) return false;
   const metrics = getTransformExpansionMetrics(style, el, isPseudo);
   if (metrics.failClosed) return true;
-  const outsetX = metrics.rotated ? outset * metrics.maxScale : outset * metrics.scaleX;
-  const outsetY = metrics.rotated ? outset * metrics.maxScale : outset * metrics.scaleY;
+  const outsetX = metrics.rotated ? Math.SQRT2 * outset * metrics.maxScale : outset * metrics.scaleX;
+  const outsetY = metrics.rotated ? Math.SQRT2 * outset * metrics.maxScale : outset * metrics.scaleY;
   return (
     (rect.width > 0 || rect.height > 0 || outsetX > 0 || outsetY > 0) &&
     cx >= rect.left - outsetX &&
@@ -2418,6 +2473,7 @@ function isOccludedByPointerEventsNoneCover(
       const rect = safeBoundingClientRect(el);
 
       const elOwnVisible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
+      let paintAlpha = 0;
       if (elOwnVisible) {
         const pe = (style.pointerEvents || '').trim().toLowerCase();
         const isPartialSvgPe =
@@ -2427,21 +2483,24 @@ function isOccludedByPointerEventsNoneCover(
           pe !== 'all' &&
           pe !== 'bounding-box';
         const isNonHitTestedBox = pe === 'none' || isPartialSvgPe;
-        const paintAlpha = isNonHitTestedBox
+        paintAlpha = isNonHitTestedBox
           ? getOwnPaintAlphaAtPoint(style, el, rect, cx, cy)
           : getNonHitTestedOverflowPaintAlpha(style, el, rect, cx, cy);
-        if (paintAlpha > 0) {
-          const ownBoxCanOcclude = topLayerAboveTarget
-            ? true
-            : isAncestor
-              ? ancestorObscuresNegativeZTarget(targetChain, el, style)
-              : paintsAboveInSharedContext(targetChain, el, style);
-          if (ownBoxCanOcclude && !isTransparentCoveringLabel(el, target, cx, cy)) {
-            const effectiveAlpha = subtreeOpacity * paintAlpha;
-            if (effectiveAlpha > 0.05) return true;
-            remainingTransmittance *= 1 - effectiveAlpha;
-            if (remainingTransmittance < MIN_EFFECTIVE_OPACITY) return true;
-          }
+      } else if (style.filter && style.filter !== 'none') {
+        // CSS filter on a visibility:hidden element still applies to visibility:visible descendants/pseudos
+        paintAlpha = getFilterCoverAlphaAtPoint(style, el, rect, cx, cy, false, false);
+      }
+      if (paintAlpha > 0) {
+        const ownBoxCanOcclude = topLayerAboveTarget
+          ? true
+          : isAncestor
+            ? ancestorObscuresNegativeZTarget(targetChain, el, style)
+            : paintsAboveInSharedContext(targetChain, el, style);
+        if (ownBoxCanOcclude && !isTransparentCoveringLabel(el, target, cx, cy)) {
+          const effectiveAlpha = subtreeOpacity * paintAlpha;
+          if (effectiveAlpha > 0.05) return true;
+          remainingTransmittance *= 1 - effectiveAlpha;
+          if (remainingTransmittance < MIN_EFFECTIVE_OPACITY) return true;
         }
       }
 
