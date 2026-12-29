@@ -180,33 +180,25 @@ function hasOpaqueOutlineAtPoint(
   if (isTransparentColor(style.outlineColor || '')) return false;
   const width = Number.parseFloat(style.outlineWidth || '0');
   if (!Number.isFinite(width) || width <= 0) return false;
-  const offset = Number.parseFloat(style.outlineOffset || '0');
-  const outerPad = width + (Number.isFinite(offset) ? offset : 0);
-  const innerPad = Number.isFinite(offset) ? offset : 0;
-  if (outerPad <= 0) return false;
-  const inOuter =
-    cx >= rect.left - outerPad &&
-    cx <= rect.right + outerPad &&
-    cy >= rect.top - outerPad &&
-    cy <= rect.bottom + outerPad;
+  const parsedOffset = Number.parseFloat(style.outlineOffset || '0');
+  const offset = Number.isFinite(parsedOffset) ? parsedOffset : 0;
+  const midX = (rect.left + rect.right) / 2;
+  const midY = (rect.top + rect.bottom) / 2;
+  const innerLeft = Math.min(rect.left - offset, midX);
+  const innerRight = Math.max(rect.right + offset, midX);
+  const innerTop = Math.min(rect.top - offset, midY);
+  const innerBottom = Math.max(rect.bottom + offset, midY);
+  const outerLeft = innerLeft - width;
+  const outerRight = innerRight + width;
+  const outerTop = innerTop - width;
+  const outerBottom = innerBottom + width;
+  const inOuter = cx >= outerLeft && cx <= outerRight && cy >= outerTop && cy <= outerBottom;
   if (!inOuter) return false;
-  const inInner =
-    cx > rect.left - innerPad &&
-    cx < rect.right + innerPad &&
-    cy > rect.top - innerPad &&
-    cy < rect.bottom + innerPad;
+  const inInner = cx > innerLeft && cx < innerRight && cy > innerTop && cy < innerBottom;
   return !inInner;
 }
 
-function hasOutsetBoxShadowAtPoint(
-  style: CSSStyleDeclaration,
-  rect: DOMRect,
-  cx: number,
-  cy: number,
-): boolean {
-  const raw = (style.boxShadow || '').trim().toLowerCase();
-  if (!raw || raw === 'none') return false;
-  // Split shadow layers on top-level commas (outside rgb(...)/rgba(...) parentheses)
+function splitCssLayers(raw: string): string[] {
   const layers: string[] = [];
   let depth = 0;
   let start = 0;
@@ -220,11 +212,42 @@ function hasOutsetBoxShadowAtPoint(
     }
   }
   layers.push(raw.slice(start).trim());
+  return layers;
+}
 
-  for (const layer of layers) {
+function hasOpaqueBoxShadow(rawShadow: string): boolean {
+  const raw = rawShadow.trim().toLowerCase();
+  if (!raw || raw === 'none') return false;
+  for (const layer of splitCssLayers(raw)) {
+    if (!layer) continue;
+    const colorMatch = layer.match(/(?:rgba?|hsla?)\([^)]+\)/);
+    if (colorMatch && isTransparentColor(colorMatch[0])) continue;
+    if (/\btransparent\b/.test(layer)) continue;
+    const withoutColor = layer.replace(/(?:rgba?|hsla?)\([^)]+\)/g, ' ');
+    const pxValues = Array.from(withoutColor.matchAll(/(-?[0-9.]+)px\b/g)).map((m) =>
+      Number.parseFloat(m[1]!),
+    );
+    if (pxValues.length === 0 || pxValues.some((v) => v !== 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasOutsetBoxShadowAtPoint(
+  style: CSSStyleDeclaration,
+  rect: DOMRect,
+  cx: number,
+  cy: number,
+): boolean {
+  const raw = (style.boxShadow || '').trim().toLowerCase();
+  if (!raw || raw === 'none') return false;
+
+  for (const layer of splitCssLayers(raw)) {
     if (!layer || /\binset\b/.test(layer)) continue;
     const colorMatch = layer.match(/(?:rgba?|hsla?)\([^)]+\)/);
     if (colorMatch && isTransparentColor(colorMatch[0])) continue;
+    if (/\btransparent\b/.test(layer)) continue;
     const withoutColor = layer.replace(/(?:rgba?|hsla?)\([^)]+\)/g, ' ');
     const pxMatches = Array.from(withoutColor.matchAll(/(-?[0-9.]+)px\b/g)).map((m) =>
       Number.parseFloat(m[1]!),
@@ -247,12 +270,37 @@ function hasOutsetBoxShadowAtPoint(
   return false;
 }
 
-function hasOpaquePseudoPaintAtPoint(
+interface PseudoHit {
+  pseudo: '::before' | '::after';
+  style: CSSStyleDeclaration;
+}
+
+function findAbsoluteContainingRect(el: Element, hostRect: DOMRect): DOMRect {
+  let cur: Element | null = el;
+  while (cur) {
+    const cs = window.getComputedStyle(cur);
+    if (
+      (cs.position && cs.position !== 'static') ||
+      (cs.transform && cs.transform !== 'none') ||
+      (cs.filter && cs.filter !== 'none') ||
+      hasBackdropFilter(cs)
+    ) {
+      return cur === el ? hostRect : cur.getBoundingClientRect();
+    }
+    const root: Node = cur.getRootNode();
+    cur = cur.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
+  }
+  return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+}
+
+function getOpaquePseudosAtPoint(
   el: Element,
   hostRect: DOMRect,
   cx: number,
   cy: number,
-): boolean {
+  requirePointerEventsNone: boolean,
+): PseudoHit[] {
+  const hits: PseudoHit[] = [];
   const insideHost =
     hostRect.width > 0 &&
     hostRect.height > 0 &&
@@ -268,6 +316,7 @@ function hasOpaquePseudoPaintAtPoint(
     if (ps.display === 'none' || ps.visibility === 'hidden' || ps.visibility === 'collapse') {
       continue;
     }
+    if (requirePointerEventsNone && ps.pointerEvents !== 'none') continue;
     const op = ps.opacity === '' ? 1 : Number(ps.opacity);
     if (Number.isFinite(op) && op <= 0.05) continue;
 
@@ -275,55 +324,64 @@ function hasOpaquePseudoPaintAtPoint(
       !isTransparentColor(ps.backgroundColor || '') ||
       ((ps.backgroundImage || '').trim().toLowerCase() !== '' &&
         (ps.backgroundImage || '').trim().toLowerCase() !== 'none') ||
-      ((ps.boxShadow || '').trim().toLowerCase() !== '' &&
-        (ps.boxShadow || '').trim().toLowerCase() !== 'none') ||
+      hasOpaqueBoxShadow(ps.boxShadow || '') ||
       hasBackdropFilter(ps) ||
       (content !== '""' && content !== "''");
     if (!opaque) continue;
 
-    if (insideHost) return true;
-
     const pos = ps.position;
-    if (pos === 'fixed' || pos === 'absolute' || pos === 'sticky') {
+    if (pos === 'fixed' || pos === 'absolute') {
+      const cb =
+        pos === 'fixed'
+          ? new DOMRect(0, 0, window.innerWidth, window.innerHeight)
+          : findAbsoluteContainingRect(el, hostRect);
       const pw = Number.parseFloat(ps.width || '');
       const ph = Number.parseFloat(ps.height || '');
-      if (pos === 'fixed') {
-        const pt = Number.parseFloat(ps.top || '');
-        const pl = Number.parseFloat(ps.left || '');
-        const pr = Number.parseFloat(ps.right || '');
-        const pb = Number.parseFloat(ps.bottom || '');
-        const left = Number.isFinite(pl)
-          ? pl
-          : Number.isFinite(pr) && Number.isFinite(pw)
-            ? window.innerWidth - pr - pw
-            : 0;
-        const top = Number.isFinite(pt)
-          ? pt
-          : Number.isFinite(pb) && Number.isFinite(ph)
-            ? window.innerHeight - pb - ph
-            : 0;
-        const right = Number.isFinite(pw)
-          ? left + pw
-          : Number.isFinite(pr)
-            ? window.innerWidth - pr
-            : window.innerWidth;
-        const bottom = Number.isFinite(ph)
-          ? top + ph
-          : Number.isFinite(pb)
-            ? window.innerHeight - pb
-            : window.innerHeight;
-        if (cx >= left && cx <= right && cy >= top && cy <= bottom) {
-          return true;
-        }
-      } else {
-        // Conservatively reject positioned opaque pseudo-elements that escape a 0x0 or off-box host
-        if (!Number.isFinite(pw) || !Number.isFinite(ph) || pw > 0 || ph > 0) {
-          return true;
-        }
+      const pt = Number.parseFloat(ps.top || '');
+      const pl = Number.parseFloat(ps.left || '');
+      const pr = Number.parseFloat(ps.right || '');
+      const pb = Number.parseFloat(ps.bottom || '');
+
+      const left = Number.isFinite(pl)
+        ? cb.left + pl
+        : Number.isFinite(pr) && Number.isFinite(pw)
+          ? cb.right - pr - pw
+          : pos === 'fixed'
+            ? 0
+            : hostRect.left;
+      const top = Number.isFinite(pt)
+        ? cb.top + pt
+        : Number.isFinite(pb) && Number.isFinite(ph)
+          ? cb.bottom - pb - ph
+          : pos === 'fixed'
+            ? 0
+            : hostRect.top;
+      const right = Number.isFinite(pw)
+        ? left + pw
+        : Number.isFinite(pr)
+          ? cb.right - pr
+          : pos === 'fixed'
+            ? cb.right
+            : hostRect.right;
+      const bottom = Number.isFinite(ph)
+        ? top + ph
+        : Number.isFinite(pb)
+          ? cb.bottom - pb
+          : pos === 'fixed'
+            ? cb.bottom
+            : hostRect.bottom;
+
+      if (right > left && bottom > top && cx >= left && cx <= right && cy >= top && cy <= bottom) {
+        hits.push({ pseudo, style: ps });
       }
+      continue;
+    }
+
+    if (insideHost) {
+      hits.push({ pseudo, style: ps });
     }
   }
-  return false;
+  return hits;
 }
 
 function hasOpaquePaintAtPoint(
@@ -349,8 +407,7 @@ function hasOpaquePaintAtPoint(
     const bgImage = (style.backgroundImage || '').trim().toLowerCase();
     if (bgImage && bgImage !== 'none') return true;
     if (hasBackdropFilter(style)) return true;
-    const boxShadow = (style.boxShadow || '').trim().toLowerCase();
-    if (boxShadow && boxShadow !== 'none') return true;
+    if (hasOpaqueBoxShadow(style.boxShadow || '')) return true;
     if (hasOpaqueBorderAtPoint(style, rect, cx, cy)) return true;
 
     const tag = el.tagName.toUpperCase();
@@ -368,7 +425,7 @@ function hasOpaquePaintAtPoint(
 
   if (hasOutsetBoxShadowAtPoint(style, rect, cx, cy)) return true;
   if (hasOpaqueOutlineAtPoint(style, rect, cx, cy)) return true;
-  if (hasOpaquePseudoPaintAtPoint(el, rect, cx, cy)) return true;
+  if (getOpaquePseudosAtPoint(el, rect, cx, cy, false).length > 0) return true;
   return false;
 }
 
@@ -508,18 +565,78 @@ function stackingContextChain(el: Element, elStyle: CSSStyleDeclaration): Stacki
   return chain;
 }
 
+function hasActiveZIndex(el: Element, style: CSSStyleDeclaration): boolean {
+  if (!Number.isFinite(Number.parseInt(style.zIndex, 10))) return false;
+  if (style.position && style.position !== 'static') return true;
+  const root: Node = el.getRootNode();
+  const parent = el.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
+  if (parent) {
+    const pDisp = window.getComputedStyle(parent).display;
+    if (pDisp.includes('flex') || pDisp.includes('grid')) return true;
+  }
+  return false;
+}
+
 function liftToPositionedLayer(node: StackingNode, stopAt: Element): StackingNode {
   if (createsStackingLayer(node.style)) return node;
   let lifted = node;
-  let cur: Element | null = node.el.parentElement;
+  const startRoot: Node = node.el.getRootNode();
+  let cur: Element | null =
+    node.el.parentElement ?? (startRoot instanceof ShadowRoot ? startRoot.host : null);
   while (cur && cur !== stopAt) {
     const style = window.getComputedStyle(cur);
     if (createsStackingLayer(style)) {
       lifted = { el: cur, style };
     }
-    cur = cur.parentElement;
+    const curRoot: Node = cur.getRootNode();
+    cur = cur.parentElement ?? (curRoot instanceof ShadowRoot ? curRoot.host : null);
   }
   return lifted;
+}
+
+function compareLayerOrder(
+  cNode: StackingNode,
+  tNode: StackingNode,
+  isFollowing: boolean,
+  coverStyleIsPseudo = false,
+): boolean {
+  const elHasZ = coverStyleIsPseudo
+    ? Number.isFinite(Number.parseInt(cNode.style.zIndex, 10)) &&
+      ((Boolean(cNode.style.position) && cNode.style.position !== 'static') ||
+        (() => {
+          const disp = window.getComputedStyle(cNode.el).display;
+          return disp.includes('flex') || disp.includes('grid');
+        })())
+    : hasActiveZIndex(cNode.el, cNode.style);
+  const elZ = elHasZ ? Number.parseInt(cNode.style.zIndex, 10) : Number.NaN;
+  const targetHasZ = hasActiveZIndex(tNode.el, tNode.style);
+  const targetZ = targetHasZ ? Number.parseInt(tNode.style.zIndex, 10) : Number.NaN;
+  const elLayer = createsStackingLayer(cNode.style);
+  const targetLayer = createsStackingLayer(tNode.style);
+
+  // Respect explicit negative z-index (e.g. fixed z-index: -1 page backgrounds)
+  if (elHasZ && elZ < 0 && (!targetHasZ || targetZ >= 0 || elZ < targetZ)) {
+    return false;
+  }
+
+  if (elHasZ && targetHasZ) {
+    return elZ > targetZ || (elZ === targetZ && isFollowing);
+  }
+
+  if (elHasZ) {
+    // elZ >= 0 while target has z-index: auto (or inactive z-index on static target)
+    return elZ > 0 || !targetLayer || isFollowing;
+  }
+
+  if (elLayer) {
+    // Positioned / stacking-context cover with z-index: auto paints above static targets
+    if (!targetLayer) return true;
+    if (targetHasZ && targetZ > 0) return false;
+    return isFollowing;
+  }
+
+  // Normal-flow cover paints above only when target isn't in a higher layer and cover follows in DOM
+  return (!targetLayer || (targetHasZ && targetZ < 0)) && isFollowing;
 }
 
 function paintsAboveInSharedContext(
@@ -544,37 +661,50 @@ function paintsAboveInSharedContext(
     sharedEl,
   );
 
-  const elZ = Number.parseInt(cNode.style.zIndex, 10);
-  const elHasZ = Number.isFinite(elZ);
-  const targetZ = Number.parseInt(tNode.style.zIndex, 10);
-  const targetHasZ = Number.isFinite(targetZ);
-  const elLayer = createsStackingLayer(cNode.style);
-  const targetLayer = createsStackingLayer(tNode.style);
-  const isFollowing = isCoverFollowingInTree(tNode.el, cNode.el);
+  return compareLayerOrder(cNode, tNode, isCoverFollowingInTree(tNode.el, cNode.el), false);
+}
 
-  // Respect explicit negative z-index (e.g. fixed z-index: -1 page backgrounds)
-  if (elHasZ && elZ < 0 && (!targetHasZ || targetZ >= 0 || elZ < targetZ)) {
-    return false;
+function pseudoPaintsAboveTarget(
+  targetChain: StackingNode[],
+  host: Element,
+  hostStyle: CSSStyleDeclaration,
+  pseudo: '::before' | '::after',
+  pseudoStyle: CSSStyleDeclaration,
+  hostIsAncestor: boolean,
+): boolean {
+  const hostChain = stackingContextChain(host, hostStyle);
+  // A pseudo-element lives as a child of `host` (first child for ::before, last child for ::after).
+  // If `host` itself establishes a stacking context, `host` is the pseudo's parent stacking context;
+  // otherwise the pseudo participates in `host`'s parent stacking context.
+  const pseudoChain: StackingNode[] = establishesStackingContext(host, hostStyle)
+    ? [...hostChain, { el: host, style: pseudoStyle }]
+    : [...hostChain.slice(0, -1), { el: host, style: pseudoStyle }];
+
+  let shared = 0;
+  const maxLen = Math.min(targetChain.length, pseudoChain.length);
+  while (
+    shared + 1 < maxLen &&
+    targetChain[shared + 1]!.el === pseudoChain[shared + 1]!.el &&
+    shared + 1 < pseudoChain.length - 1
+  ) {
+    shared++;
   }
 
-  if (elHasZ && targetHasZ) {
-    return elZ > targetZ || (elZ === targetZ && isFollowing);
-  }
+  const sharedEl = targetChain[shared]!.el;
+  const tNode = liftToPositionedLayer(
+    targetChain[Math.min(shared + 1, targetChain.length - 1)]!,
+    sharedEl,
+  );
+  const cIdx = Math.min(shared + 1, pseudoChain.length - 1);
+  const cIsPseudoLeaf = cIdx === pseudoChain.length - 1;
+  const cNode = cIsPseudoLeaf
+    ? pseudoChain[cIdx]!
+    : liftToPositionedLayer(pseudoChain[cIdx]!, sharedEl);
 
-  if (elHasZ) {
-    // elZ >= 0 while target has z-index: auto
-    return elZ > 0 || !targetLayer || isFollowing;
-  }
-
-  if (elLayer) {
-    // Positioned / stacking-context cover with z-index: auto paints above static targets
-    if (!targetLayer) return true;
-    if (targetHasZ && targetZ > 0) return false;
-    return isFollowing;
-  }
-
-  // Normal-flow cover paints above only when target isn't in a higher layer and cover follows in DOM
-  return (!targetLayer || (targetHasZ && targetZ < 0)) && isFollowing;
+  const isFollowing = hostIsAncestor
+    ? pseudo === '::after'
+    : isCoverFollowingInTree(tNode.el, cNode.el);
+  return compareLayerOrder(cNode, tNode, isFollowing, cIsPseudoLeaf);
 }
 
 function isOccludedByPointerEventsNoneCover(
@@ -598,22 +728,36 @@ function isOccludedByPointerEventsNoneCover(
 
   const checkRoot = (searchRoot: Document | ShadowRoot): boolean => {
     for (const el of Array.from(searchRoot.querySelectorAll('*'))) {
-      if (el === target || el === ignoreHost || ancestors.has(el)) continue;
-      if (target.contains(el) || el.contains(target)) continue;
+      if (el === target || el === ignoreHost || target.contains(el)) continue;
 
       const style = window.getComputedStyle(el);
-      if (style.pointerEvents !== 'none') continue;
       if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
         continue;
       }
 
-      if (isTransparentCoveringLabel(el, target, cx, cy)) continue;
-
+      const isAncestor = ancestors.has(el) || el.contains(target);
       const rect = el.getBoundingClientRect();
-      if (!hasOpaquePaintAtPoint(style, el, rect, cx, cy) || !hasEffectiveVisibility(el)) continue;
 
-      if (paintsAboveInSharedContext(targetChain, el, style)) {
-        return true;
+      if (!isAncestor && style.pointerEvents === 'none') {
+        if (!isTransparentCoveringLabel(el, target, cx, cy)) {
+          if (hasOpaquePaintAtPoint(style, el, rect, cx, cy) && hasEffectiveVisibility(el)) {
+            if (paintsAboveInSharedContext(targetChain, el, style)) {
+              return true;
+            }
+          }
+        }
+        continue;
+      }
+
+      // Even when an element has pointer-events: auto (or is an ancestor such as body/form),
+      // its ::before / ::after pseudo-element can declare pointer-events: none and cover target.
+      const pseudoHits = getOpaquePseudosAtPoint(el, rect, cx, cy, true);
+      if (pseudoHits.length > 0 && hasEffectiveVisibility(el)) {
+        for (const hit of pseudoHits) {
+          if (pseudoPaintsAboveTarget(targetChain, el, style, hit.pseudo, hit.style, isAncestor)) {
+            return true;
+          }
+        }
       }
     }
     return false;
@@ -682,14 +826,17 @@ export function isElementVisible(el: HTMLElement): boolean {
   const rect = el.getBoundingClientRect();
   if (rect.width < 20 || rect.height < 14) return false;
 
-  // Element must actually intersect the viewport with a usable visible area (blocks off-screen fields)
-  let visLeft = Math.max(rect.left, 0);
-  let visTop = Math.max(rect.top, 0);
-  let visRight = Math.min(rect.right, window.innerWidth);
-  let visBottom = Math.min(rect.bottom, window.innerHeight);
-  if (visRight - visLeft < 20 || visBottom - visTop < 14) return false;
+  // Reject fields shifted completely off the negative edge of the document (e.g. left: -9999px),
+  // while still discovering legitimate below-the-fold fields so scrolling reveals badges & autofill.
+  if (rect.right + window.scrollX <= 0 || rect.bottom + window.scrollY <= 0) return false;
+
+  let visLeft = rect.left;
+  let visTop = rect.top;
+  let visRight = rect.right;
+  let visBottom = rect.bottom;
 
   let effectiveOpacity = 1;
+  let crossedFixed = false;
   let cur: HTMLElement | null = el;
 
   while (cur) {
@@ -731,7 +878,12 @@ export function isElementVisible(el: HTMLElement): boolean {
     const contentVis = style.getPropertyValue('content-visibility').trim().toLowerCase();
     if (contentVis === 'hidden') return false;
 
-    if (cur !== el && cur !== document.documentElement) {
+    if (
+      cur !== el &&
+      cur !== document.documentElement &&
+      cur !== document.body &&
+      !crossedFixed
+    ) {
       const clipsVal = (v: string): boolean =>
         v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
       const clipsOverflow =
@@ -761,6 +913,10 @@ export function isElementVisible(el: HTMLElement): boolean {
       }
     }
 
+    if (style.position === 'fixed') {
+      crossedFixed = true;
+    }
+
     const root: Node = cur.getRootNode();
     cur = cur.parentElement ?? (root instanceof ShadowRoot ? (root.host as HTMLElement) : null);
   }
@@ -769,8 +925,9 @@ export function isElementVisible(el: HTMLElement): boolean {
 }
 
 /**
- * Verifies the input is visible and not obscured by a clickjacking overlay at its center,
- * walking through any enclosing shadow hosts up to the document and checking pointer-events: none covers.
+ * Verifies the input is visible, within the active viewport, and not obscured by a clickjacking
+ * overlay at its center, walking through any enclosing shadow hosts up to the document and
+ * checking pointer-events: none covers.
  */
 export function isInputAccessibleAtPoint(
   input: HTMLInputElement,
@@ -779,6 +936,14 @@ export function isInputAccessibleAtPoint(
   if (!isElementVisible(input)) return false;
 
   const rect = input.getBoundingClientRect();
+  const visLeft = Math.max(rect.left, 0);
+  const visTop = Math.max(rect.top, 0);
+  const visRight = Math.min(rect.right, window.innerWidth);
+  const visBottom = Math.min(rect.bottom, window.innerHeight);
+  if (visRight - visLeft < 20 || visBottom - visTop < 14) {
+    return false;
+  }
+
   const cx = rect.left + rect.width / 2;
   const cy = rect.top + rect.height / 2;
 
@@ -788,19 +953,27 @@ export function isInputAccessibleAtPoint(
 
   if (typeof document.elementsFromPoint === 'function' || typeof document.elementFromPoint === 'function') {
     let target: HTMLElement = input;
+    const findTopNonIgnored = (stack: Element[]): Element | null =>
+      stack.find(
+        (el) =>
+          !(ignoreHost && (el === ignoreHost || ignoreHost.contains(el))) &&
+          !(target === input && isTransparentCoveringLabel(el, input, cx, cy)),
+      ) ?? null;
+
     while (true) {
       const root = target.getRootNode();
       const queryRoot: Document | ShadowRoot = root instanceof ShadowRoot ? root : document;
       let hit: Element | null = null;
+      let usedStack = false;
 
       if (typeof queryRoot.elementsFromPoint === 'function') {
-        const stack = queryRoot.elementsFromPoint(cx, cy);
-        hit = stack.find((el) => el !== ignoreHost) ?? null;
+        hit = findTopNonIgnored(queryRoot.elementsFromPoint(cx, cy));
+        usedStack = true;
       } else if (typeof queryRoot.elementFromPoint === 'function') {
         hit = queryRoot.elementFromPoint(cx, cy);
       } else if (typeof document.elementsFromPoint === 'function') {
-        const stack = document.elementsFromPoint(cx, cy);
-        hit = stack.find((el) => el !== ignoreHost) ?? null;
+        hit = findTopNonIgnored(document.elementsFromPoint(cx, cy));
+        usedStack = true;
       } else if (typeof document.elementFromPoint === 'function') {
         hit = document.elementFromPoint(cx, cy);
       }
@@ -808,7 +981,10 @@ export function isInputAccessibleAtPoint(
       const isAllowedHit =
         hit === target ||
         (hit !== null && target.contains(hit)) ||
-        (target === input && hit !== null && isTransparentCoveringLabel(hit, input, cx, cy));
+        (!usedStack &&
+          target === input &&
+          hit !== null &&
+          isTransparentCoveringLabel(hit, input, cx, cy));
 
       if (!isAllowedHit) {
         return false;

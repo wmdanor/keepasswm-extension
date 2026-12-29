@@ -698,5 +698,166 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       efpSpy.mockRestore();
     }
   });
+
+  it('discovers below-the-fold and fixed-modal inputs while enforcing viewport bounds at interaction time (Round-3 #1)', () => {
+    // Below-the-fold input must be discovered by scanDocumentForFields() yet blocked until scrolled into view
+    const belowFold = document.createElement('input');
+    belowFold.type = 'password';
+    document.body.appendChild(belowFold);
+    mockRect(belowFold, 220, 34, 2400, 100);
+    expect(isElementVisible(belowFold)).toBe(true);
+    expect(scanDocumentForFields(document)).toHaveLength(1);
+    expect(isInputAccessibleAtPoint(belowFold)).toBe(false);
+    belowFold.remove();
+
+    // Fixed modal inside body { overflow-x: hidden } with zero-height body must remain visible
+    document.body.style.overflowX = 'hidden';
+    const bodyRectSpy = vi.spyOn(document.body, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 1024, 0));
+    const modal = document.createElement('div');
+    modal.style.position = 'fixed';
+    const modalInput = document.createElement('input');
+    modalInput.type = 'password';
+    modal.appendChild(modalInput);
+    document.body.appendChild(modal);
+    mockRect(modalInput, 220, 34, 100, 100);
+    try {
+      expect(isElementVisible(modalInput)).toBe(true);
+    } finally {
+      bodyRectSpy.mockRestore();
+      document.body.style.overflowX = '';
+      modal.remove();
+    }
+  });
+
+  it('handles pseudo-element geometry, static z-index, sandwiched covers under transparent labels, and negative outline-offset (Round-3 #2-#5)', () => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.id = 'pw-r3';
+    // position: static with z-index: 9999 — CSS ignores z-index on static elements!
+    input.style.zIndex = '9999';
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      // 1. Fixed z-index: 1 cover MUST still be rejected even when static input sets z-index: 9999
+      const lowFixedCover = document.createElement('div');
+      lowFixedCover.style.position = 'fixed';
+      lowFixedCover.style.zIndex = '1';
+      lowFixedCover.style.pointerEvents = 'none';
+      lowFixedCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(lowFixedCover);
+      mockRect(lowFixedCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      lowFixedCover.remove();
+
+      // 2. Negative outline-offset drawing inward over input center MUST be rejected
+      const inwardOutline = document.createElement('div');
+      inwardOutline.style.position = 'fixed';
+      inwardOutline.style.pointerEvents = 'none';
+      inwardOutline.style.outlineStyle = 'solid';
+      inwardOutline.style.outlineWidth = '100px';
+      inwardOutline.style.outlineOffset = '-100px';
+      inwardOutline.style.outlineColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(inwardOutline);
+      mockRect(inwardOutline, 220, 100, 80, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      inwardOutline.remove();
+
+      // 3. Unrelated off-site decorative position:absolute ::after MUST NOT false-positive,
+      //    while a pointer-events:auto host (or ancestor) with fixed pointer-events:none ::after covering input MUST be rejected
+      const decor = document.createElement('div');
+      decor.style.position = 'relative';
+      decor.style.pointerEvents = 'none';
+      document.body.appendChild(decor);
+      mockRect(decor, 10, 10, 480, 480);
+
+      const autoHost = document.createElement('div');
+      document.body.appendChild(autoHost);
+      mockRect(autoHost, 0, 0, 0, 0);
+
+      let enableAutoCover = false;
+      const origGcs = window.getComputedStyle.bind(window);
+      const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+        if (el === decor && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 0, 0)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'absolute',
+            top: '0px',
+            left: '0px',
+            width: '10px',
+            height: '10px',
+            zIndex: 'auto',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        if (enableAutoCover && el === autoHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            position: 'fixed',
+            top: '0px',
+            left: '0px',
+            width: '1000px',
+            height: '1000px',
+            zIndex: 'auto',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        return origGcs(el, pseudo);
+      });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(true);
+        enableAutoCover = true;
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        gcsSpy.mockRestore();
+        decor.remove();
+        autoHost.remove();
+      }
+    } finally {
+      efpSpy.mockRestore();
+    }
+
+    // 4. Transparent <label> above an opaque pointer-events:auto cover above <input> MUST be rejected
+    const label = document.createElement('label');
+    label.htmlFor = 'pw-r3';
+    const cover = document.createElement('div');
+    document.body.appendChild(cover);
+    document.body.appendChild(label);
+    mockRect(label, 220, 34, 100, 100);
+    mockRect(cover, 220, 34, 100, 100);
+
+    const prevEfp = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+    Object.defineProperty(document, 'elementsFromPoint', {
+      configurable: true,
+      value: () => [label, cover, input],
+    });
+    try {
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+    } finally {
+      if (prevEfp) {
+        Object.defineProperty(document, 'elementsFromPoint', prevEfp);
+      } else {
+        delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+      }
+      label.remove();
+      cover.remove();
+    }
+  });
 });
+
 

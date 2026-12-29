@@ -48,18 +48,21 @@ let repositionScheduled = false;
 let entriesFetchedAt = 0;
 const ENTRIES_CACHE_MS = 10_000;
 
-let lastPopoverAnchor: { top: number; left: number } | null = null;
+let lastPopoverAnchor: { top: number; left: number; bottom: number } | null = null;
 
 function renderOverlay(): void {
   if (state.popoverOpen && state.activeField) {
     const rect = state.activeField.input.getBoundingClientRect();
-    if (
-      lastPopoverAnchor &&
-      (Math.abs(rect.top - lastPopoverAnchor.top) >= 4 || Math.abs(rect.left - lastPopoverAnchor.left) >= 4)
+    if (!lastPopoverAnchor) {
+      lastPopoverAnchor = { top: rect.top, left: rect.left, bottom: rect.bottom };
+    } else if (
+      Math.abs(rect.top - lastPopoverAnchor.top) >= 4 ||
+      Math.abs(rect.left - lastPopoverAnchor.left) >= 4 ||
+      Math.abs(rect.bottom - lastPopoverAnchor.bottom) >= 4
     ) {
       popoverChangedAt = Date.now();
+      lastPopoverAnchor = { top: rect.top, left: rect.left, bottom: rect.bottom };
     }
-    lastPopoverAnchor = { top: rect.top, left: rect.left };
   } else {
     lastPopoverAnchor = null;
   }

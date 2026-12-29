@@ -131,7 +131,7 @@ jobs:
                       if not ref.startswith(("./", "docker://")) and not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
                           errors.append(f"{path}:{lineno}: action not pinned to 40-char SHA: {ref}")
               has_pr = bool(
-                  re.search(r"(?m)^\s{2}(?:-\s*)?pull_request\s*(?::|$)", clean_text)
+                  re.search(r"(?m)^\s+(?:-\s*)?pull_request\s*(?::|$)", clean_text)
                   or re.search(r"(?m)^on:\s*(?:pull_request\b|\[[^\]]*\bpull_request\b)", clean_text)
               )
               if has_pr:
@@ -142,7 +142,7 @@ jobs:
                   ):
                       errors.append(f"{path}: pull_request workflow must not request any write permission")
               has_prt = bool(
-                  re.search(r"(?m)^\s{2}(?:-\s*)?pull_request_target\s*(?::|$)", clean_text)
+                  re.search(r"(?m)^\s+(?:-\s*)?pull_request_target\s*(?::|$)", clean_text)
                   or re.search(r"(?m)^on:\s*(?:pull_request_target\b|\[[^\]]*\bpull_request_target\b)", clean_text)
               )
               if has_prt:
@@ -160,9 +160,9 @@ jobs:
                               break
                           block.append(next_ln)
                       block_text = "\n".join(block)
-                      if not re.search(r"(?m)^\s*persist-credentials\s*:\s*false\b", block_text):
+                      if not re.search(r"(?m)^\s*persist-credentials\s*:\s*false(?:\s|$)", block_text):
                           errors.append(f"{path}:{idx + 1}: pull_request_target checkout step must set persist-credentials: false")
-                      if not re.search(r"(?m)^\s*ref\s*:\s*main\b", block_text):
+                      if not re.search(r"(?m)^\s*ref\s*:\s*main(?:\s|$)", block_text):
                           errors.append(f"{path}:{idx + 1}: pull_request_target checkout step must explicitly pin ref: main")
           if errors:
               print("\n".join(errors), file=sys.stderr)
