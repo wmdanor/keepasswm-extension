@@ -247,16 +247,23 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
     dialog.remove();
     expect(overlay.isPresentedToUser()).toBe(true);
 
-    Object.defineProperty(document, 'fullscreenElement', {
+    const prevFsDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'fullscreenElement');
+    let fakeFullscreen: Element | null = document.documentElement;
+    Object.defineProperty(Document.prototype, 'fullscreenElement', {
       configurable: true,
-      value: document.documentElement,
+      get: () => fakeFullscreen,
     });
-    expect(overlay.isPresentedToUser()).toBe(false);
-    Object.defineProperty(document, 'fullscreenElement', {
-      configurable: true,
-      value: null,
-    });
-    expect(overlay.isPresentedToUser()).toBe(true);
+    try {
+      expect(overlay.isPresentedToUser()).toBe(false);
+      fakeFullscreen = null;
+      expect(overlay.isPresentedToUser()).toBe(true);
+    } finally {
+      if (prevFsDesc) {
+        Object.defineProperty(Document.prototype, 'fullscreenElement', prevFsDesc);
+      } else {
+        delete (Document.prototype as unknown as Record<string, unknown>).fullscreenElement;
+      }
+    }
 
     host.remove();
   });
@@ -2760,6 +2767,187 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       }
       modal.remove();
       pageHeader.remove();
+    }
+  });
+
+  it('hardens pseudo clipping, shadow top-layer propagation, fullscreenElement clobbering, stacked label alpha, and scientific-notation shadow lengths', () => {
+    const input = document.createElement('input');
+    input.id = 'audit-fix-pw';
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100);
+
+    // 1. <object id="fullscreenElement"> must NOT spoof top-layer fullscreen detection
+    const fakeFs = document.createElement('object');
+    fakeFs.id = 'fullscreenElement';
+    document.body.appendChild(fakeFs);
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      value: fakeFs,
+    });
+    const prevFsProto = Object.getOwnPropertyDescriptor(Document.prototype, 'fullscreenElement');
+    if (!prevFsProto?.get) {
+      Object.defineProperty(Document.prototype, 'fullscreenElement', {
+        configurable: true,
+        get: () => null,
+      });
+    }
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      // Even if input is inside fakeFs, an external cover must still block (fakeFs is not top-layer)
+      fakeFs.appendChild(input);
+      const extCover = document.createElement('div');
+      extCover.style.position = 'fixed';
+      extCover.style.pointerEvents = 'none';
+      extCover.style.zIndex = '9999';
+      extCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(extCover);
+      mockRect(extCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      extCover.remove();
+      document.body.appendChild(input);
+
+      // 2. Scientific-notation computed box-shadow spread (e.g. 1e+07px) MUST still block
+      const sciShadow = document.createElement('div');
+      sciShadow.style.position = 'fixed';
+      sciShadow.style.pointerEvents = 'none';
+      sciShadow.style.zIndex = '9999';
+      sciShadow.style.boxShadow = 'rgb(255, 255, 255) 0px 0px 0px 1e+07px';
+      document.body.appendChild(sciShadow);
+      mockRect(sciShadow, 1, 1, 10, 10);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      sciShadow.remove();
+
+      // 3. display: contents ancestor with overflow:hidden and 0px size does NOT clip its painted child
+      const contentsWrap = document.createElement('div');
+      contentsWrap.style.display = 'contents';
+      contentsWrap.style.overflow = 'hidden';
+      contentsWrap.style.width = '0px';
+      contentsWrap.style.height = '0px';
+      const unclippedChild = document.createElement('div');
+      unclippedChild.style.position = 'fixed';
+      unclippedChild.style.pointerEvents = 'none';
+      unclippedChild.style.zIndex = '9999';
+      unclippedChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      contentsWrap.appendChild(unclippedChild);
+      document.body.appendChild(contentsWrap);
+      mockRect(contentsWrap, 0, 0, 500, 500);
+      mockRect(unclippedChild, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      contentsWrap.remove();
+
+      // 4. position:fixed host inside an overflow:hidden ancestor: its position:absolute ::after is NOT clipped
+      const clipAnc = document.createElement('div');
+      clipAnc.style.overflow = 'hidden';
+      const fixedHost = document.createElement('div');
+      fixedHost.style.position = 'fixed';
+      fixedHost.style.pointerEvents = 'none';
+      fixedHost.style.zIndex = '9999';
+      clipAnc.appendChild(fixedHost);
+      document.body.appendChild(clipAnc);
+      mockRect(clipAnc, 40, 40, 500, 500);
+      mockRect(fixedHost, 400, 200, 50, 50);
+
+      const origGcs = window.getComputedStyle.bind(window);
+      const pseudoSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === fixedHost && pseudo === '::after') {
+            return {
+              content: '""',
+              display: 'block',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'none',
+              position: 'absolute',
+              top: '0px',
+              left: '0px',
+              width: '400px',
+              height: '200px',
+              backgroundColor: 'rgb(255, 255, 255)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              outlineWidth: '0px',
+              filter: 'none',
+              transform: 'none',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return origGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        pseudoSpy.mockRestore();
+        clipAnc.remove();
+      }
+
+      // 5. Non-slotted cover inside a shadow root attached under a top-layer element inherits top-layer precedence
+      input.style.position = 'relative';
+      input.style.zIndex = '100';
+      const topLayerHost = document.createElement('div');
+      const shadow = topLayerHost.attachShadow({ mode: 'open' });
+      const shadowCover = document.createElement('div');
+      shadowCover.style.position = 'fixed';
+      shadowCover.style.pointerEvents = 'none';
+      shadowCover.style.zIndex = '-1';
+      shadowCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      shadow.appendChild(shadowCover);
+      document.body.insertBefore(topLayerHost, input);
+      mockRect(shadowCover, 400, 200, 50, 50);
+      const origHostMatches = topLayerHost.matches.bind(topLayerHost);
+      vi.spyOn(topLayerHost, 'matches').mockImplementation((sel: string) =>
+        sel === ':popover-open' ? true : origHostMatches(sel),
+      );
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        topLayerHost.remove();
+        input.style.position = '';
+        input.style.zIndex = '';
+      }
+
+      // 6. Stacking multiple <=0.05-alpha spans inside a covering <label for="..."> must fail cumulative transmittance
+      const label = document.createElement('label');
+      label.htmlFor = 'audit-fix-pw';
+      const spans: HTMLSpanElement[] = [];
+      for (let i = 0; i < 6; i++) {
+        const sp = document.createElement('span');
+        sp.style.position = 'fixed';
+        sp.style.backgroundColor = 'rgba(255, 255, 255, 0.04)';
+        label.appendChild(sp);
+        mockRect(sp, 220, 34, 100, 100);
+        spans.push(sp);
+      }
+      document.body.appendChild(label);
+      mockRect(label, 220, 34, 100, 100);
+
+      const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: () => [...spans, label, input],
+      });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        if (prevEfps) {
+          Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+        } else {
+          delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+        }
+        label.remove();
+      }
+    } finally {
+      efpSpy.mockRestore();
+      delete (document as unknown as Record<string, unknown>).fullscreenElement;
+      if (prevFsProto) {
+        Object.defineProperty(Document.prototype, 'fullscreenElement', prevFsProto);
+      } else {
+        delete (Document.prototype as unknown as Record<string, unknown>).fullscreenElement;
+      }
+      fakeFs.remove();
+      input.remove();
     }
   });
 });
