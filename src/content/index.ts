@@ -14,6 +14,7 @@ import {
   type OverlayState,
 } from './autofill-ui';
 import {
+  checkInputsAccessible,
   fillInputValue,
   isInputAccessibleAtPoint,
   isSideButton,
@@ -51,6 +52,143 @@ const ENTRIES_CACHE_MS = 10_000;
 
 let lastPopoverAnchor: { top: number; left: number; width: number } | null = null;
 
+/** How long the overlay and target fields must stay continuously visible before an action counts. */
+const MIN_REACTION_MS = 350;
+const PRESENTATION_SAMPLE_MS = 50;
+const MAX_SAMPLE_GAP_MS = 300;
+
+let popoverChangedAt = 0;
+let saveCardShownAt = 0;
+let lastOverlaySampleAt = 0;
+let lastOverlayPresented = false;
+let lastInputSampleAt = 0;
+let lastInputScanDurationMs = 0;
+let lastPointerDownSampleAt = 0;
+let inputVisibleSince = new WeakMap<HTMLInputElement, number>();
+let lastAccessibleInputs = new Set<HTMLInputElement>();
+let lastSampledEvent: Event | null = null;
+let monitorTimer: ReturnType<typeof setTimeout> | null = null;
+
+function collectGroupInputs(
+  group: DetectedCredentialGroup | null,
+  extraInput?: HTMLInputElement | null,
+): HTMLInputElement[] {
+  const result: HTMLInputElement[] = [];
+  const push = (el: HTMLInputElement | null | undefined) => {
+    if (el && !result.includes(el)) result.push(el);
+  };
+  push(extraInput);
+  if (group) {
+    push(group.usernameField);
+    push(group.passwordField);
+    push(group.confirmPasswordField);
+    push(group.totpField);
+  }
+  return result;
+}
+
+function stopPresentationMonitor(): void {
+  if (monitorTimer !== null) {
+    clearTimeout(monitorTimer);
+    monitorTimer = null;
+  }
+  lastOverlaySampleAt = 0;
+  lastOverlayPresented = false;
+  lastInputSampleAt = 0;
+  lastInputScanDurationMs = 0;
+  lastPointerDownSampleAt = 0;
+  lastAccessibleInputs = new Set();
+  lastSampledEvent = null;
+  inputVisibleSince = new WeakMap();
+}
+
+function recordInputAccessibilitySample(
+  inputs: ReadonlyArray<HTMLInputElement>,
+  accessible: Set<HTMLInputElement>,
+  completedAt: number,
+  activeInput: HTMLInputElement | null,
+): void {
+  lastOverlaySampleAt = completedAt;
+  lastInputSampleAt = completedAt;
+  lastAccessibleInputs = accessible;
+  for (const inp of inputs) {
+    if (accessible.has(inp)) {
+      if (!inputVisibleSince.has(inp)) {
+        inputVisibleSince.set(inp, completedAt);
+      }
+    } else {
+      inputVisibleSince.delete(inp);
+      if (inp === activeInput) {
+        popoverChangedAt = completedAt;
+      }
+    }
+  }
+}
+
+function sampleOverlayPresentation(
+  now = Date.now(),
+  checkInputs = true,
+  event: Event | null = null,
+): boolean {
+  if (!state.popoverOpen && !state.pendingSave) {
+    return false;
+  }
+  if (lastOverlaySampleAt > 0 && now - lastOverlaySampleAt > MAX_SAMPLE_GAP_MS) {
+    popoverChangedAt = now;
+    saveCardShownAt = now;
+    inputVisibleSince = new WeakMap();
+  }
+
+  const presented = overlay.isPresentedToUser();
+  lastOverlaySampleAt = Date.now();
+  lastOverlayPresented = presented;
+  lastSampledEvent = event;
+
+  if (!presented) {
+    popoverChangedAt = lastOverlaySampleAt;
+    saveCardShownAt = lastOverlaySampleAt;
+    lastAccessibleInputs = new Set();
+    inputVisibleSince = new WeakMap();
+    return false;
+  }
+
+  if (checkInputs && state.popoverOpen && state.activeField) {
+    if (lastInputSampleAt > 0 && now - lastInputSampleAt > MAX_SAMPLE_GAP_MS) {
+      inputVisibleSince = new WeakMap();
+    }
+    const inputs = collectGroupInputs(state.activeField.group, state.activeField.input);
+    const t0 = performance.now();
+    const accessible = checkInputsAccessible(inputs, overlay.getHostElement());
+    lastInputScanDurationMs = performance.now() - t0;
+    recordInputAccessibilitySample(inputs, accessible, Date.now(), state.activeField.input);
+  }
+  return true;
+}
+
+function ensurePresentationMonitor(): void {
+  if (!state.popoverOpen && !state.pendingSave) {
+    stopPresentationMonitor();
+    return;
+  }
+  if (monitorTimer !== null) return;
+  const tick = () => {
+    monitorTimer = null;
+    if (!state.popoverOpen && !state.pendingSave) return;
+    const now = Date.now();
+    const inputPaceMs = Math.max(
+      PRESENTATION_SAMPLE_MS,
+      Math.min(150, Math.ceil(lastInputScanDurationMs * 2)),
+    );
+    const shouldCheckInputs =
+      state.popoverOpen && (lastInputSampleAt === 0 || now - lastInputSampleAt >= inputPaceMs);
+    sampleOverlayPresentation(now, shouldCheckInputs);
+    if (state.popoverOpen || state.pendingSave) {
+      monitorTimer = setTimeout(tick, PRESENTATION_SAMPLE_MS);
+    }
+  };
+  monitorTimer = setTimeout(tick, PRESENTATION_SAMPLE_MS);
+}
+
 function renderOverlay(): void {
   if (state.popoverOpen && state.activeField) {
     const pos = computePopoverRect(state.activeField.input);
@@ -62,6 +200,7 @@ function renderOverlay(): void {
       Math.abs(pos.width - lastPopoverAnchor.width) >= 4
     ) {
       popoverChangedAt = Date.now();
+      inputVisibleSince = new WeakMap();
       lastPopoverAnchor = pos;
     }
   } else {
@@ -70,12 +209,10 @@ function renderOverlay(): void {
   overlay.renderState(state, callbacks);
 }
 
-/** How long the overlay must be on screen before a click or key press counts as a decision. */
-const MIN_REACTION_MS = 350;
-let popoverChangedAt = 0;
-let saveCardShownAt = 0;
-
-function setState(patch: Partial<OverlayState>): void {
+function setState(
+  patch: Partial<OverlayState>,
+  precheckedInputs?: { inputs: HTMLInputElement[]; accessible: Set<HTMLInputElement>; durationMs: number },
+): void {
   const previous = state;
   state = { ...state, ...patch };
   if (state.status?.phase !== 'ready' && state.entries.length > 0) {
@@ -83,6 +220,7 @@ function setState(patch: Partial<OverlayState>): void {
     state.entries = [];
   }
 
+  const now = Date.now();
   const opened = state.popoverOpen && !previous.popoverOpen;
   const hasNewEntries =
     state.popoverOpen &&
@@ -91,24 +229,73 @@ function setState(patch: Partial<OverlayState>): void {
     state.popoverOpen && state.status?.phase !== previous.status?.phase;
   const generatorToggled =
     state.popoverOpen && state.showGeneratorInPopover !== previous.showGeneratorInPopover;
-  if (
-    opened ||
-    hasNewEntries ||
-    statusPhaseChanged ||
-    generatorToggled ||
-    state.activeField?.input !== previous.activeField?.input
-  ) {
-    popoverChangedAt = Date.now();
+  const activeFieldChanged = state.activeField?.input !== previous.activeField?.input;
+  if (opened || hasNewEntries || statusPhaseChanged || generatorToggled || activeFieldChanged) {
+    popoverChangedAt = now;
+    if (opened || activeFieldChanged) {
+      inputVisibleSince = new WeakMap();
+    }
   }
   const newSaveCard = state.pendingSave !== null && state.pendingSave.id !== previous.pendingSave?.id;
-  if (newSaveCard) saveCardShownAt = Date.now();
+  if (newSaveCard) saveCardShownAt = now;
 
   renderOverlay();
   if (opened || newSaveCard) overlay.raise(true);
+
+  if (state.popoverOpen || state.pendingSave) {
+    if (opened || newSaveCard || activeFieldChanged || lastOverlaySampleAt === 0) {
+      if (precheckedInputs && state.popoverOpen && state.activeField) {
+        if (sampleOverlayPresentation(now, false)) {
+          lastInputScanDurationMs = precheckedInputs.durationMs;
+          recordInputAccessibilitySample(
+            precheckedInputs.inputs,
+            precheckedInputs.accessible,
+            Date.now(),
+            state.activeField.input,
+          );
+        }
+      } else {
+        sampleOverlayPresentation(now, true);
+      }
+    }
+    ensurePresentationMonitor();
+  } else {
+    stopPresentationMonitor();
+  }
 }
 
-function isDeliberate(shownAt: number): boolean {
-  return Date.now() - shownAt >= MIN_REACTION_MS && overlay.isPresentedToUser();
+function isDeliberate(surface: 'popover' | 'save', now = Date.now()): boolean {
+  if (!sampleOverlayPresentation(now, surface === 'popover')) return false;
+  const shownAt = surface === 'popover' ? popoverChangedAt : saveCardShownAt;
+  return lastOverlayPresented && now - shownAt >= MIN_REACTION_MS;
+}
+
+function evaluateDeliberateFill(
+  group: DetectedCredentialGroup | null,
+  fieldInput: HTMLInputElement,
+  now = Date.now(),
+  reuseSameEvent: Event | null = null,
+): Set<HTMLInputElement> | null {
+  const alreadySampled = reuseSameEvent !== null && lastSampledEvent === reuseSameEvent;
+  if (alreadySampled) {
+    if (!lastOverlayPresented || now - popoverChangedAt < MIN_REACTION_MS) return null;
+  } else {
+    if (!sampleOverlayPresentation(now, true)) return null;
+    if (!lastOverlayPresented || now - popoverChangedAt < MIN_REACTION_MS) return null;
+  }
+  const inputs = collectGroupInputs(group, fieldInput);
+  const accessible =
+    state.activeField?.input === fieldInput && lastAccessibleInputs.size > 0
+      ? lastAccessibleInputs
+      : checkInputsAccessible(inputs, overlay.getHostElement());
+  const verified = new Set<HTMLInputElement>();
+  for (const inp of inputs) {
+    const since = inputVisibleSince.get(inp);
+    if (accessible.has(inp) && since !== undefined && now - since >= MIN_REACTION_MS) {
+      verified.add(inp);
+    }
+  }
+  return verified.has(fieldInput) ? verified : null;
 }
 
 /** The login last filled into this page, so that submitting it does not offer to save it again. */
@@ -117,6 +304,7 @@ let filledLogin: Pick<LoginEntry, 'login' | 'password'> | null = null;
 function clearSecrets(): void {
   entriesFetchedAt = 0;
   filledLogin = null;
+  stopPresentationMonitor();
   setState({ entries: [], pendingSave: null, popoverOpen: false });
 }
 
@@ -203,14 +391,26 @@ function fillField(input: HTMLInputElement, value: string): void {
   fillInputValue(input, value);
 }
 
-function fillVisible(input: HTMLInputElement | null, value: string | undefined | null): boolean {
-  if (!input || !value || !isInputAccessibleAtPoint(input, overlay.getHostElement())) return false;
+function fillVisible(
+  input: HTMLInputElement | null,
+  value: string | undefined | null,
+  preverified?: Set<HTMLInputElement>,
+): boolean {
+  if (!input || !value) return false;
+  const ok = preverified
+    ? preverified.has(input)
+    : isInputAccessibleAtPoint(input, overlay.getHostElement());
+  if (!ok) return false;
   fillField(input, value);
   return true;
 }
 
-function fillPassword(input: HTMLInputElement | null, entry: LoginEntry): boolean {
-  if (!fillVisible(input, entry.password)) return false;
+function fillPassword(
+  input: HTMLInputElement | null,
+  entry: LoginEntry,
+  preverified?: Set<HTMLInputElement>,
+): boolean {
+  if (!fillVisible(input, entry.password, preverified)) return false;
   filledLogin = { login: entry.login, password: entry.password };
   return true;
 }
@@ -227,30 +427,40 @@ async function fillEntry(
   entry: LoginEntry,
   targetField: DetectedField | null,
   mode: 'credentials' | 'username' | 'password' | 'totp' = 'credentials',
+  preverified?: Set<HTMLInputElement>,
 ): Promise<boolean> {
   const group: DetectedCredentialGroup | null =
     targetField?.group ?? state.fields[0]?.group ?? null;
 
   if (!group) return false;
 
+  const allowed =
+    preverified ??
+    checkInputsAccessible(
+      collectGroupInputs(group, targetField?.input ?? null),
+      overlay.getHostElement(),
+    );
+
   const fillTotp = async (input: HTMLInputElement | null): Promise<boolean> => {
-    if (!input || !isInputAccessibleAtPoint(input, overlay.getHostElement())) return false;
-    const code =
-      entry.totp ||
-      (entry.uuid
-        ? await sendBg<string | null>({ type: 'GET_TOTP', uuid: entry.uuid }).catch(() => null)
-        : null);
+    if (!input || !allowed.has(input)) return false;
+    if (entry.totp) {
+      return fillVisible(input, entry.totp, allowed);
+    }
+    const code = entry.uuid
+      ? await sendBg<string | null>({ type: 'GET_TOTP', uuid: entry.uuid }).catch(() => null)
+      : null;
+    // Re-verify live accessibility after async IPC round-trip
     return fillVisible(input, code);
   };
 
   if (mode === 'totp' || targetField?.kind === 'totp') {
     return fillTotp(targetField?.kind === 'totp' ? targetField.input : group.totpField);
   }
-  if (mode === 'username') return fillVisible(group.usernameField, entry.login);
-  if (mode === 'password') return fillPassword(group.passwordField, entry);
+  if (mode === 'username') return fillVisible(group.usernameField, entry.login, allowed);
+  if (mode === 'password') return fillPassword(group.passwordField, entry, allowed);
 
-  const filledUsername = fillVisible(group.usernameField, entry.login);
-  const filledPassword = fillPassword(group.passwordField, entry);
+  const filledUsername = fillVisible(group.usernameField, entry.login, allowed);
+  const filledPassword = fillPassword(group.passwordField, entry, allowed);
   const filledTotp = await fillTotp(group.totpField);
   return filledUsername || filledPassword || filledTotp;
 }
@@ -290,45 +500,48 @@ const callbacks: OverlayCallbacks = {
       setState({ popoverOpen: false });
       return;
     }
-    if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) {
+    const inputs = collectGroupInputs(field.group, field.input);
+    const t0 = performance.now();
+    const accessible = checkInputsAccessible(inputs, overlay.getHostElement());
+    const durationMs = performance.now() - t0;
+    if (!accessible.has(field.input)) {
       return;
     }
     field.input.focus({ preventScroll: true });
-    setState({
-      activeField: field,
-      popoverOpen: true,
-      showGeneratorInPopover: field.kind === 'new-password',
-      activeIndex: 0,
-    });
+    setState(
+      {
+        activeField: field,
+        popoverOpen: true,
+        showGeneratorInPopover: field.kind === 'new-password',
+        activeIndex: 0,
+      },
+      { inputs, accessible, durationMs },
+    );
     void fetchEntriesAsync(true);
   },
 
   onSelectEntry: (entry, field) => {
-    if (!isDeliberate(popoverChangedAt)) return;
+    const verified = evaluateDeliberateFill(field.group, field.input);
+    if (!verified) return;
     setState({ popoverOpen: false });
-    if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) {
-      return;
-    }
-    void fillEntry(entry, field, 'credentials');
+    void fillEntry(entry, field, 'credentials', verified);
   },
 
   onUseGeneratedPassword: (password, field) => {
-    if (!isDeliberate(popoverChangedAt)) return;
+    const verified = evaluateDeliberateFill(field.group, field.input);
+    if (!verified) return;
     setState({ popoverOpen: false });
-    if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) {
-      return;
-    }
     const group = field.group;
-    if (group.passwordField && isInputAccessibleAtPoint(group.passwordField, overlay.getHostElement())) {
+    if (group.passwordField && verified.has(group.passwordField)) {
       fillField(group.passwordField, password);
     }
-    if (group.confirmPasswordField && isInputAccessibleAtPoint(group.confirmPasswordField, overlay.getHostElement())) {
+    if (group.confirmPasswordField && verified.has(group.confirmPasswordField)) {
       fillField(group.confirmPasswordField, password);
     }
   },
 
   onUnlockClick: () => {
-    if (!isDeliberate(popoverChangedAt)) return;
+    if (!isDeliberate('popover')) return;
     setState({ loadingEntries: true });
     void sendBg<ConnectionStatus>({ type: 'WAKE', triggerUnlock: true })
       .then((status) => {
@@ -343,7 +556,7 @@ const callbacks: OverlayCallbacks = {
   },
 
   onReconnectClick: () => {
-    if (!isDeliberate(popoverChangedAt)) return;
+    if (!isDeliberate('popover')) return;
     setState({ loadingEntries: true });
     void sendBg<ConnectionStatus>({ type: 'WAKE', triggerUnlock: false })
       .then((status) => {
@@ -358,7 +571,7 @@ const callbacks: OverlayCallbacks = {
   },
 
   onAssociateClick: () => {
-    if (!isDeliberate(popoverChangedAt)) return;
+    if (!isDeliberate('popover')) return;
     setState({ loadingEntries: true });
     void sendBg<ConnectionStatus>({ type: 'ASSOCIATE' })
       .then((status) => {
@@ -378,11 +591,13 @@ const callbacks: OverlayCallbacks = {
 
   onSavePending: (login, password) => {
     const pending = state.pendingSave;
-    if (!pending || Date.now() - saveCardShownAt < MIN_REACTION_MS) return;
-    if (!overlay.isPresentedToUser()) {
+    if (!pending) return;
+    const now = Date.now();
+    if (!sampleOverlayPresentation(now, false)) {
       setState({ saveError: 'This page may be covering this prompt. Close its pop-ups and try again.' });
       return;
     }
+    if (now - saveCardShownAt < MIN_REACTION_MS) return;
     setState({ savingPending: true, saveError: null });
     void sendBg({
       type: 'SAVE_PENDING',
@@ -419,6 +634,24 @@ function recordTrustedGesture(event: Event): void {
   }
 }
 
+function onWindowPreActionSample(event: Event): void {
+  if (!event.isTrusted) return;
+  if (state.popoverOpen || state.pendingSave) {
+    const now = Date.now();
+    const skipDupMousedownScan =
+      event.type === 'mousedown' && now - lastPointerDownSampleAt < 16;
+    sampleOverlayPresentation(now, state.popoverOpen && !skipDupMousedownScan, event);
+    if (event.type === 'pointerdown') {
+      lastPointerDownSampleAt = Date.now();
+    }
+  }
+}
+
+// Registered on window at document_start capture phase so presentation is sampled ahead of page listeners
+window.addEventListener('pointerdown', onWindowPreActionSample, true);
+window.addEventListener('mousedown', onWindowPreActionSample, true);
+window.addEventListener('keydown', onWindowPreActionSample, true);
+
 document.addEventListener('pointerdown', recordTrustedGesture, true);
 document.addEventListener('mousedown', recordTrustedGesture, true);
 document.addEventListener('keydown', recordTrustedGesture, true);
@@ -438,13 +671,20 @@ function findFieldForTarget(target: EventTarget | null): DetectedField | null {
 }
 
 function openPopoverFor(field: DetectedField): void {
-  if (!isInputAccessibleAtPoint(field.input, overlay.getHostElement())) return;
-  setState({
-    activeField: field,
-    popoverOpen: true,
-    showGeneratorInPopover: field.kind === 'new-password',
-    activeIndex: 0,
-  });
+  const inputs = collectGroupInputs(field.group, field.input);
+  const t0 = performance.now();
+  const accessible = checkInputsAccessible(inputs, overlay.getHostElement());
+  const durationMs = performance.now() - t0;
+  if (!accessible.has(field.input)) return;
+  setState(
+    {
+      activeField: field,
+      popoverOpen: true,
+      showGeneratorInPopover: field.kind === 'new-password',
+      activeIndex: 0,
+    },
+    { inputs, accessible, durationMs },
+  );
   void fetchEntriesAsync(false);
 }
 
@@ -525,13 +765,19 @@ document.addEventListener(
         });
       } else if (event.key === 'Enter') {
         const chosen = state.entries[state.activeIndex];
-        if (event.composedPath()[0] !== state.activeField?.input) return;
-        if (!isDeliberate(popoverChangedAt)) return;
-        if (chosen && state.activeField && isInputAccessibleAtPoint(state.activeField.input, overlay.getHostElement())) {
-          event.preventDefault();
-          setState({ popoverOpen: false });
-          void fillEntry(chosen, state.activeField, 'credentials');
+        if (!chosen || !state.activeField || event.composedPath()[0] !== state.activeField.input) {
+          return;
         }
+        const verified = evaluateDeliberateFill(
+          state.activeField.group,
+          state.activeField.input,
+          Date.now(),
+          event,
+        );
+        if (!verified) return;
+        event.preventDefault();
+        setState({ popoverOpen: false });
+        void fillEntry(chosen, state.activeField, 'credentials', verified);
       }
     }
   },

@@ -115,80 +115,134 @@ jobs:
 
       - name: Verify workflow action pinning and PR least privilege
         run: |
-          python3 - <<'PY'
-          import glob, re, sys
+          PY=python3
+          "$PY" -c "import yaml" 2>/dev/null || PY=/usr/bin/python3
+          "$PY" - <<'PY'
+          import glob, re, sys, yaml
+
           errors = []
           paths = sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml")))
+
+          def check_uses(path, where, ref):
+              if not isinstance(ref, str) or not ref.strip():
+                  errors.append(f"{path} ({where}): invalid uses reference: {ref!r}")
+                  return
+              ref = ref.strip()
+              if ref.startswith("./"):
+                  return
+              if ref.startswith("docker://"):
+                  if not re.search(r"@sha256:[0-9a-f]{64}$", ref):
+                      errors.append(f"{path} ({where}): docker action not pinned to sha256 digest: {ref}")
+              elif not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
+                  errors.append(f"{path} ({where}): action not pinned to 40-char SHA: {ref}")
+
+          def check_read_only_perms(path, where, perms):
+              if isinstance(perms, str):
+                  if perms != "read-all":
+                      errors.append(f"{path} ({where}): pull_request workflow must not request {perms!r}")
+                  return
+              if isinstance(perms, dict):
+                  for scope, level in perms.items():
+                      if level not in ("read", "none"):
+                          errors.append(f"{path} ({where}): pull_request workflow must not request {scope}: {level}")
+                  return
+              errors.append(f"{path} ({where}): invalid permissions value: {perms!r}")
+
+          DANGEROUS_PRT_RUN_RE = re.compile(
+              r"\b(?:git\s+(?:fetch|checkout|pull|merge|cherry-pick|clone)\b|gh\s+pr\s+checkout\b)"
+              r"|github\.event\.pull_request\.head\b",
+              re.IGNORECASE,
+          )
+
+          def check_prt_mapping(path, where, mapping):
+              if not isinstance(mapping, dict):
+                  return
+              for k, v in mapping.items():
+                  if isinstance(v, str) and "github.event.pull_request.head" in v:
+                      errors.append(
+                          f"{path} ({where}.{k}): pull_request_target must not reference pull_request.head"
+                      )
+
           for path in paths:
-              raw_lines = open(path, encoding="utf-8").read().splitlines()
-              # Strip YAML comments for structural checks while keeping line numbers for uses:
-              clean_lines = [re.sub(r"(?<!\S)#.*$", "", ln) for ln in raw_lines]
-              clean_text = "\n".join(clean_lines)
-              for lineno, line in enumerate(raw_lines, 1):
-                  m = re.match(r"^\s*-?\s*uses:\s*([^\s#]+)", line)
-                  if m:
-                      ref = m.group(1)
-                      if ref.startswith("./"):
-                          continue
-                      if ref.startswith("docker://"):
-                          if not re.search(r"@sha256:[0-9a-f]{64}$", ref):
-                              errors.append(f"{path}:{lineno}: docker action not pinned to sha256 digest: {ref}")
-                      elif not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
-                          errors.append(f"{path}:{lineno}: action not pinned to 40-char SHA: {ref}")
-              has_pr = bool(
-                  re.search(r"(?m)^\s+(?:-\s*)?pull_request\s*(?::|$)", clean_text)
-                  or re.search(r"(?m)^on:\s*(?:pull_request\b|\[[^\]]*\bpull_request\b)", clean_text)
-              )
-              if has_pr:
-                  if not re.search(r"(?m)^\s*permissions\s*:", clean_text):
-                      errors.append(f"{path}: pull_request workflow must declare explicit permissions")
-                  if (
-                      re.search(r"(?m)^\s*permissions\s*:\s*write-all\b", clean_text)
-                      or re.search(r"(?m)^\s*[a-z-]+\s*:\s*write\b", clean_text)
-                      or re.search(r"(?m)^\s*permissions\s*:\s*\{[^}]*\b[a-z-]+\s*:\s*write\b", clean_text)
-                  ):
-                      errors.append(f"{path}: pull_request workflow must not request any write permission")
-              has_prt = bool(
-                  re.search(r"(?m)^\s+(?:-\s*)?pull_request_target\s*(?::|$)", clean_text)
-                  or re.search(r"(?m)^on:\s*(?:pull_request_target\b|\[[^\]]*\bpull_request_target\b)", clean_text)
-              )
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      doc = yaml.safe_load(fh)
+              except Exception as exc:
+                  errors.append(f"{path}: failed to parse YAML: {exc}")
+                  continue
+              if not isinstance(doc, dict):
+                  errors.append(f"{path}: workflow root must be a YAML mapping")
+                  continue
+
+              # PyYAML parses unquoted YAML 1.1 `on:` as boolean True
+              raw_on = doc.get("on") if "on" in doc else doc.get(True)
+              if isinstance(raw_on, str):
+                  triggers = {raw_on}
+              elif isinstance(raw_on, list):
+                  triggers = {str(item) for item in raw_on}
+              elif isinstance(raw_on, dict):
+                  triggers = {str(k) for k in raw_on.keys()}
+              else:
+                  errors.append(f"{path}: missing or invalid 'on' trigger declaration")
+                  triggers = set()
+
+              jobs = doc.get("jobs")
+              if not isinstance(jobs, dict):
+                  errors.append(f"{path}: missing or invalid 'jobs' mapping")
+                  jobs = {}
+
+              if "pull_request" in triggers:
+                  if "permissions" not in doc or doc["permissions"] is None:
+                      errors.append(f"{path}: pull_request workflow must declare explicit top-level permissions")
+                  else:
+                      check_read_only_perms(path, "top-level permissions", doc["permissions"])
+                  for job_id, job in jobs.items():
+                      if isinstance(job, dict) and "permissions" in job and job["permissions"] is not None:
+                          check_read_only_perms(path, f"job.{job_id}.permissions", job["permissions"])
+
+              has_prt = "pull_request_target" in triggers
               if has_prt:
-                  # Inspect each full YAML step block containing actions/checkout@
-                  for idx, ln in enumerate(clean_lines):
-                      m = re.match(r"^(\s*)(?:-\s*)?uses:\s*actions/checkout@", ln)
-                      if not m:
+                  check_prt_mapping(path, "env", doc.get("env"))
+
+              for job_id, job in jobs.items():
+                  if not isinstance(job, dict):
+                      continue
+                  if "uses" in job:
+                      check_uses(path, f"job.{job_id}", job["uses"])
+                  if has_prt:
+                      check_prt_mapping(path, f"job.{job_id}.env", job.get("env"))
+                      check_prt_mapping(path, f"job.{job_id}.with", job.get("with"))
+                  steps = job.get("steps") or []
+                  if not isinstance(steps, list):
+                      continue
+                  for idx, step in enumerate(steps, 1):
+                      if not isinstance(step, dict):
                           continue
-                      step_indent = len(m.group(1))
-                      start = idx
-                      if not re.match(r"^\s*-\s+", ln):
-                          # Walk backward to the enclosing "- " step list marker
-                          for prev_idx in range(idx - 1, -1, -1):
-                              prev_ln = clean_lines[prev_idx]
-                              if not prev_ln.strip():
-                                  continue
-                              prev_indent = len(prev_ln) - len(prev_ln.lstrip())
-                              if prev_indent < step_indent and re.match(r"^\s*-\s+", prev_ln):
-                                  start = prev_idx
-                                  step_indent = prev_indent
-                                  break
-                              if prev_indent < step_indent:
-                                  break
-                      block = clean_lines[start : idx + 1]
-                      for next_ln in clean_lines[idx + 1 :]:
-                          if next_ln.strip() and len(next_ln) - len(next_ln.lstrip()) <= step_indent and re.match(r"^\s*-\s+", next_ln):
-                              break
-                          if next_ln.strip() and len(next_ln) - len(next_ln.lstrip()) < step_indent:
-                              break
-                          block.append(next_ln)
-                      block_text = "\n".join(block)
-                      if not re.search(r"(?m)^\s*persist-credentials\s*:\s*false(?:\s|$)", block_text):
-                          errors.append(f"{path}:{idx + 1}: pull_request_target checkout step must set persist-credentials: false")
-                      if not re.search(r"(?m)^\s*ref\s*:\s*main(?:\s|$)", block_text):
-                          errors.append(f"{path}:{idx + 1}: pull_request_target checkout step must explicitly pin ref: main")
+                      where = f"job.{job_id}.steps[{idx}]"
+                      uses = step.get("uses")
+                      if uses is not None:
+                          check_uses(path, where, uses)
+                      if has_prt:
+                          if isinstance(uses, str) and uses.strip().lower().startswith("actions/checkout@"):
+                              with_cfg = step.get("with")
+                              if not isinstance(with_cfg, dict):
+                                  with_cfg = {}
+                              if with_cfg.get("persist-credentials") is not False:
+                                  errors.append(f"{path} ({where}): pull_request_target checkout must set persist-credentials: false")
+                              if with_cfg.get("ref") != "main":
+                                  errors.append(f"{path} ({where}): pull_request_target checkout must pin ref: main")
+                              if "repository" in with_cfg:
+                                  errors.append(f"{path} ({where}): pull_request_target checkout must not override repository")
+                          run_script = step.get("run")
+                          if isinstance(run_script, str) and DANGEROUS_PRT_RUN_RE.search(run_script):
+                              errors.append(f"{path} ({where}): pull_request_target run step must not fetch/checkout PR head code")
+                          check_prt_mapping(path, f"{where}.with", step.get("with"))
+                          check_prt_mapping(path, f"{where}.env", step.get("env"))
+
           if errors:
               print("\n".join(errors), file=sys.stderr)
               sys.exit(1)
-          print("OK: all workflows SHA-pinned with least-privilege PR permissions.")
+          print("OK: all workflows YAML-verified, SHA-pinned, and least-privilege.")
           PY
 
       - name: Package extension

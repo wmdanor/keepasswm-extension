@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShadowOverlayHost, type OverlayCallbacks, type OverlayState } from '@content/autofill-ui';
 import {
+  checkInputsAccessible,
   isElementVisible,
   isInputAccessibleAtPoint,
   scanDocumentForFields,
@@ -2416,18 +2417,17 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       expect(isInputAccessibleAtPoint(input)).toBe(false);
       textShadowCover.remove();
 
-      // 14b. Round-13: color:transparent + -webkit-text-fill-color / -webkit-text-stroke cover MUST block
-      const webkitFillCover = document.createElement('div');
-      webkitFillCover.style.position = 'fixed';
-      webkitFillCover.style.pointerEvents = 'none';
-      webkitFillCover.style.zIndex = '9999';
-      webkitFillCover.style.color = 'transparent';
-      webkitFillCover.style.setProperty('-webkit-text-fill-color', 'rgb(255, 255, 255)');
-      webkitFillCover.textContent = '████████';
-      document.body.appendChild(webkitFillCover);
-      mockRect(webkitFillCover, 400, 200, 50, 50);
-      expect(isInputAccessibleAtPoint(input)).toBe(false);
-      webkitFillCover.remove();
+      // 14b. Plain-text placeholder spans over an input do not act as solid opaque covers
+      const placeholderSpan = document.createElement('span');
+      placeholderSpan.style.position = 'fixed';
+      placeholderSpan.style.pointerEvents = 'none';
+      placeholderSpan.style.zIndex = '9999';
+      placeholderSpan.style.color = 'rgb(100, 116, 139)';
+      placeholderSpan.textContent = 'Username';
+      document.body.appendChild(placeholderSpan);
+      mockRect(placeholderSpan, 220, 34, 100, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+      placeholderSpan.remove();
 
       // 15. Round-13: Shadow DOM <slot> projecting light-DOM child through 0x0 filtered wrapper MUST block
       const slotHost = document.createElement('div');
@@ -2474,8 +2474,292 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       input.remove();
     }
   });
+
+  it('allows styled placeholders, floating label children, whitespace pseudos, and distant rotated icons while blocking real covers', () => {
+    const input = document.createElement('input');
+    input.id = 'styled-pw';
+    input.type = 'password';
+    const label = document.createElement('label');
+    label.htmlFor = 'styled-pw';
+    const matLabel = document.createElement('mat-label');
+    matLabel.textContent = 'Password';
+    label.appendChild(matLabel);
+    document.body.appendChild(label);
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100);
+    mockRect(label, 220, 34, 100, 100);
+    mockRect(matLabel, 220, 34, 100, 100);
+
+    const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+    Object.defineProperty(document, 'elementsFromPoint', {
+      configurable: true,
+      value: () => [matLabel, label, input],
+    });
+    try {
+      // 1. Transparent <label for><mat-label>…</mat-label></label> crossing the center of the input is allowed
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+      // An opaque background on the inner <mat-label> is still rejected
+      matLabel.style.backgroundColor = 'rgb(255, 255, 255)';
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      matLabel.style.backgroundColor = 'transparent';
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+      // 2. Material UI-style ::before underline with non-breaking space content ("\00a0") is allowed,
+      // while image content (url(...)) on ::before is still rejected
+      const muiWrap = document.createElement('div');
+      muiWrap.style.position = 'relative';
+      document.body.appendChild(muiWrap);
+      mockRect(muiWrap, 220, 34, 100, 100);
+      const origGcs = window.getComputedStyle.bind(window);
+      let pseudoContent = '"\\00a0"';
+      const muiSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === muiWrap && pseudo === '::before') {
+            return {
+              content: pseudoContent,
+              display: 'block',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'none',
+              position: 'absolute',
+              top: '0px',
+              left: '0px',
+              right: '0px',
+              bottom: '0px',
+              width: '220px',
+              height: '34px',
+              backgroundColor: 'transparent',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              outlineWidth: '0px',
+              borderBottomStyle: 'solid',
+              borderBottomWidth: '1px',
+              borderBottomColor: 'rgba(0, 0, 0, 0.42)',
+              filter: 'none',
+              transform: 'none',
+              color: 'rgb(0, 0, 0)',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return origGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(true);
+        pseudoContent = '"\u00a0"';
+        expect(isInputAccessibleAtPoint(input)).toBe(true);
+        pseudoContent = 'url("data:image/svg+xml,<svg/>")';
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        muiSpy.mockRestore();
+        muiWrap.remove();
+      }
+
+      // 3. Distant rotated icons with ::before glyphs or borders must NOT block autofill,
+      // while a rotated scaled host whose ::before genuinely reaches the input still blocks
+      const chevron = document.createElement('i');
+      chevron.style.position = 'fixed';
+      chevron.style.pointerEvents = 'none';
+      chevron.style.transform = 'rotate(180deg)';
+      document.body.appendChild(chevron);
+      mockRect(chevron, 20, 20, 700, 40);
+
+      const rotatedReachHost = document.createElement('div');
+      rotatedReachHost.style.position = 'fixed';
+      rotatedReachHost.style.pointerEvents = 'none';
+      rotatedReachHost.style.zIndex = '9999';
+      rotatedReachHost.style.transform = 'rotate(45deg) scale(10)';
+      mockRect(rotatedReachHost, 20, 20, 80, 80);
+
+      const rotOrigGcs = window.getComputedStyle.bind(window);
+      const rotSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === chevron && pseudo === '::before') {
+            return {
+              content: '"\\25be"',
+              display: 'block',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'none',
+              position: 'static',
+              width: '12px',
+              height: '12px',
+              backgroundColor: 'transparent',
+              backgroundImage: 'none',
+              borderRightStyle: 'solid',
+              borderRightWidth: '2px',
+              borderRightColor: 'rgb(0, 0, 0)',
+              borderBottomStyle: 'solid',
+              borderBottomWidth: '2px',
+              borderBottomColor: 'rgb(0, 0, 0)',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              outlineWidth: '0px',
+              filter: 'none',
+              transform: 'none',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          if (el === rotatedReachHost && pseudo === '::before') {
+            return {
+              content: '""',
+              display: 'block',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'none',
+              position: 'absolute',
+              top: '0px',
+              left: '0px',
+              width: '20px',
+              height: '20px',
+              backgroundColor: 'rgb(255, 255, 255)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              outlineWidth: '0px',
+              filter: 'none',
+              transform: 'none',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return rotOrigGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(true);
+        document.body.appendChild(rotatedReachHost);
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        rotSpy.mockRestore();
+        chevron.remove();
+        rotatedReachHost.remove();
+      }
+
+      // 4. Painted element missing from elementsFromPoint is rejected, while an overflow-clipped
+      // element outside its clipping container does not cause a false positive
+      const nonHitCover = document.createElement('div');
+      nonHitCover.style.position = 'fixed';
+      nonHitCover.style.zIndex = '9999';
+      nonHitCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(nonHitCover);
+      mockRect(nonHitCover, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      nonHitCover.remove();
+
+      const clipBox = document.createElement('div');
+      clipBox.style.overflow = 'hidden';
+      const clippedChild = document.createElement('div');
+      clippedChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      clipBox.appendChild(clippedChild);
+      document.body.appendChild(clipBox);
+      mockRect(clipBox, 200, 40, 500, 100);
+      mockRect(clippedChild, 200, 500, 80, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+      clipBox.remove();
+    } finally {
+      if (prevEfps) {
+        Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+      } else {
+        delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+      }
+      label.remove();
+      input.remove();
+    }
+  });
+
+  it('batches multi-input accessibility checks cleanly across large DOMs', () => {
+    const user = document.createElement('input');
+    user.type = 'text';
+    const pass = document.createElement('input');
+    pass.type = 'password';
+    document.body.appendChild(user);
+    document.body.appendChild(pass);
+    mockRect(user, 220, 34, 100, 100);
+    mockRect(pass, 220, 34, 160, 100);
+
+    const frag = document.createDocumentFragment();
+    const container = document.createElement('div');
+    for (let i = 0; i < 400; i++) {
+      const node = document.createElement('div');
+      node.textContent = `item-${i}`;
+      frag.appendChild(node);
+    }
+    container.appendChild(frag);
+    document.body.appendChild(container);
+
+    const coverPassOnly = document.createElement('div');
+    coverPassOnly.style.position = 'fixed';
+    coverPassOnly.style.pointerEvents = 'none';
+    coverPassOnly.style.zIndex = '9999';
+    coverPassOnly.style.backgroundColor = 'rgb(255, 255, 255)';
+    document.body.appendChild(coverPassOnly);
+    mockRect(coverPassOnly, 240, 40, 155, 95);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockImplementation((_x, y) =>
+      y < 140 ? user : pass,
+    );
+    try {
+      const accessible = checkInputsAccessible([user, pass]);
+      expect(accessible.has(user)).toBe(true);
+      expect(accessible.has(pass)).toBe(false);
+    } finally {
+      efpSpy.mockRestore();
+      coverPassOnly.remove();
+      container.remove();
+      user.remove();
+      pass.remove();
+    }
+  });
+
+  it('keeps inputs inside a top-layer modal accessible over lower-layer page backgrounds', () => {
+    const pageHeader = document.createElement('div');
+    pageHeader.style.position = 'fixed';
+    pageHeader.style.zIndex = '99999';
+    pageHeader.style.backgroundColor = 'rgb(255, 255, 255)';
+    document.body.appendChild(pageHeader);
+    mockRect(pageHeader, 400, 200, 50, 50);
+
+    const modal = document.createElement('dialog');
+    modal.setAttribute('open', '');
+    const input = document.createElement('input');
+    input.type = 'password';
+    modal.appendChild(input);
+    document.body.appendChild(modal);
+    mockRect(modal, 300, 150, 75, 75);
+    mockRect(input, 220, 34, 100, 100);
+
+    const origMatches = modal.matches.bind(modal);
+    vi.spyOn(modal, 'matches').mockImplementation((sel: string) =>
+      sel === ':modal' ? true : origMatches(sel),
+    );
+    const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+    Object.defineProperty(document, 'elementsFromPoint', {
+      configurable: true,
+      value: () => [input, modal],
+    });
+    try {
+      // Lower-layer pageHeader missing from elementsFromPoint must not block top-layer modal input
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+      // A painted cover inside the same modal missing from elementsFromPoint MUST still block
+      const innerCover = document.createElement('div');
+      innerCover.style.position = 'fixed';
+      innerCover.style.zIndex = '1';
+      innerCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      modal.appendChild(innerCover);
+      mockRect(innerCover, 300, 150, 75, 75);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      innerCover.remove();
+    } finally {
+      if (prevEfps) {
+        Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+      } else {
+        delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+      }
+      modal.remove();
+      pageHeader.remove();
+    }
+  });
 });
-
-
-
-

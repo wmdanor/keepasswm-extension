@@ -289,6 +289,47 @@ for (const target of selectedTargets()) {
       }, { label: 'Shadow DOM login autofill' });
     });
 
+    it('autofills styled forms with overlay placeholders, MUI pseudo underlines, and distant rotated icons, while blocking opaque covers', async () => {
+      const page = await session.newPage(`${fixtures.localhostUrl}/styled-login`);
+      activePage = page;
+      await waitForOverlayHost(page);
+
+      const styledLogins = session.backend.waitForAction('get-logins');
+      await focusInputTrusted(page, '#styled-user');
+      await styledLogins;
+      await sleep(DELIBERATE_DELAY_MS);
+      await page.keyboard.press('Enter');
+
+      await waitUntil(async () => {
+        const vals = await page.evaluate(() => ({
+          user: (document.querySelector('#styled-user') as HTMLInputElement).value,
+          pass: (document.querySelector('#styled-pass') as HTMLInputElement).value,
+        }));
+        return vals.user === 'alice@example.test' && vals.pass === 'Correct-Horse-42!';
+      }, { label: 'styled login form autofill' });
+
+      // Adding an opaque pointer-events: none cover over the inputs must still refuse autofill
+      await page.evaluate(() => {
+        (document.querySelector('#styled-user') as HTMLInputElement).value = '';
+        (document.querySelector('#styled-pass') as HTMLInputElement).value = '';
+        const cover = document.createElement('div');
+        cover.id = 'opaque-cover';
+        cover.style.cssText =
+          'position:fixed;inset:0;background:#fff;pointer-events:none;z-index:9999';
+        document.body.appendChild(cover);
+      });
+      await focusInputTrusted(page, '#styled-user');
+      await sleep(DELIBERATE_DELAY_MS);
+      await page.keyboard.press('Enter');
+      await sleep(150);
+
+      const blockedVals = await page.evaluate(() => ({
+        user: (document.querySelector('#styled-user') as HTMLInputElement).value,
+        pass: (document.querySelector('#styled-pass') as HTMLInputElement).value,
+      }));
+      expect(blockedVals).toEqual({ user: '', pass: '' });
+    });
+
     it('generates and fills a matching strong password into new-password and confirm fields', async () => {
       // Keep entry list empty on this origin so the inline popover layout is deterministic
       session.backend.entries = [];

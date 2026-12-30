@@ -221,6 +221,90 @@ const PAGES: Record<string, string> = {
     </script>`,
   ),
 
+  '/styled-login': htmlPage(
+    'Styled Login Fixture',
+    `<style>
+      .placeholder-wrap { position: relative; display: block; }
+      .placeholder-wrap .fake-ph {
+        position: absolute;
+        left: 8px;
+        right: 0;
+        top: 0;
+        height: 36px;
+        line-height: 36px;
+        color: #64748b;
+        pointer-events: none;
+      }
+      .floating-wrap { position: relative; margin-top: 8px; }
+      .floating-wrap label {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #475569;
+      }
+      .mui-field { position: relative; }
+      .mui-field::before {
+        content: "\\00a0";
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 0;
+        bottom: 0;
+        border-bottom: 1px solid rgba(0, 0, 0, 0.42);
+        pointer-events: none;
+      }
+      .rotated-chevron {
+        position: fixed;
+        top: 620px;
+        left: 40px;
+        width: 20px;
+        height: 20px;
+        transform: rotate(180deg);
+        pointer-events: none;
+      }
+      .rotated-chevron::before {
+        content: "\\25be";
+        display: block;
+      }
+      .rotated-diamond {
+        position: fixed;
+        top: 420px;
+        left: 40px;
+        width: 16px;
+        height: 16px;
+        transform: rotate(45deg);
+        pointer-events: none;
+      }
+      .rotated-diamond::before {
+        content: "";
+        display: block;
+        width: 12px;
+        height: 12px;
+        border-right: 2px solid #334155;
+        border-bottom: 2px solid #334155;
+      }
+    </style>
+    <h1>Styled Sign In</h1>
+    <form id="styled-form" method="POST" action="/dashboard">
+      <label class="placeholder-wrap mui-field">
+        <span class="fake-ph">Username</span>
+        <input id="styled-user" name="username" type="text" autocomplete="username" />
+      </label>
+      <div class="floating-wrap mui-field">
+        <label for="styled-pass"><mat-label>Password</mat-label></label>
+        <input id="styled-pass" name="password" type="password" autocomplete="current-password" />
+      </div>
+      <button id="styled-submit" type="submit">Sign In</button>
+    </form>
+    <i class="rotated-chevron" aria-hidden="true"></i>
+    <span class="rotated-diamond" aria-hidden="true"></span>
+    <script>
+      document.getElementById('styled-form').addEventListener('submit', (e) => e.preventDefault());
+    </script>`,
+  ),
+
   '/dashboard': htmlPage(
     'Dashboard Fixture',
     `<h1>Welcome</h1><p id="status">Signed in successfully.</p>`,

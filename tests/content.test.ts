@@ -5,6 +5,7 @@ import { DEFAULT_SETTINGS, type BgRequest, type LoginEntry } from '@shared/types
 const overlay = vi.hoisted(() => ({
   state: null as OverlayState | null,
   callbacks: null as OverlayCallbacks | null,
+  presented: true,
 }));
 
 vi.mock('@content/autofill-ui', () => ({
@@ -17,7 +18,7 @@ vi.mock('@content/autofill-ui', () => ({
       Object.assign(overlay, { state, callbacks });
     }
     raise(): void {}
-    isPresentedToUser = () => true;
+    isPresentedToUser = () => overlay.presented;
     getHostElement = () => null;
     containsTarget = () => false;
   },
@@ -238,4 +239,27 @@ it('guards Unlock, Reconnect, and Associate CTAs against hasty clicks before MIN
   overlay.callbacks!.onUnlockClick();
   expect(sent.some((m) => m.type === 'WAKE' && m.triggerUnlock)).toBe(true);
   overlay.callbacks!.onClosePopover();
+});
+
+it('requires continuous overlay presentation across the reaction window before filling', async () => {
+  try {
+    await openPopover(username);
+    // Interrupting presentation resets the reaction window even after presentation resumes
+    overlay.presented = false;
+    await vi.advanceTimersByTimeAsync(100);
+    overlay.presented = true;
+    await vi.advanceTimersByTimeAsync(100);
+
+    overlay.callbacks!.onSelectEntry(entry, overlay.state!.activeField!);
+    expect(username.value).toBe('');
+    expect(password.value).toBe('');
+
+    // Once continuously presented for a full reaction window, filling succeeds
+    await vi.advanceTimersByTimeAsync(350);
+    overlay.callbacks!.onSelectEntry(entry, overlay.state!.activeField!);
+    expect([username.value, password.value]).toEqual(['alice', 'secret']);
+  } finally {
+    overlay.presented = true;
+    overlay.callbacks?.onClosePopover();
+  }
 });
