@@ -2950,4 +2950,136 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       input.remove();
     }
   });
+
+  it('rejects non-clipping display/clip-margin/will-change bypasses, top-layer label opacity, slotted top-layer descendants, and object/embed covers', () => {
+    const input = document.createElement('input');
+    input.id = 'audit-fix-m123';
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      // 1. display: inline with overflow: hidden does NOT clip painted child cover
+      const inlineWrap = document.createElement('span');
+      inlineWrap.style.display = 'inline';
+      inlineWrap.style.overflow = 'hidden';
+      const inlineChild = document.createElement('div');
+      inlineChild.style.pointerEvents = 'none';
+      inlineChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      inlineWrap.appendChild(inlineChild);
+      document.body.appendChild(inlineWrap);
+      mockRect(inlineWrap, 10, 10, 500, 500);
+      mockRect(inlineChild, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      inlineWrap.remove();
+
+      // 2. contain: paint with non-zero overflow-clip-margin does NOT claim cover is clipped away
+      const containWrap = document.createElement('div');
+      containWrap.style.setProperty('contain', 'paint');
+      containWrap.style.setProperty('overflow-clip-margin', '500px');
+      const containChild = document.createElement('div');
+      containChild.style.pointerEvents = 'none';
+      containChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      containWrap.appendChild(containChild);
+      document.body.appendChild(containWrap);
+      mockRect(containWrap, 10, 10, 500, 500);
+      mockRect(containChild, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      containWrap.remove();
+
+      // 3. overflow: hidden + will-change: -webkit-backdrop-filter must NOT clip a position: fixed cover
+      const wcWrap = document.createElement('div');
+      wcWrap.style.overflow = 'hidden';
+      wcWrap.style.setProperty('will-change', '-webkit-backdrop-filter');
+      const wcFixed = document.createElement('div');
+      wcFixed.style.position = 'fixed';
+      wcFixed.style.pointerEvents = 'none';
+      wcFixed.style.zIndex = '9999';
+      wcFixed.style.backgroundColor = 'rgb(255, 255, 255)';
+      wcWrap.appendChild(wcFixed);
+      document.body.appendChild(wcWrap);
+      mockRect(wcWrap, 10, 10, 500, 500);
+      mockRect(wcFixed, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      wcWrap.remove();
+
+      // 4. <object> and <embed> with pointer-events: none MUST be treated as opaque replaced covers
+      for (const tag of ['object', 'embed'] as const) {
+        const rep = document.createElement(tag);
+        rep.style.position = 'fixed';
+        rep.style.pointerEvents = 'none';
+        rep.style.zIndex = '9999';
+        document.body.appendChild(rep);
+        mockRect(rep, 400, 200, 50, 50);
+        expect(isInputAccessibleAtPoint(input), `${tag} cover`).toBe(false);
+        rep.remove();
+      }
+
+      // 5. Light-DOM descendant inside a wrapper slotted into a top-layer shadow container inherits top-layer order
+      input.style.position = 'relative';
+      input.style.zIndex = '100';
+      const slotHost = document.createElement('div');
+      slotHost.style.position = 'relative';
+      slotHost.style.zIndex = '-1';
+      const sr = slotHost.attachShadow({ mode: 'open' });
+      const topWrap = document.createElement('div');
+      const slot = document.createElement('slot');
+      topWrap.appendChild(slot);
+      sr.appendChild(topWrap);
+      const slottedParent = document.createElement('div');
+      const slottedDesc = document.createElement('div');
+      slottedDesc.style.position = 'fixed';
+      slottedDesc.style.pointerEvents = 'none';
+      slottedDesc.style.backgroundColor = 'rgb(255, 255, 255)';
+      slottedParent.appendChild(slottedDesc);
+      slotHost.appendChild(slottedParent);
+      document.body.insertBefore(slotHost, input);
+      mockRect(slottedDesc, 400, 200, 50, 50);
+      const origTopMatches = topWrap.matches.bind(topWrap);
+      vi.spyOn(topWrap, 'matches').mockImplementation((sel: string) =>
+        sel === ':popover-open' ? true : origTopMatches(sel),
+      );
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        slotHost.remove();
+        input.style.position = '';
+        input.style.zIndex = '';
+      }
+
+      // 6. Top-layer <label for="..."> under an opacity:0 ancestor paints at full opacity and MUST block
+      const zeroAnc = document.createElement('div');
+      zeroAnc.style.opacity = '0';
+      const topLabel = document.createElement('label');
+      topLabel.htmlFor = 'audit-fix-m123';
+      topLabel.style.position = 'fixed';
+      topLabel.style.backgroundColor = 'rgb(255, 255, 255)';
+      zeroAnc.appendChild(topLabel);
+      document.body.appendChild(zeroAnc);
+      mockRect(topLabel, 220, 34, 100, 100);
+      const origLblMatches = topLabel.matches.bind(topLabel);
+      vi.spyOn(topLabel, 'matches').mockImplementation((sel: string) =>
+        sel === ':popover-open' ? true : origLblMatches(sel),
+      );
+      const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: () => [topLabel, input],
+      });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        if (prevEfps) {
+          Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+        } else {
+          delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+        }
+        zeroAnc.remove();
+      }
+    } finally {
+      efpSpy.mockRestore();
+      input.remove();
+    }
+  });
 });

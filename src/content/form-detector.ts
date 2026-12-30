@@ -1158,6 +1158,8 @@ function getFilterCoverAlphaAtPoint(
         tag === 'CANVAS' ||
         tag === 'IFRAME' ||
         tag === 'VIDEO' ||
+        tag === 'OBJECT' ||
+        tag === 'EMBED' ||
         SVG_PAINTABLE_TAGS.has(tag)
       ) {
         return true;
@@ -1581,7 +1583,6 @@ const WILL_CHANGE_CONTAINING_BLOCK_PROPS = new Set([
   'perspective',
   'filter',
   'backdrop-filter',
-  '-webkit-backdrop-filter',
   'contain',
 ]);
 
@@ -1615,6 +1616,30 @@ function createsTransformContainingBlock(cs: CSSStyleDeclaration): boolean {
     willChange &&
     willChange.split(/[\s,]+/).some((tok) => WILL_CHANGE_CONTAINING_BLOCK_PROPS.has(tok))
   ) {
+    return true;
+  }
+  return false;
+}
+
+function createsGuaranteedFixedContainingBlock(cs: CSSStyleDeclaration): boolean {
+  if (cs.transform && cs.transform !== 'none') return true;
+  if (cs.filter && cs.filter !== 'none') return true;
+  if (hasBackdropFilter(cs)) return true;
+  const perspective = cs.getPropertyValue('perspective').trim().toLowerCase();
+  if (perspective && perspective !== 'none') return true;
+  const contentVis = cs.getPropertyValue('content-visibility').trim().toLowerCase();
+  if (contentVis === 'auto') return true;
+  const contain = cs.getPropertyValue('contain').trim().toLowerCase();
+  if (
+    contain &&
+    contain
+      .split(/\s+/)
+      .some((tok) => tok === 'layout' || tok === 'paint' || tok === 'strict' || tok === 'content')
+  ) {
+    return true;
+  }
+  const willChange = cs.getPropertyValue('will-change').trim().toLowerCase();
+  if (willChange && willChange.split(/[\s,]+/).some((tok) => tok === 'transform')) {
     return true;
   }
   return false;
@@ -2464,7 +2489,14 @@ function getOwnPaintAlphaAtPoint(
       );
 
       const tag = safeTagName(el).toUpperCase();
-      if (tag === 'IMG' || tag === 'CANVAS' || tag === 'IFRAME' || tag === 'VIDEO') {
+      if (
+        tag === 'IMG' ||
+        tag === 'CANVAS' ||
+        tag === 'IFRAME' ||
+        tag === 'VIDEO' ||
+        tag === 'OBJECT' ||
+        tag === 'EMBED'
+      ) {
         paintAlpha = 1;
       } else if (SVG_PAINTABLE_TAGS.has(tag)) {
         paintAlpha = combineAlpha(paintAlpha, getSvgElementPaintAlpha(style, el, tag));
@@ -2486,9 +2518,27 @@ function getElementCoveringPaintAlpha(
   el: Element,
   cx: number,
   cy: number,
+  doc: Document,
   opacityCache?: Map<Element, number>,
+  displayCache?: Map<Element, boolean>,
 ): number {
-  const subtreeOpacity = getEffectiveSubtreeOpacity(el, opacityCache);
+  const isSelfInTopLayer = (n: Element) => isElementInTopLayer(n, doc);
+  if (isSelfInTopLayer(el)) {
+    const bd = window.getComputedStyle(el, '::backdrop');
+    const bdRawOp = bd?.opacity === '' || bd?.opacity === undefined ? 1 : Number(bd.opacity);
+    const bdOp = Number.isFinite(bdRawOp) ? Math.max(0, Math.min(1, bdRawOp)) : 1;
+    if (
+      bd &&
+      bdOp > 0 &&
+      bd.display !== 'none' &&
+      bd.visibility !== 'hidden' &&
+      bd.visibility !== 'collapse' &&
+      hasAnyStylePaint(bd)
+    ) {
+      return 1;
+    }
+  }
+  const subtreeOpacity = getEffectiveSubtreeOpacity(el, opacityCache, isSelfInTopLayer, displayCache);
   if (subtreeOpacity <= 0) return 0;
   const style = window.getComputedStyle(el);
   const rect = safeBoundingClientRect(el);
@@ -2525,16 +2575,18 @@ function consumeTransparentCoveringLabel(
   input: HTMLInputElement,
   cx: number,
   cy: number,
+  doc: Document,
   countedNodes: Set<Element>,
   transmittanceState: { value: number },
   opacityCache?: Map<Element, number>,
+  displayCache?: Map<Element, boolean>,
 ): boolean {
   const path = getCoveringLabelPath(el, input);
   if (!path) return false;
   let nextTransmittance = transmittanceState.value;
   for (const node of path) {
     if (countedNodes.has(node)) continue;
-    const alpha = getElementCoveringPaintAlpha(node, cx, cy, opacityCache);
+    const alpha = getElementCoveringPaintAlpha(node, cx, cy, doc, opacityCache, displayCache);
     if (alpha > 0.05) {
       return false;
     }
@@ -3246,10 +3298,32 @@ function hasQuickOwnBoxPaint(style: CSSStyleDeclaration, tag: string): boolean {
   if (bb && bb !== 'none' && bb !== 'hidden') return true;
   const bl = style.borderLeftStyle;
   if (bl && bl !== 'none' && bl !== 'hidden') return true;
-  if (tag === 'IMG' || tag === 'CANVAS' || tag === 'IFRAME' || tag === 'VIDEO') return true;
+  if (
+    tag === 'IMG' ||
+    tag === 'CANVAS' ||
+    tag === 'IFRAME' ||
+    tag === 'VIDEO' ||
+    tag === 'OBJECT' ||
+    tag === 'EMBED'
+  ) {
+    return true;
+  }
   if (SVG_PAINTABLE_TAGS.has(tag)) return true;
   return false;
 }
+
+const CLIPPING_CONTAINER_DISPLAYS = new Set([
+  'block',
+  'inline-block',
+  'flow-root',
+  'flex',
+  'inline-flex',
+  'grid',
+  'inline-grid',
+  'list-item',
+  'table-cell',
+  'table-caption',
+]);
 
 function hasNonZeroOverflowClipMargin(style: CSSStyleDeclaration): boolean {
   const raw = style.getPropertyValue('overflow-clip-margin').trim().toLowerCase();
@@ -3296,7 +3370,7 @@ function isClippedAwayFromPoint(
     }
 
     if (waitingForFixedCB) {
-      if (createsTransformContainingBlock(curStyle)) {
+      if (createsGuaranteedFixedContainingBlock(curStyle)) {
         waitingForFixedCB = false;
       } else {
         if (isSelfInTopLayer(cur)) return false;
@@ -3306,7 +3380,7 @@ function isClippedAwayFromPoint(
     } else if (waitingForAbsCB) {
       if (
         (curStyle.position && curStyle.position !== 'static') ||
-        createsTransformContainingBlock(curStyle)
+        createsGuaranteedFixedContainingBlock(curStyle)
       ) {
         waitingForAbsCB = false;
       } else {
@@ -3316,7 +3390,8 @@ function isClippedAwayFromPoint(
       }
     }
 
-    if (cur !== docEl && cur !== docBody) {
+    const curDisplay = (curStyle.display || '').trim().toLowerCase();
+    if (cur !== docEl && cur !== docBody && CLIPPING_CONTAINER_DISPLAYS.has(curDisplay)) {
       const contain = curStyle.getPropertyValue('contain').trim().toLowerCase();
       const clipsPaintContain =
         Boolean(contain) &&
@@ -3325,13 +3400,13 @@ function isClippedAwayFromPoint(
       const clipsX =
         clipsNonClipVal(curStyle.overflow) ||
         clipsNonClipVal(curStyle.overflowX) ||
-        clipsPaintContain ||
-        (!nonZeroClipMargin && (curStyle.overflow === 'clip' || curStyle.overflowX === 'clip'));
+        (!nonZeroClipMargin &&
+          (clipsPaintContain || curStyle.overflow === 'clip' || curStyle.overflowX === 'clip'));
       const clipsY =
         clipsNonClipVal(curStyle.overflow) ||
         clipsNonClipVal(curStyle.overflowY) ||
-        clipsPaintContain ||
-        (!nonZeroClipMargin && (curStyle.overflow === 'clip' || curStyle.overflowY === 'clip'));
+        (!nonZeroClipMargin &&
+          (clipsPaintContain || curStyle.overflow === 'clip' || curStyle.overflowY === 'clip'));
 
       if (clipsX || clipsY) {
         const aRect = safeBoundingClientRect(cur);
@@ -3446,13 +3521,12 @@ function scanNonHitTestedCovers(
   const isInNonAncestorTopLayerFlat = (
     node: Element,
     ancestors: Set<Element>,
-    rootTopLayerEls?: Set<Element>,
   ): boolean => {
     const visited = new Set<Element>();
     let cur: Element | null = node;
     while (cur && !visited.has(cur) && !ancestors.has(cur)) {
       visited.add(cur);
-      if (isSelfInTopLayer(cur, rootTopLayerEls)) return true;
+      if (isSelfInTopLayer(cur)) return true;
       cur = flatParentElement(cur);
     }
     return false;
@@ -3500,7 +3574,10 @@ function scanNonHitTestedCovers(
         return;
       }
 
-      const slotted = parentHasShadow && safeAssignedSlot(el) !== null;
+      const slotted =
+        parentHasShadow &&
+        (safeAssignedSlot(el) !== null ||
+          (typeof HTMLSlotElement === 'function' && flatParentElement(el) instanceof HTMLSlotElement));
       if (slotted && !isDisplayedInTree(el, displayCache)) {
         return;
       }
@@ -3554,6 +3631,19 @@ function scanNonHitTestedCovers(
         for (let ti = 0; ti < maskLimit; ti++) {
           const t = targets[ti]!;
           if (!t.occluded && !t.ancestors.has(el) && !safeContains(el, t.input)) {
+            curTopLayerMask |= 1 << ti;
+          }
+        }
+      } else if (slotted) {
+        const maskLimit = Math.min(targets.length, 30);
+        for (let ti = 0; ti < maskLimit; ti++) {
+          const t = targets[ti]!;
+          if (
+            !t.occluded &&
+            !t.ancestors.has(el) &&
+            !safeContains(el, t.input) &&
+            isInNonAncestorTopLayerFlat(el, t.ancestors)
+          ) {
             curTopLayerMask |= 1 << ti;
           }
         }
@@ -3645,7 +3735,7 @@ function scanNonHitTestedCovers(
               const topLayerAboveTarget =
                 !isAnc &&
                 (slotted || ti >= 30
-                  ? isInNonAncestorTopLayerFlat(el, t.ancestors, rootTopLayerEls)
+                  ? isInNonAncestorTopLayerFlat(el, t.ancestors)
                   : Boolean(curTopLayerMask & (1 << ti)));
 
               // Elements strictly outside the target's top-layer root (and not in their own
@@ -4107,6 +4197,7 @@ export function checkInputsAccessible(
     const labelTransmittance = { value: 1 };
     const countedLabelNodes = new Set<Element>();
     const labelOpacityCache = new Map<Element, number>();
+    const labelDisplayCache = new Map<Element, boolean>();
     if (docEfps.available || docEfp.available) {
       let target: HTMLElement = input;
       const findTopNonIgnored = (stack: Element[]): Element | null => {
@@ -4121,9 +4212,11 @@ export function checkInputsAccessible(
               input,
               cx,
               cy,
+              doc,
               countedLabelNodes,
               labelTransmittance,
               labelOpacityCache,
+              labelDisplayCache,
             )
           ) {
             continue;
@@ -4176,9 +4269,11 @@ export function checkInputsAccessible(
               input,
               cx,
               cy,
+              doc,
               countedLabelNodes,
               labelTransmittance,
               labelOpacityCache,
+              labelDisplayCache,
             ));
 
         if (!isAllowedHit) {
@@ -4348,11 +4443,13 @@ function findLogicalContainer(input: HTMLInputElement): HTMLElement {
   if (input.form) return input.form;
 
   // Walk up a few ancestors looking for a modal/card/section container in SPAs without <form>
+  const doc = safeOwnerDocument(input);
+  const body = safeDocumentBody(doc);
   const parent = safeParentElement(input);
   let cur: HTMLElement | null = parent instanceof HTMLElement ? parent : null;
-  let best: HTMLElement = document.body || document.documentElement;
+  let best: HTMLElement = body ?? safeDocumentElement(doc) ?? input;
   const visited = new Set<HTMLElement>();
-  for (let depth = 0; depth < 6 && cur && cur !== document.body && !visited.has(cur); depth++) {
+  for (let depth = 0; depth < 6 && cur && cur !== body && !visited.has(cur); depth++) {
     visited.add(cur);
     const role = safeGetAttribute(cur, 'role');
     const tag = safeTagName(cur).toLowerCase();
