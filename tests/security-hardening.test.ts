@@ -3082,4 +3082,158 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       input.remove();
     }
   });
+
+  it('rejects content-visibility:hidden self-paint, shadow covers inside labels, view-transition/preserve-3d stacking, filter clip-margin, display:contents text-shadow, and ::first-letter covers', () => {
+    const input = document.createElement('input');
+    input.id = 'audit-fix-m1to6';
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      // M1: content-visibility: hidden element STILL paints its own opaque background box
+      const cvBox = document.createElement('div');
+      cvBox.style.position = 'fixed';
+      cvBox.style.pointerEvents = 'none';
+      cvBox.style.zIndex = '9999';
+      cvBox.style.setProperty('content-visibility', 'hidden');
+      cvBox.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(cvBox);
+      mockRect(cvBox, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      cvBox.remove();
+
+      // M2: Shadow host inside covering <label for="..."> with opaque pointer-events:auto shadow cover MUST block
+      const label = document.createElement('label');
+      label.htmlFor = 'audit-fix-m1to6';
+      const labelHost = document.createElement('div');
+      const labelShadow = labelHost.attachShadow({ mode: 'open' });
+      const innerShadowCover = document.createElement('div');
+      innerShadowCover.style.position = 'fixed';
+      innerShadowCover.style.zIndex = '9999';
+      innerShadowCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      labelShadow.appendChild(innerShadowCover);
+      label.appendChild(labelHost);
+      document.body.appendChild(label);
+      mockRect(label, 220, 34, 100, 100);
+      mockRect(labelHost, 220, 34, 100, 100);
+      mockRect(innerShadowCover, 220, 34, 100, 100);
+      const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: () => [labelHost, label, input],
+      });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        if (prevEfps) {
+          Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+        } else {
+          delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+        }
+        label.remove();
+      }
+
+      // M3: Preceding normal-flow cover with view-transition-name or transform-style:preserve-3d paints above following normal-flow input
+      for (const [prop, val] of [
+        ['view-transition-name', 'cover-layer'],
+        ['transform-style', 'preserve-3d'],
+      ] as const) {
+        const scCover = document.createElement('div');
+        scCover.style.pointerEvents = 'none';
+        scCover.style.backgroundColor = 'rgb(255, 255, 255)';
+        scCover.style.setProperty(prop, val);
+        document.body.insertBefore(scCover, input);
+        mockRect(scCover, 400, 200, 50, 50);
+        expect(isInputAccessibleAtPoint(input), `${prop}: ${val}`).toBe(false);
+        scCover.remove();
+      }
+
+      // M4: overflow:clip + non-zero overflow-clip-margin + filter:drop-shadow still collects overflowing children
+      const clipFilterWrap = document.createElement('div');
+      clipFilterWrap.style.position = 'fixed';
+      clipFilterWrap.style.zIndex = '9999';
+      clipFilterWrap.style.overflow = 'clip';
+      clipFilterWrap.style.setProperty('overflow-clip-margin', '500px');
+      clipFilterWrap.style.filter = 'drop-shadow(0px 0px 0px rgb(255, 255, 255))';
+      const clipFilterChild = document.createElement('div');
+      clipFilterChild.style.backgroundColor = 'rgb(255, 255, 255)';
+      clipFilterWrap.appendChild(clipFilterChild);
+      document.body.appendChild(clipFilterWrap);
+      mockRect(clipFilterWrap, 10, 10, 500, 500);
+      mockRect(clipFilterChild, 400, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      clipFilterWrap.remove();
+
+      // M5: display:contents element with text-shadow anchors on its layout ancestor rect rather than (0,0)
+      const layoutParent = document.createElement('div');
+      layoutParent.style.position = 'fixed';
+      layoutParent.style.pointerEvents = 'none';
+      layoutParent.style.zIndex = '9999';
+      const contentsText = document.createElement('span');
+      contentsText.style.display = 'contents';
+      contentsText.style.pointerEvents = 'none';
+      contentsText.style.textShadow = '0px 0px 40px rgb(255, 255, 255)';
+      contentsText.textContent = 'XXXX';
+      layoutParent.appendChild(contentsText);
+      document.body.appendChild(layoutParent);
+      mockRect(layoutParent, 220, 34, 100, 100);
+      mockRect(contentsText, 0, 0, 0, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      layoutParent.remove();
+
+      // M6: ::first-letter opaque background cover on pointer-events:none text element MUST block
+      const typoHost = document.createElement('div');
+      typoHost.style.position = 'fixed';
+      typoHost.style.pointerEvents = 'none';
+      typoHost.style.zIndex = '9999';
+      typoHost.textContent = 'Cover';
+      document.body.appendChild(typoHost);
+      mockRect(typoHost, 220, 34, 100, 100);
+      const origGcs = window.getComputedStyle.bind(window);
+      const typoSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === typoHost && pseudo === '::first-letter') {
+            return {
+              display: 'inline',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'none',
+              fontSize: '200px',
+              backgroundColor: 'rgb(255, 255, 255)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              borderTopStyle: 'none',
+              borderRightStyle: 'none',
+              borderBottomStyle: 'none',
+              borderLeftStyle: 'none',
+              textShadow: 'none',
+              paddingLeft: '0px',
+              paddingRight: '0px',
+              paddingTop: '0px',
+              paddingBottom: '0px',
+              borderLeftWidth: '0px',
+              borderRightWidth: '0px',
+              borderTopWidth: '0px',
+              borderBottomWidth: '0px',
+              marginLeft: '0px',
+              marginTop: '0px',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return origGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        typoSpy.mockRestore();
+        typoHost.remove();
+      }
+    } finally {
+      efpSpy.mockRestore();
+      input.remove();
+    }
+  });
 });

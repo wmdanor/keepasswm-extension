@@ -150,7 +150,11 @@ jobs:
 
           DANGEROUS_PRT_RUN_RE = re.compile(
               r"\b(?:git\s+(?:fetch|checkout|pull|merge|cherry-pick|clone)\b|gh\s+pr\s+checkout\b)"
-              r"|github\.event\.pull_request\.head\b",
+              r"|github\.(?:event\.pull_request\.head|head_ref)\b",
+              re.IGNORECASE,
+          )
+          DANGEROUS_PRT_REF_RE = re.compile(
+              r"github\.(?:event\.pull_request\.head|head_ref)\b",
               re.IGNORECASE,
           )
 
@@ -158,10 +162,15 @@ jobs:
               if not isinstance(mapping, dict):
                   return
               for k, v in mapping.items():
-                  if isinstance(v, str) and "github.event.pull_request.head" in v:
+                  if isinstance(v, str) and DANGEROUS_PRT_REF_RE.search(v):
                       errors.append(
-                          f"{path} ({where}.{k}): pull_request_target must not reference pull_request.head"
+                          f"{path} ({where}.{k}): pull_request_target must not reference PR head ref"
                       )
+
+          def check_image_ref(path, where, image_cfg):
+              img = image_cfg.get("image") if isinstance(image_cfg, dict) else image_cfg
+              if isinstance(img, str) and img.strip() and not re.search(r"@sha256:[0-9a-f]{64}$", img.strip()):
+                  errors.append(f"{path} ({where}): container image not pinned to sha256 digest: {img}")
 
           for path in paths:
               try:
@@ -209,6 +218,12 @@ jobs:
                       continue
                   if "uses" in job:
                       check_uses(path, f"job.{job_id}", job["uses"])
+                  if "container" in job:
+                      check_image_ref(path, f"job.{job_id}.container", job["container"])
+                  services = job.get("services")
+                  if isinstance(services, dict):
+                      for svc_id, svc_cfg in services.items():
+                          check_image_ref(path, f"job.{job_id}.services.{svc_id}", svc_cfg)
                   if has_prt:
                       check_prt_mapping(path, f"job.{job_id}.env", job.get("env"))
                       check_prt_mapping(path, f"job.{job_id}.with", job.get("with"))

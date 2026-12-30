@@ -55,7 +55,8 @@ let lastPopoverAnchor: { top: number; left: number; width: number } | null = nul
 /** How long the overlay and target fields must stay continuously visible before an action counts. */
 const MIN_REACTION_MS = 350;
 const PRESENTATION_SAMPLE_MS = 50;
-const MAX_SAMPLE_GAP_MS = 300;
+const MAX_OVERLAY_SAMPLE_GAP_MS = 180;
+const MAX_INPUT_SAMPLE_GAP_MS = 300;
 
 let popoverChangedAt = 0;
 let saveCardShownAt = 0;
@@ -133,7 +134,7 @@ function sampleOverlayPresentation(
   if (!state.popoverOpen && !state.pendingSave) {
     return false;
   }
-  if (lastOverlaySampleAt > 0 && now - lastOverlaySampleAt > MAX_SAMPLE_GAP_MS) {
+  if (lastOverlaySampleAt > 0 && now - lastOverlaySampleAt > MAX_OVERLAY_SAMPLE_GAP_MS) {
     popoverChangedAt = now;
     saveCardShownAt = now;
     inputVisibleSince = new WeakMap();
@@ -153,7 +154,7 @@ function sampleOverlayPresentation(
   }
 
   if (checkInputs && state.popoverOpen && state.activeField) {
-    if (lastInputSampleAt > 0 && now - lastInputSampleAt > MAX_SAMPLE_GAP_MS) {
+    if (lastInputSampleAt > 0 && now - lastInputSampleAt > MAX_INPUT_SAMPLE_GAP_MS) {
       inputVisibleSince = new WeakMap();
     }
     const inputs = collectGroupInputs(state.activeField.group, state.activeField.input);
