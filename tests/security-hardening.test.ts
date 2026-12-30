@@ -3940,4 +3940,249 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       input.remove();
     }
   });
+
+  it('rejects zoomed/typographic text covers, ancestor following text, details-content overflow, SVG non-scaling-stroke, transparent select covers, and multi-line/unbroken text overflow', () => {
+    const input = document.createElement('input');
+    input.id = 'r7-cover-pw';
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 200, 40, 100, 100);
+
+    const origGcs = window.getComputedStyle.bind(window);
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      // 1a. CSS zoom-scaled 16px text cover
+      const zoomWrap = document.createElement('div');
+      zoomWrap.style.position = 'fixed';
+      zoomWrap.style.pointerEvents = 'none';
+      zoomWrap.style.zIndex = '9999';
+      zoomWrap.style.setProperty('zoom', '20');
+      const zoomSpan = document.createElement('span');
+      zoomSpan.style.fontSize = '16px';
+      zoomSpan.style.color = 'rgb(0, 255, 0)';
+      zoomSpan.style.pointerEvents = 'none';
+      zoomSpan.textContent = 'M';
+      zoomWrap.appendChild(zoomSpan);
+      document.body.appendChild(zoomWrap);
+      mockRect(zoomWrap, 300, 200, 50, 50);
+      mockRect(zoomSpan, 300, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      zoomWrap.remove();
+
+      // 1b. Scaled host with transparent text color and opaque ::first-line
+      const flHost = document.createElement('div');
+      flHost.style.position = 'fixed';
+      flHost.style.pointerEvents = 'none';
+      flHost.style.zIndex = '9999';
+      flHost.style.transform = 'scale(20)';
+      flHost.style.fontSize = '16px';
+      flHost.style.color = 'transparent';
+      flHost.textContent = 'M';
+      document.body.appendChild(flHost);
+      mockRect(flHost, 300, 200, 50, 50);
+      const flSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === flHost && pseudo === '::first-line') {
+            return {
+              display: 'inline',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'none',
+              fontSize: '16px',
+              color: 'rgb(0, 255, 0)',
+              backgroundColor: 'rgba(0, 0, 0, 0)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              textShadow: 'none',
+              borderTopStyle: 'none',
+              borderRightStyle: 'none',
+              borderBottomStyle: 'none',
+              borderLeftStyle: 'none',
+              borderTopWidth: '0px',
+              borderRightWidth: '0px',
+              borderBottomWidth: '0px',
+              borderLeftWidth: '0px',
+              paddingTop: '0px',
+              paddingRight: '0px',
+              paddingBottom: '0px',
+              paddingLeft: '0px',
+              marginTop: '0px',
+              marginRight: '0px',
+              marginBottom: '0px',
+              marginLeft: '0px',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return origGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        flSpy.mockRestore();
+        flHost.remove();
+      }
+
+      // 2. Ancestor direct text strictly following a normal-flow input vs preceding direct text
+      const ancWrap = document.createElement('div');
+      ancWrap.style.fontSize = '200px';
+      ancWrap.style.color = 'rgb(0, 255, 0)';
+      const ancInput = document.createElement('input');
+      ancInput.type = 'password';
+      ancWrap.appendChild(document.createTextNode('Sign in'));
+      ancWrap.appendChild(ancInput);
+      document.body.appendChild(ancWrap);
+      mockRect(ancWrap, 300, 200, 50, 50);
+      mockRect(ancInput, 200, 40, 100, 100);
+      efpSpy.mockReturnValue(ancInput);
+      // Direct text strictly BEFORE input does not paint above it
+      expect(isInputAccessibleAtPoint(ancInput)).toBe(true);
+      // Direct text strictly AFTER input paints above normal-flow input (Step 7)
+      ancWrap.appendChild(document.createTextNode('\u2588\u2588\u2588\u2588'));
+      expect(isInputAccessibleAtPoint(ancInput)).toBe(false);
+      ancWrap.remove();
+      efpSpy.mockReturnValue(input);
+
+      // 3. pointer-events: auto ::details-content with non-hit-tested outset box-shadow when <details> is behind <input> in elementsFromPoint
+      const det = document.createElement('details');
+      det.setAttribute('open', '');
+      document.body.appendChild(det);
+      mockRect(det, 20, 20, 100, 100);
+      const origEfps = document.elementsFromPoint;
+      const efpsMock = vi.fn(() => [input, det, document.body, document.documentElement]);
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        writable: true,
+        value: efpsMock,
+      });
+      const dcSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === det && pseudo === '::details-content') {
+            return {
+              display: 'block',
+              position: 'fixed',
+              top: '100px',
+              left: '100px',
+              width: '20px',
+              height: '20px',
+              marginTop: '0px',
+              marginRight: '0px',
+              marginBottom: '0px',
+              marginLeft: '0px',
+              paddingTop: '0px',
+              paddingRight: '0px',
+              paddingBottom: '0px',
+              paddingLeft: '0px',
+              borderTopWidth: '0px',
+              borderRightWidth: '0px',
+              borderBottomWidth: '0px',
+              borderLeftWidth: '0px',
+              borderTopStyle: 'none',
+              borderRightStyle: 'none',
+              borderBottomStyle: 'none',
+              borderLeftStyle: 'none',
+              boxSizing: 'border-box',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'auto',
+              zIndex: '9999',
+              backgroundColor: 'rgba(0, 0, 0, 0)',
+              backgroundImage: 'none',
+              boxShadow: '0px 0px 0px 300px rgb(0, 255, 0)',
+              outlineStyle: 'none',
+              textShadow: 'none',
+              filter: 'none',
+              transform: 'none',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return origGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        dcSpy.mockRestore();
+        if (origEfps) {
+          Object.defineProperty(document, 'elementsFromPoint', {
+            configurable: true,
+            writable: true,
+            value: origEfps,
+          });
+        } else {
+          delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+        }
+        det.remove();
+      }
+
+      // 4. SVG vector-effect="non-scaling-stroke" under downscaled getScreenCTM()
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.style.position = 'fixed';
+      svg.style.pointerEvents = 'none';
+      svg.style.zIndex = '9999';
+      const rectEl = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      rectEl.setAttribute('fill', 'none');
+      rectEl.setAttribute('stroke', 'rgb(0, 255, 0)');
+      rectEl.setAttribute('stroke-width', '500');
+      rectEl.setAttribute('vector-effect', 'non-scaling-stroke');
+      rectEl.style.pointerEvents = 'none';
+      (rectEl as unknown as { getScreenCTM: () => DOMMatrix }).getScreenCTM = () =>
+        ({ a: 0.01, b: 0, c: 0, d: 0.01, e: 0, f: 0 }) as DOMMatrix;
+      svg.appendChild(rectEl);
+      document.body.appendChild(svg);
+      mockRect(svg, 400, 400, 0, 0);
+      mockRect(rectEl, 1, 1, 0, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      svg.remove();
+
+      // 5. Transparent borderless appearance:none <select> with opaque block-glyph <option>
+      const sel = document.createElement('select');
+      sel.style.position = 'fixed';
+      sel.style.pointerEvents = 'none';
+      sel.style.zIndex = '9999';
+      sel.style.appearance = 'none';
+      sel.style.backgroundColor = 'transparent';
+      sel.style.borderStyle = 'none';
+      sel.style.color = 'rgb(0, 255, 0)';
+      sel.style.fontSize = '200px';
+      const opt = document.createElement('option');
+      opt.textContent = '\u2588\u2588\u2588\u2588';
+      sel.appendChild(opt);
+      document.body.appendChild(sel);
+      mockRect(sel, 250, 60, 90, 90);
+      mockRect(opt, 0, 0, 0, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      sel.remove();
+
+      // 6a. Multi-line white-space:pre-wrap vertical overflow from box height >= fontSize
+      const multiLine = document.createElement('div');
+      multiLine.style.position = 'fixed';
+      multiLine.style.pointerEvents = 'none';
+      multiLine.style.zIndex = '9999';
+      multiLine.style.fontSize = '40px';
+      multiLine.style.whiteSpace = 'pre-wrap';
+      multiLine.style.color = 'rgb(0, 255, 0)';
+      multiLine.textContent = 'M\nM\nM\nM';
+      document.body.appendChild(multiLine);
+      mockRect(multiLine, 250, 40, 20, 90);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      multiLine.remove();
+
+      // 6b. Single unbroken token horizontal overflow under white-space:normal
+      const unbroken = document.createElement('div');
+      unbroken.style.position = 'fixed';
+      unbroken.style.pointerEvents = 'none';
+      unbroken.style.zIndex = '9999';
+      unbroken.style.fontSize = '40px';
+      unbroken.style.color = 'rgb(0, 255, 0)';
+      unbroken.textContent = 'MMMMMMMMMMMM';
+      document.body.appendChild(unbroken);
+      mockRect(unbroken, 45, 50, 95, 20);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      unbroken.remove();
+    } finally {
+      efpSpy.mockRestore();
+      input.remove();
+    }
+  });
 });

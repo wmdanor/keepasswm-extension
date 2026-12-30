@@ -119,6 +119,34 @@ const GET_TEXTAREA_VALUE =
   typeof HTMLTextAreaElement !== 'undefined'
     ? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.get
     : undefined;
+const GET_SELECT_SELECTED_INDEX =
+  typeof HTMLSelectElement !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex')?.get
+    : undefined;
+const GET_SELECT_OPTIONS =
+  typeof HTMLSelectElement !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'options')?.get
+    : undefined;
+const GET_OPTION_TEXT =
+  typeof HTMLOptionElement !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'text')?.get
+    : undefined;
+const GET_SCROLL_WIDTH =
+  typeof Element !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(Element.prototype, 'scrollWidth')?.get
+    : undefined;
+const GET_SCROLL_HEIGHT =
+  typeof Element !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight')?.get
+    : undefined;
+const GET_CLIENT_WIDTH =
+  typeof Element !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(Element.prototype, 'clientWidth')?.get
+    : undefined;
+const GET_CLIENT_HEIGHT =
+  typeof Element !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight')?.get
+    : undefined;
 
 const CSS_PX_NUMBER_RE = /(-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)px\b/gi;
 const CSS_IMAGE_VALUE_RE =
@@ -297,6 +325,27 @@ export function safeFormAction(el: Element): string {
   }
 }
 
+function safeSelectDisplayText(el: Element): string {
+  try {
+    if (typeof HTMLSelectElement !== 'undefined' && el instanceof HTMLSelectElement) {
+      const options = GET_SELECT_OPTIONS ? GET_SELECT_OPTIONS.call(el) : el.options;
+      if (!options || options.length === 0) return '';
+      const rawIdx = GET_SELECT_SELECTED_INDEX ? GET_SELECT_SELECTED_INDEX.call(el) : el.selectedIndex;
+      const idx = typeof rawIdx === 'number' && rawIdx >= 0 && rawIdx < options.length ? rawIdx : 0;
+      const opt = options[idx];
+      if (!opt) return '';
+      const txt =
+        typeof HTMLOptionElement !== 'undefined' && opt instanceof HTMLOptionElement && GET_OPTION_TEXT
+          ? GET_OPTION_TEXT.call(opt)
+          : safeTextContent(opt);
+      return typeof txt === 'string' ? txt : '';
+    }
+  } catch {
+    // Ignore DOM errors
+  }
+  return '';
+}
+
 function safeControlValue(el: Element): string {
   try {
     if (typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement) {
@@ -307,10 +356,35 @@ function safeControlValue(el: Element): string {
       const val = GET_TEXTAREA_VALUE ? GET_TEXTAREA_VALUE.call(el) : el.value;
       return typeof val === 'string' ? val : '';
     }
+    if (typeof HTMLSelectElement !== 'undefined' && el instanceof HTMLSelectElement) {
+      return safeSelectDisplayText(el);
+    }
   } catch {
     // Ignore DOM errors
   }
   return '';
+}
+
+function safeScrollMetrics(el: Element): {
+  scrollWidth: number;
+  scrollHeight: number;
+  clientWidth: number;
+  clientHeight: number;
+} {
+  try {
+    const sw = GET_SCROLL_WIDTH ? GET_SCROLL_WIDTH.call(el) : el.scrollWidth;
+    const sh = GET_SCROLL_HEIGHT ? GET_SCROLL_HEIGHT.call(el) : el.scrollHeight;
+    const cw = GET_CLIENT_WIDTH ? GET_CLIENT_WIDTH.call(el) : el.clientWidth;
+    const ch = GET_CLIENT_HEIGHT ? GET_CLIENT_HEIGHT.call(el) : el.clientHeight;
+    return {
+      scrollWidth: typeof sw === 'number' && Number.isFinite(sw) ? sw : 0,
+      scrollHeight: typeof sh === 'number' && Number.isFinite(sh) ? sh : 0,
+      clientWidth: typeof cw === 'number' && Number.isFinite(cw) ? cw : 0,
+      clientHeight: typeof ch === 'number' && Number.isFinite(ch) ? ch : 0,
+    };
+  } catch {
+    return { scrollWidth: 0, scrollHeight: 0, clientWidth: 0, clientHeight: 0 };
+  }
 }
 
 function safeDirectText(el: Element): string {
@@ -319,6 +393,54 @@ function safeDirectText(el: Element): string {
   for (let i = 0, len = nodes.length; i < len; i++) {
     const ch = nodes[i];
     if (ch && ch.nodeType === Node.TEXT_NODE) {
+      const txt = safeTextContent(ch);
+      if (txt) out += txt;
+    }
+  }
+  return out;
+}
+
+/**
+ * Returns concatenated direct Text node content of `ancEl` that appears strictly AFTER the child
+ * subtree containing `target` in tree order, or `''` if `target` is lifted above normal-flow inline
+ * paint (top layer, positioned, or a stacking context strictly below `ancEl`).
+ */
+function getAncestorFollowingDirectText(
+  ancEl: Element,
+  target: Element,
+  targetStyle: CSSStyleDeclaration,
+  isSelfInTopLayer: (node: Element) => boolean,
+): string {
+  let directChildBranch: Element | null = null;
+  const visited = new Set<Element>();
+  let cur: Element | null = target;
+  while (cur && cur !== ancEl && !visited.has(cur)) {
+    visited.add(cur);
+    if (isSelfInTopLayer(cur)) return '';
+    const cs = cur === target ? targetStyle : window.getComputedStyle(cur);
+    const pos = (cs.position || '').trim().toLowerCase();
+    if (pos && pos !== 'static') return '';
+    if (establishesStackingContext(cur, cs)) return '';
+    const parent = flatParentElement(cur);
+    if (parent === ancEl) {
+      directChildBranch = cur;
+      break;
+    }
+    cur = parent;
+  }
+  if (!directChildBranch) return '';
+
+  const nodes = safeChildNodes(ancEl);
+  let seenBranch = false;
+  let out = '';
+  for (let i = 0, len = nodes.length; i < len; i++) {
+    const ch = nodes[i];
+    if (!ch) continue;
+    if (ch === directChildBranch) {
+      seenBranch = true;
+      continue;
+    }
+    if (seenBranch && ch.nodeType === Node.TEXT_NODE) {
       const txt = safeTextContent(ch);
       if (txt) out += txt;
     }
@@ -838,19 +960,27 @@ const IDENTITY_METRICS: Readonly<TransformExpansionMetrics> = Object.freeze({
 
 function styleMayHaveTransform(cs: CSSStyleDeclaration): boolean {
   if (cs.transform && cs.transform !== 'none') return true;
-  const zoom = cs.getPropertyValue('zoom');
+  const ext = cs as CSSStyleDeclaration & {
+    zoom?: string;
+    scale?: string;
+    rotate?: string;
+    translate?: string;
+    offsetPath?: string;
+  };
+  const zoom = ext.zoom || cs.getPropertyValue('zoom');
   if (zoom && zoom !== '1' && zoom !== 'normal') return true;
-  const scale = cs.getPropertyValue('scale');
+  const scale = ext.scale || cs.getPropertyValue('scale');
   if (scale && scale !== 'none') return true;
-  const rotate = cs.getPropertyValue('rotate');
+  const rotate = ext.rotate || cs.getPropertyValue('rotate');
   if (rotate && rotate !== 'none') return true;
-  const translate = cs.getPropertyValue('translate');
+  const translate = ext.translate || cs.getPropertyValue('translate');
   if (translate && translate !== 'none') return true;
-  const perspective = cs.getPropertyValue('perspective');
+  const perspective = cs.perspective || cs.getPropertyValue('perspective');
   if (perspective && perspective !== 'none') return true;
-  const offsetPath = cs.getPropertyValue('offset-path');
+  const offsetPath = ext.offsetPath || cs.getPropertyValue('offset-path');
   if (offsetPath && offsetPath !== 'none') return true;
-  if (cs.getPropertyValue('transform-style') === 'preserve-3d') return true;
+  const ts = cs.transformStyle || cs.getPropertyValue('transform-style');
+  if (ts === 'preserve-3d') return true;
   return false;
 }
 
@@ -1341,7 +1471,8 @@ function getFilterCoverAlphaAtPoint(
         tag === 'OBJECT' ||
         tag === 'EMBED' ||
         SVG_PAINTABLE_TAGS.has(tag) ||
-        isNativePaintedControl(node, tag) ||
+        isNativePaintedControl(node, tag, cs) ||
+        (tag === 'SELECT' && safeSelectDisplayText(node).trim().length > 0) ||
         hasListItemMarkerImage(cs, node)
       ) {
         return true;
@@ -2269,9 +2400,23 @@ function hasReplacedImageContent(style: CSSStyleDeclaration): boolean {
   return CSS_IMAGE_VALUE_RE.test(raw);
 }
 
-function isNativePaintedControl(el: Element, tag: string): boolean {
+function isNativePaintedControl(
+  el: Element,
+  tag: string,
+  style?: CSSStyleDeclaration,
+): boolean {
   if (tag === 'PROGRESS' || tag === 'METER') return true;
   if (tag === 'AUDIO') return safeHasAttribute(el, 'controls');
+  if (tag === 'SELECT') {
+    const app = (
+      style?.appearance ||
+      style?.getPropertyValue('-webkit-appearance') ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    return app !== 'none';
+  }
   if (tag === 'INPUT') {
     return NATIVE_PAINTED_INPUT_TYPES.has(safeInputType(el));
   }
@@ -2380,35 +2525,47 @@ function getSvgStrokeCoverAlphaAtPoint(
   const strokeAlpha = strokeBase * strokeOpacity;
   if (strokeAlpha <= 0) return 0;
 
+  const metrics = precomputedMetrics ?? getTransformExpansionMetrics(style, el, false);
+  if (metrics.failClosed) return strokeAlpha;
+
+  const vectorEffect = (
+    (style as CSSStyleDeclaration & { vectorEffect?: string }).vectorEffect ||
+    style.getPropertyValue('vector-effect') ||
+    safeGetAttribute(el, 'vector-effect') ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  const nonScalingStroke = vectorEffect.includes('non-scaling-stroke');
+
   let scale = 1;
-  let failClosed = false;
-  let usedCtm = false;
-  try {
-    const svgEl = el as Element & { getScreenCTM?: () => DOMMatrix | null };
-    if (typeof svgEl.getScreenCTM === 'function') {
-      const ctm = svgEl.getScreenCTM();
-      if (ctm) {
-        const s = Math.max(Math.hypot(ctm.a, ctm.b), Math.hypot(ctm.c, ctm.d));
-        if (Number.isFinite(s) && s > 0) {
-          scale = s;
-          usedCtm = true;
-        } else {
-          failClosed = true;
+  if (nonScalingStroke) {
+    // non-scaling-stroke paints at unshrunk CSS pixel width under downscaled viewBox/transforms,
+    // while still expanding under zoom; keep scale >= 1 conservatively.
+    scale = Math.max(1, metrics.maxScale);
+  } else {
+    let usedCtm = false;
+    try {
+      const svgEl = el as Element & { getScreenCTM?: () => DOMMatrix | null };
+      if (typeof svgEl.getScreenCTM === 'function') {
+        const ctm = svgEl.getScreenCTM();
+        if (ctm) {
+          const s = matrix2dSpectralNorm(ctm.a, ctm.b, ctm.c, ctm.d);
+          if (Number.isFinite(s) && s > 0) {
+            scale = s;
+            usedCtm = true;
+          } else {
+            return strokeAlpha;
+          }
         }
       }
+    } catch {
+      // Fall back to CSS transform metrics
     }
-  } catch {
-    // Fall back to CSS transform metrics
-  }
-  if (!usedCtm && !failClosed) {
-    const metrics = precomputedMetrics ?? getTransformExpansionMetrics(style, el, false);
-    if (metrics.failClosed) {
-      failClosed = true;
-    } else {
+    if (!usedCtm) {
       scale = metrics.maxScale;
     }
   }
-  if (failClosed) return strokeAlpha;
 
   const join = (
     (style as CSSStyleDeclaration & { strokeLinejoin?: string }).strokeLinejoin ||
@@ -2459,7 +2616,7 @@ function getForegroundTextCoverAlphaAtPoint(
     return 0;
   } else {
     const tag = safeTagName(el).toUpperCase();
-    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
       text = safeControlValue(el);
     } else {
       text = safeDirectText(el);
@@ -2474,7 +2631,11 @@ function getForegroundTextCoverAlphaAtPoint(
   const effFontPx = fontSize * effScale;
   const hasBlockGlyph = SOLID_BLOCK_GLYPH_RE.test(nonWs);
 
-  if (!hasBlockGlyph && (!Number.isFinite(effFontPx) || effFontPx < MIN_OPAQUE_TEXT_COVER_FONT_PX)) {
+  if (
+    !hasBlockGlyph &&
+    !metrics.failClosed &&
+    (!Number.isFinite(effFontPx) || effFontPx < MIN_OPAQUE_TEXT_COVER_FONT_PX)
+  ) {
     return 0;
   }
   if (metrics.failClosed) return textAlpha;
@@ -2489,39 +2650,101 @@ function getForegroundTextCoverAlphaAtPoint(
   const ovY = (style.overflowY || style.overflow || 'visible').trim().toLowerCase();
   const clipsX = ovX === 'hidden' || ovX === 'clip' || ovX === 'scroll' || ovX === 'auto';
   const clipsY = ovY === 'hidden' || ovY === 'clip' || ovY === 'scroll' || ovY === 'auto';
+  const ws = (style.whiteSpace || '').trim().toLowerCase();
+  const ta = (style.textAlign || '').trim().toLowerCase();
+  const dir = (style.direction || '').trim().toLowerCase();
+  const alignsLeftward = ta === 'right' || ta === 'end' || ta === 'center' || dir === 'rtl';
+
+  const scroll =
+    !isPseudo && el && style.display !== 'contents' && (!clipsX || !clipsY)
+      ? safeScrollMetrics(el)
+      : null;
 
   let left = baseRect.left;
   let right = baseRect.right;
   if (!clipsX) {
     const tiRaw = Number.parseFloat(style.textIndent || '0');
     const textIndent = Number.isFinite(tiRaw) ? tiRaw * sx : 0;
-    const ws = (style.whiteSpace || '').trim().toLowerCase();
+    if (scroll && scroll.clientWidth > 0 && scroll.scrollWidth > scroll.clientWidth + 1) {
+      const scaledScrollW = scroll.scrollWidth * sx;
+      right = Math.max(right, baseRect.left + scaledScrollW);
+      if (alignsLeftward) {
+        left = Math.min(left, baseRect.right - scaledScrollW);
+      }
+    }
+    let maxTokenLen = 0;
+    let curRun = 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charCodeAt(i);
+      if (ch <= 32 || ch === 0xa0) {
+        if (curRun > maxTokenLen) maxTokenLen = curRun;
+        curRun = 0;
+      } else {
+        curRun++;
+      }
+    }
+    if (curRun > maxTokenLen) maxTokenLen = curRun;
+    const ow = (style.overflowWrap || style.wordWrap || '').trim().toLowerCase();
+    const wb = (style.wordBreak || '').trim().toLowerCase();
+    const breaksWords = ow === 'anywhere' || wb === 'break-all';
+    const hasTokenOverflowX =
+      !breaksWords && Math.min(200, maxTokenLen) * fontSize * 0.6 * sx > baseRect.width + 1;
+
     const allowOverflowX =
       baseRect.width < fontSize * sx ||
       hasBlockGlyph ||
+      hasTokenOverflowX ||
       ws.includes('nowrap') ||
       ws === 'pre' ||
       textIndent !== 0;
     if (allowOverflowX) {
-      const ta = (style.textAlign || '').trim().toLowerCase();
-      const dir = (style.direction || '').trim().toLowerCase();
-      if (ta === 'right' || ta === 'end' || ta === 'center' || dir === 'rtl') {
-        left = Math.min(left, baseRect.right - estW);
+      const overflowW = hasTokenOverflowX
+        ? Math.max(estW, Math.min(200, maxTokenLen) * fontSize * sx)
+        : estW;
+      if (alignsLeftward) {
+        left = Math.min(left, baseRect.right - overflowW);
       }
       if (textIndent < 0) {
         left = Math.min(left, baseRect.left + textIndent);
       }
-      right = Math.max(right, baseRect.left + Math.max(0, textIndent) + estW);
+      right = Math.max(right, baseRect.left + Math.max(0, textIndent) + overflowW);
     }
   }
 
   let top = baseRect.top;
   let bottom = baseRect.bottom;
-  if (!clipsY && baseRect.height < fontSize * 0.9 * sy) {
-    bottom = Math.max(bottom, baseRect.top + estH);
-    const lhRaw = Number.parseFloat(style.lineHeight || '');
-    if (baseRect.height <= 2 || (Number.isFinite(lhRaw) && lhRaw < fontSize * 0.8)) {
-      top = Math.min(top, baseRect.top - estH * 0.5);
+  if (!clipsY) {
+    if (scroll && scroll.clientHeight > 0 && scroll.scrollHeight > scroll.clientHeight + 1) {
+      bottom = Math.max(bottom, baseRect.top + scroll.scrollHeight * sy);
+    }
+    const preservesNewlines =
+      ws === 'pre' || ws === 'pre-wrap' || ws === 'pre-line' || ws === 'break-spaces';
+    if (preservesNewlines && text.includes('\n')) {
+      const explicitLines = Math.min(200, text.split('\n').length);
+      if (explicitLines > 1) {
+        bottom = Math.max(bottom, baseRect.top + explicitLines * fontSize * 1.2 * sy);
+      }
+    }
+    if (
+      (scroll === null || scroll.clientHeight === 0) &&
+      baseRect.width > 0 &&
+      !ws.includes('nowrap') &&
+      ws !== 'pre'
+    ) {
+      const estTextW = Math.min(200, nonWs.length) * fontSize * 0.55 * sx;
+      if (estTextW > baseRect.width * 1.5) {
+        const estLines = Math.ceil(estTextW / Math.max(1, baseRect.width));
+        if (estLines >= 2 && estLines * fontSize * 1.15 * sy > baseRect.height + 1) {
+          bottom = Math.max(bottom, baseRect.top + estLines * fontSize * 1.2 * sy);
+        }
+      }
+    }
+    if (baseRect.height < fontSize * 0.9 * sy) {
+      bottom = Math.max(bottom, baseRect.top + estH);
+      const lhRaw = Number.parseFloat(style.lineHeight || '');
+      if (baseRect.height <= 2 || (Number.isFinite(lhRaw) && lhRaw < fontSize * 0.8)) {
+        top = Math.min(top, baseRect.top - estH * 0.5);
+      }
     }
   }
 
@@ -2603,6 +2826,8 @@ function getDetailsContentPseudoHit(
   hostRect: DOMRect,
   cx: number,
   cy: number,
+  onlyNonHitTested = false,
+  hostSkippedByHitTest = false,
   precomputedHostMetrics?: Readonly<TransformExpansionMetrics>,
 ): { style: CSSStyleDeclaration; paintAlpha: number } | null {
   let dc: CSSStyleDeclaration;
@@ -2618,28 +2843,33 @@ function getDetailsContentPseudoHit(
   const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
   if (op <= 0) return null;
 
+  const dcPe = (dc.pointerEvents || hostStyle.pointerEvents).trim().toLowerCase();
+  const overflowOnly = onlyNonHitTested && dcPe !== 'none' && !hostSkippedByHitTest;
+
   const hostMetrics = precomputedHostMetrics ?? getTransformExpansionMetrics(hostStyle, el, false);
   const dcRect = computePseudoRect(el, hostRect, dc, '""', hostMetrics);
   const dcMetrics = extendTransformMetrics(hostMetrics, dc);
 
   let paintAlpha = 0;
-  const inside =
-    dcRect.width > 0 &&
-    dcRect.height > 0 &&
-    cx >= dcRect.left &&
-    cx <= dcRect.right &&
-    cy >= dcRect.top &&
-    cy <= dcRect.bottom;
-  if (inside && !isOutsideBorderRadius(dc, dcRect, cx, cy, dcMetrics)) {
-    paintAlpha = combineAlpha(paintAlpha, getColorAlpha(dc.backgroundColor || ''));
-    const bgImg = (dc.backgroundImage || '').trim().toLowerCase();
-    if (bgImg && bgImg !== 'none') paintAlpha = 1;
-    if (hasBackdropFilter(dc)) paintAlpha = 1;
-    paintAlpha = combineAlpha(paintAlpha, getInsetBoxShadowAlpha(dc.boxShadow || ''));
-    paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(dc, el, dcRect, cx, cy, true, dcMetrics));
-  }
-  if (hasOpaqueBorderImageAtPoint(dc, el, dcRect, cx, cy, false, true, dcMetrics)) {
-    paintAlpha = 1;
+  if (!overflowOnly) {
+    const inside =
+      dcRect.width > 0 &&
+      dcRect.height > 0 &&
+      cx >= dcRect.left &&
+      cx <= dcRect.right &&
+      cy >= dcRect.top &&
+      cy <= dcRect.bottom;
+    if (inside && !isOutsideBorderRadius(dc, dcRect, cx, cy, dcMetrics)) {
+      paintAlpha = combineAlpha(paintAlpha, getColorAlpha(dc.backgroundColor || ''));
+      const bgImg = (dc.backgroundImage || '').trim().toLowerCase();
+      if (bgImg && bgImg !== 'none') paintAlpha = 1;
+      if (hasBackdropFilter(dc)) paintAlpha = 1;
+      paintAlpha = combineAlpha(paintAlpha, getInsetBoxShadowAlpha(dc.boxShadow || ''));
+      paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(dc, el, dcRect, cx, cy, true, dcMetrics));
+    }
+    if (hasOpaqueBorderImageAtPoint(dc, el, dcRect, cx, cy, false, true, dcMetrics)) {
+      paintAlpha = 1;
+    }
   }
   paintAlpha = combineAlpha(
     paintAlpha,
@@ -3456,20 +3686,33 @@ function getTypographicPseudoAlphaAtPoint(
     const hasOwnStroke = hasNonZeroTextStrokeStyle(ps);
     const psFontSize = Number.parseFloat(ps.fontSize || hostStyle.fontSize || '16') || 16;
     const psTextAlpha = getForegroundTextAlpha(ps);
-    const hasOpaqueTextCover =
-      psTextAlpha > 0 &&
-      (SOLID_BLOCK_GLYPH_RE.test(effText) || psFontSize >= MIN_OPAQUE_TEXT_COVER_FONT_PX);
-    if (
-      bgAlpha <= 0 &&
-      !hasBgImg &&
-      !hasBf &&
-      !hasBs &&
-      !hasBorder &&
-      !hasBImg &&
-      !hasOwnTs &&
-      !hasOwnStroke &&
-      !hasOpaqueTextCover
-    ) {
+    const hasQuickPaint =
+      bgAlpha > 0 ||
+      hasBgImg ||
+      hasBf ||
+      hasBs ||
+      hasBorder ||
+      hasBImg ||
+      hasOwnTs ||
+      hasOwnStroke;
+    let hasOpaqueTextCover = false;
+    if (psTextAlpha > 0) {
+      if (SOLID_BLOCK_GLYPH_RE.test(effText)) {
+        hasOpaqueTextCover = true;
+      } else {
+        if (!hostMetrics) {
+          hostMetrics = getTransformExpansionMetrics(hostStyle, el, false);
+        }
+        const effScale = hostMetrics.rotated
+          ? hostMetrics.maxScale
+          : Math.max(hostMetrics.scaleX, hostMetrics.scaleY);
+        const effPsFontPx = psFontSize * effScale;
+        hasOpaqueTextCover =
+          hostMetrics.failClosed ||
+          (Number.isFinite(effPsFontPx) && effPsFontPx >= MIN_OPAQUE_TEXT_COVER_FONT_PX);
+      }
+    }
+    if (!hasQuickPaint && !hasOpaqueTextCover) {
       continue;
     }
 
@@ -3517,12 +3760,13 @@ function getTypographicPseudoAlphaAtPoint(
     let paintAlpha = 0;
     if (!overflowOnly) {
       const inside =
-        pseudoRect.width > 0 &&
-        pseudoRect.height > 0 &&
-        cx >= pseudoRect.left &&
-        cx <= pseudoRect.right &&
-        cy >= pseudoRect.top &&
-        cy <= pseudoRect.bottom;
+        hostMetrics.failClosed ||
+        (pseudoRect.width > 0 &&
+          pseudoRect.height > 0 &&
+          cx >= pseudoRect.left &&
+          cx <= pseudoRect.right &&
+          cy >= pseudoRect.top &&
+          cy <= pseudoRect.bottom);
       if (inside) {
         paintAlpha = combineAlpha(paintAlpha, bgAlpha);
         if (hasBgImg || hasBf) paintAlpha = 1;
@@ -3658,7 +3902,7 @@ function getOwnPaintAlphaAtPoint(
         tag === 'OBJECT' ||
         tag === 'EMBED' ||
         hasReplacedImageContent(style) ||
-        isNativePaintedControl(el, tag) ||
+        isNativePaintedControl(el, tag, style) ||
         hasListItemMarkerImage(style, el)
       ) {
         paintAlpha = 1;
@@ -4660,11 +4904,14 @@ function hasQuickOwnBoxPaint(style: CSSStyleDeclaration, tag: string, el: Elemen
   }
   if (SVG_PAINTABLE_TAGS.has(tag)) return true;
   if (hasReplacedImageContent(style)) return true;
-  if (isNativePaintedControl(el, tag)) return true;
+  if (isNativePaintedControl(el, tag, style)) return true;
   if (
     (tag === 'INPUT' || tag === 'TEXTAREA') &&
     (safeHasAttribute(el, 'placeholder') || safeControlValue(el).trim().length > 0)
   ) {
+    return true;
+  }
+  if (tag === 'SELECT' && safeSelectDisplayText(el).trim().length > 0) {
     return true;
   }
   return false;
@@ -5044,12 +5291,9 @@ function scanNonHitTestedCovers(
           ? ownOp
           : parentOpacity * ownOp;
 
-      const trDirect = style.transform;
-      const scDirect = (style as CSSStyleDeclaration & { scale?: string }).scale;
-      const elHasTransform =
-        Boolean(trDirect && trDirect !== 'none') ||
-        Boolean(scDirect && scDirect !== 'none' && scDirect !== '1');
-      const curTransformed = elInTopLayer ? elHasTransform : parentTransformed || elHasTransform;
+      const curTransformed = elInTopLayer
+        ? styleMayHaveTransform(style)
+        : parentTransformed || styleMayHaveTransform(style);
 
       if (subtreeOpacity > 0) {
         const vis = style.visibility;
@@ -5091,7 +5335,17 @@ function scanNonHitTestedCovers(
         const elFontSize = elOwnVisible ? Number.parseFloat(style.fontSize || '16') || 16 : 0;
         let hasCoverText = false;
         if (elOwnVisible) {
-          if (elFontSize >= MIN_OPAQUE_TEXT_COVER_FONT_PX || curTransformed) {
+          if (tag === 'SELECT') {
+            const st = safeSelectDisplayText(el);
+            if (
+              st.trim().length > 0 &&
+              (elFontSize >= MIN_OPAQUE_TEXT_COVER_FONT_PX ||
+                curTransformed ||
+                SOLID_BLOCK_GLYPH_RE.test(st))
+            ) {
+              hasCoverText = true;
+            }
+          } else if (elFontSize >= MIN_OPAQUE_TEXT_COVER_FONT_PX || curTransformed) {
             hasCoverText = hasDirectNonEmptyText(el);
           } else {
             const dt = safeDirectText(el);
@@ -5259,10 +5513,21 @@ function scanNonHitTestedCovers(
 
               let cachedOwnBoxCanOcclude: boolean | null = null;
               let cachedAncestorLiftedAboveOutline: boolean | null = null;
+              let cachedAncestorFollowingText: string | null = null;
+              const hasAncTextPaint =
+                elOwnVisible &&
+                (hasCoverText || hasTextShadow || hasTextDecoration || hasTextStroke);
 
               // Fast-skip benign ancestors (e.g. a form card with filter: drop-shadow()) before
-              // running per-point filter/paint evaluations when neither outline nor pseudos apply.
-              if (isAnc && !hasOutline && !checkPseudos && !hasDetailsContent) {
+              // running per-point filter/paint evaluations when neither outline, pseudos, details-content,
+              // nor ancestor text-cover properties apply.
+              if (
+                isAnc &&
+                !hasOutline &&
+                !checkPseudos &&
+                !hasDetailsContent &&
+                !hasAncTextPaint
+              ) {
                 cachedOwnBoxCanOcclude = ancestorObscuresNegativeZTarget(t.targetChain, el, style);
                 if (!cachedOwnBoxCanOcclude) {
                   continue;
@@ -5276,6 +5541,7 @@ function scanNonHitTestedCovers(
 
                 let paintAlpha = 0;
                 let ancestorOutlineAlpha = 0;
+                let ancestorTextAlpha = 0;
                 if (elOwnVisible) {
                   if (isNonHitTestedBox && hasOwnBoxPaint) {
                     const rect = getRect();
@@ -5337,6 +5603,80 @@ function scanNonHitTestedCovers(
                       getTransform(),
                     );
                   }
+                  if (isAnc && hasAncTextPaint) {
+                    if (cachedAncestorFollowingText === null) {
+                      cachedAncestorFollowingText = getAncestorFollowingDirectText(
+                        el,
+                        t.input,
+                        t.targetStyle,
+                        (n) => isSelfInTopLayer(n),
+                      );
+                    }
+                    if (cachedAncestorFollowingText.trim().length > 0) {
+                      const ancRect = getRect();
+                      const ancTransform = getTransform();
+                      if (hasCoverText) {
+                        ancestorTextAlpha = combineAlpha(
+                          ancestorTextAlpha,
+                          getForegroundTextCoverAlphaAtPoint(
+                            style,
+                            el,
+                            ancRect,
+                            p.cx,
+                            p.cy,
+                            false,
+                            cachedAncestorFollowingText,
+                            ancTransform,
+                          ),
+                        );
+                      }
+                      if (hasTextShadow) {
+                        ancestorTextAlpha = combineAlpha(
+                          ancestorTextAlpha,
+                          getTextShadowAlphaAtPoint(
+                            style,
+                            el,
+                            ancRect,
+                            p.cx,
+                            p.cy,
+                            false,
+                            true,
+                            ancTransform,
+                          ),
+                        );
+                      }
+                      if (hasTextDecoration) {
+                        ancestorTextAlpha = combineAlpha(
+                          ancestorTextAlpha,
+                          getTextDecorationCoverAlphaAtPoint(
+                            style,
+                            el,
+                            ancRect,
+                            p.cx,
+                            p.cy,
+                            false,
+                            true,
+                            ancTransform,
+                          ),
+                        );
+                      }
+                      if (hasTextStroke) {
+                        ancestorTextAlpha = combineAlpha(
+                          ancestorTextAlpha,
+                          getTextStrokeCoverAlphaAtPoint(
+                            style,
+                            el,
+                            ancRect,
+                            p.cx,
+                            p.cy,
+                            false,
+                            true,
+                            ancTransform,
+                          ),
+                        );
+                      }
+                    }
+                  }
                 } else if (hasFilter) {
                   paintAlpha = getFilterCoverAlphaAtPoint(
                     style,
@@ -5351,7 +5691,7 @@ function scanNonHitTestedCovers(
                 }
 
                 if (
-                  paintAlpha > 0 &&
+                  (paintAlpha > 0 || ancestorOutlineAlpha > 0 || ancestorTextAlpha > 0) &&
                   !isClippedAwayFromPoint(el, style, p.cx, p.cy, docEl, docBody, (n) =>
                     isSelfInTopLayer(n),
                   )
@@ -5364,12 +5704,19 @@ function scanNonHitTestedCovers(
                         : paintsAboveInSharedContext(t.targetChain, el, style);
                   }
                   let ownBoxCanOcclude = cachedOwnBoxCanOcclude;
-                  let occludingAlpha = paintAlpha;
+                  let occludingAlpha = ownBoxCanOcclude ? paintAlpha : 0;
+
+                  // Under CSS 2.1 Appendix E Step 7, an ancestor's direct text nodes following a
+                  // normal-flow target in tree order paint above the target.
+                  if (!ownBoxCanOcclude && isAnc && ancestorTextAlpha > 0) {
+                    ownBoxCanOcclude = true;
+                    occludingAlpha = combineAlpha(occludingAlpha, ancestorTextAlpha);
+                  }
 
                   // Under CSS 2.1 Appendix E Step 10, an ancestor's inward outline (outline-offset < 0)
                   // paints above normal-flow descendants unless target is in top layer or its outermost
                   // stacking context strictly inside `el` has an active positive z-index.
-                  if (!ownBoxCanOcclude && isAnc && ancestorOutlineAlpha > 0) {
+                  if (isAnc && ancestorOutlineAlpha > 0) {
                     if (cachedAncestorLiftedAboveOutline === null) {
                       let liftedAboveOutline = false;
                       let outerCtxInsideEl: { el: Element; style: CSSStyleDeclaration } | null = null;
@@ -5402,11 +5749,11 @@ function scanNonHitTestedCovers(
                     }
                     if (!cachedAncestorLiftedAboveOutline) {
                       ownBoxCanOcclude = true;
-                      occludingAlpha = ancestorOutlineAlpha;
+                      occludingAlpha = combineAlpha(occludingAlpha, ancestorOutlineAlpha);
                     }
                   }
 
-                  if (ownBoxCanOcclude) {
+                  if (ownBoxCanOcclude && occludingAlpha > 0) {
                     const effectiveAlpha = subtreeOpacity * occludingAlpha;
                     if (effectiveAlpha > 0.05) {
                       t.occluded = true;
@@ -5482,57 +5829,56 @@ function scanNonHitTestedCovers(
                     getRect(),
                     p.cx,
                     p.cy,
+                    true,
+                    missingFromHitTest,
                     getTransform(),
                   );
                   if (dcHit) {
-                    const dcPe = (dcHit.style.pointerEvents || style.pointerEvents).trim().toLowerCase();
-                    if (dcPe === 'none' || missingFromHitTest) {
-                      const effectiveDcAlpha = subtreeOpacity * dcHit.paintAlpha;
-                      if (
-                        effectiveDcAlpha > 0 &&
-                        !isClippedAwayFromPoint(
-                          el,
-                          dcHit.style,
-                          p.cx,
-                          p.cy,
-                          docEl,
-                          docBody,
-                          (n) => isSelfInTopLayer(n),
-                          true,
-                          style,
-                        ) &&
-                        (topLayerAboveTarget ||
-                          (isAnc
-                            ? isInsideDetailsSummary(el, t.input)
-                              ? pseudoPaintsAboveTarget(
-                                  t.targetChain,
-                                  el,
-                                  style,
-                                  '::after',
-                                  dcHit.style,
-                                  true,
-                                )
-                              : ancestorObscuresNegativeZTarget(t.targetChain, el, dcHit.style)
-                            : pseudoPaintsAboveTarget(
+                    const effectiveDcAlpha = subtreeOpacity * dcHit.paintAlpha;
+                    if (
+                      effectiveDcAlpha > 0 &&
+                      !isClippedAwayFromPoint(
+                        el,
+                        dcHit.style,
+                        p.cx,
+                        p.cy,
+                        docEl,
+                        docBody,
+                        (n) => isSelfInTopLayer(n),
+                        true,
+                        style,
+                      ) &&
+                      (topLayerAboveTarget ||
+                        (isAnc
+                          ? isInsideDetailsSummary(el, t.input)
+                            ? pseudoPaintsAboveTarget(
                                 t.targetChain,
                                 el,
                                 style,
                                 '::after',
                                 dcHit.style,
-                                false,
-                              )))
-                      ) {
-                        if (effectiveDcAlpha > 0.05) {
-                          t.occluded = true;
-                          activeCount--;
-                          break;
-                        }
-                        p.remainingTransmittance *= 1 - effectiveDcAlpha;
-                        if (p.remainingTransmittance < MIN_EFFECTIVE_OPACITY) {
-                          t.occluded = true;
-                          activeCount--;
-                          break;
-                        }
+                                true,
+                              )
+                            : ancestorObscuresNegativeZTarget(t.targetChain, el, dcHit.style)
+                          : pseudoPaintsAboveTarget(
+                              t.targetChain,
+                              el,
+                              style,
+                              '::after',
+                              dcHit.style,
+                              false,
+                            )))
+                    ) {
+                      if (effectiveDcAlpha > 0.05) {
+                        t.occluded = true;
+                        activeCount--;
+                        break;
+                      }
+                      p.remainingTransmittance *= 1 - effectiveDcAlpha;
+                      if (p.remainingTransmittance < MIN_EFFECTIVE_OPACITY) {
+                        t.occluded = true;
+                        activeCount--;
+                        break;
                       }
                     }
                   }
