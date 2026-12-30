@@ -5,7 +5,9 @@ import {
   hasActiveViewTransition,
   isElementVisible,
   isInputAccessibleAtPoint,
+  safeContains,
   safeDocumentBody,
+  safeFormAction,
   scanDocumentForFields,
 } from '@content/form-detector';
 import { DEFAULT_SETTINGS } from '@shared/types';
@@ -3503,6 +3505,215 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
     } finally {
       efpSpy.mockRestore();
       input.remove();
+    }
+  });
+
+  it('resists HTMLFormElement textContent/contains/action clobbering, shifted in-flow pseudos, ancestor grid ::before order, and thick -webkit-text-stroke covers', () => {
+    // 1. Clobbered <form> properties (textContent, contains, action) must not throw or skip later covers
+    const clobberedForm = document.createElement('form');
+    clobberedForm.setAttribute('action', 'https://example.test/login');
+    const tcClobber = document.createElement('input');
+    tcClobber.name = 'textContent';
+    const containsClobber = document.createElement('input');
+    containsClobber.name = 'contains';
+    const actionClobber = document.createElement('input');
+    actionClobber.name = 'action';
+    const btn = document.createElement('button');
+    document.body.appendChild(clobberedForm);
+    clobberedForm.append(tcClobber, containsClobber, actionClobber, btn);
+    Object.defineProperty(clobberedForm, 'textContent', { configurable: true, value: tcClobber });
+    Object.defineProperty(clobberedForm, 'contains', { configurable: true, value: containsClobber });
+    Object.defineProperty(clobberedForm, 'action', { configurable: true, value: actionClobber });
+    clobberedForm.style.textDecorationLine = 'line-through';
+    clobberedForm.style.setProperty('text-decoration-thickness', '600px');
+    mockRect(clobberedForm, 200, 40, 20, 20);
+
+    const input = document.createElement('input');
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 200, 40, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      expect(safeContains(clobberedForm, btn)).toBe(true);
+      expect(safeFormAction(clobberedForm)).toContain('https://example.test/login');
+      // Must not throw during scanNonHitTestedCovers even with clobbered form.textContent
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+
+      // Cover placed AFTER clobbered form must still block (scan must not abort on clobbered form)
+      const laterCover = document.createElement('div');
+      laterCover.style.position = 'fixed';
+      laterCover.style.pointerEvents = 'none';
+      laterCover.style.zIndex = '9999';
+      laterCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.appendChild(laterCover);
+      mockRect(laterCover, 300, 100, 80, 80);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      laterCover.remove();
+    } finally {
+      efpSpy.mockRestore();
+      clobberedForm.remove();
+      input.remove();
+    }
+
+    // 2. In-flow ::after with negative margin-top over child input in fixed-height block container
+    const blkHost = document.createElement('div');
+    const blkInput = document.createElement('input');
+    blkInput.type = 'password';
+    blkHost.appendChild(blkInput);
+    document.body.appendChild(blkHost);
+    mockRect(blkHost, 200, 40, 100, 100);
+    mockRect(blkInput, 200, 40, 100, 100);
+    const efpBlk = vi.spyOn(document, 'elementFromPoint').mockReturnValue(blkInput);
+    const origGcs = window.getComputedStyle.bind(window);
+    const blkPseudoSpy = vi
+      .spyOn(window, 'getComputedStyle')
+      .mockImplementation((el: Element, pseudo?: string | null) => {
+        if (el === blkHost && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            position: 'static',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            width: '200px',
+            height: '40px',
+            marginTop: '-40px',
+            marginLeft: '0px',
+            marginRight: '0px',
+            marginBottom: '0px',
+            paddingTop: '0px',
+            paddingRight: '0px',
+            paddingBottom: '0px',
+            paddingLeft: '0px',
+            borderTopWidth: '0px',
+            borderRightWidth: '0px',
+            borderBottomWidth: '0px',
+            borderLeftWidth: '0px',
+            borderTopStyle: 'none',
+            borderRightStyle: 'none',
+            borderBottomStyle: 'none',
+            borderLeftStyle: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            outlineStyle: 'none',
+            textShadow: 'none',
+            filter: 'none',
+            transform: 'none',
+            boxSizing: 'border-box',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        return origGcs(el, pseudo);
+      });
+    try {
+      expect(isInputAccessibleAtPoint(blkInput)).toBe(false);
+    } finally {
+      blkPseudoSpy.mockRestore();
+      efpBlk.mockRestore();
+      blkHost.remove();
+    }
+
+    // 3. Ancestor grid ::before with higher CSS order paints above child input
+    const gridHost = document.createElement('div');
+    gridHost.style.display = 'grid';
+    const gridInput = document.createElement('input');
+    gridInput.type = 'password';
+    gridInput.style.order = '0';
+    gridHost.appendChild(gridInput);
+    document.body.appendChild(gridHost);
+    mockRect(gridHost, 200, 40, 100, 100);
+    mockRect(gridInput, 200, 40, 100, 100);
+    let beforeOrder = '10';
+    const efpGrid = vi.spyOn(document, 'elementFromPoint').mockReturnValue(gridInput);
+    const gridPseudoSpy = vi
+      .spyOn(window, 'getComputedStyle')
+      .mockImplementation((el: Element, pseudo?: string | null) => {
+        if (el === gridHost && pseudo === '::before') {
+          return {
+            content: '""',
+            display: 'block',
+            position: 'static',
+            order: beforeOrder,
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            width: '200px',
+            height: '40px',
+            marginTop: '0px',
+            marginLeft: '0px',
+            marginRight: '0px',
+            marginBottom: '0px',
+            paddingTop: '0px',
+            paddingRight: '0px',
+            paddingBottom: '0px',
+            paddingLeft: '0px',
+            borderTopWidth: '0px',
+            borderRightWidth: '0px',
+            borderBottomWidth: '0px',
+            borderLeftWidth: '0px',
+            borderTopStyle: 'none',
+            borderRightStyle: 'none',
+            borderBottomStyle: 'none',
+            borderLeftStyle: 'none',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            outlineStyle: 'none',
+            textShadow: 'none',
+            filter: 'none',
+            transform: 'none',
+            boxSizing: 'border-box',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        return origGcs(el, pseudo);
+      });
+    try {
+      expect(isInputAccessibleAtPoint(gridInput)).toBe(false);
+      beforeOrder = '-1';
+      expect(isInputAccessibleAtPoint(gridInput)).toBe(true);
+    } finally {
+      gridPseudoSpy.mockRestore();
+      efpGrid.mockRestore();
+      gridHost.remove();
+    }
+
+    // 4. Thick -webkit-text-stroke cover blocks, while thin 1px decorative stroke stays allowed
+    const strokeInput = document.createElement('input');
+    strokeInput.type = 'password';
+    document.body.appendChild(strokeInput);
+    mockRect(strokeInput, 200, 40, 100, 100);
+    const efpStroke = vi.spyOn(document, 'elementFromPoint').mockReturnValue(strokeInput);
+    try {
+      const thickStroke = document.createElement('div');
+      thickStroke.style.position = 'fixed';
+      thickStroke.style.pointerEvents = 'none';
+      thickStroke.style.zIndex = '9999';
+      thickStroke.style.setProperty('-webkit-text-stroke-width', '120px');
+      thickStroke.style.setProperty('-webkit-text-stroke-color', 'rgb(255, 255, 255)');
+      thickStroke.textContent = 'X';
+      document.body.appendChild(thickStroke);
+      mockRect(thickStroke, 200, 40, 100, 100);
+      expect(isInputAccessibleAtPoint(strokeInput)).toBe(false);
+      thickStroke.remove();
+
+      const thinStroke = document.createElement('span');
+      thinStroke.style.position = 'fixed';
+      thinStroke.style.pointerEvents = 'none';
+      thinStroke.style.zIndex = '9999';
+      thinStroke.style.setProperty('-webkit-text-stroke-width', '1px');
+      thinStroke.style.setProperty('-webkit-text-stroke-color', 'rgb(0, 0, 0)');
+      thinStroke.textContent = 'Label';
+      document.body.appendChild(thinStroke);
+      mockRect(thinStroke, 200, 40, 100, 100);
+      expect(isInputAccessibleAtPoint(strokeInput)).toBe(true);
+      thinStroke.remove();
+    } finally {
+      efpStroke.mockRestore();
+      strokeInput.remove();
     }
   });
 });

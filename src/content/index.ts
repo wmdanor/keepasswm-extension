@@ -18,7 +18,9 @@ import {
   fillInputValue,
   isInputAccessibleAtPoint,
   isSideButton,
+  safeContains,
   safeDocumentBody,
+  safeFormAction,
   scanDocumentForFields,
   type DetectedCredentialGroup,
   type DetectedField,
@@ -127,6 +129,16 @@ function recordInputAccessibilitySample(
   }
 }
 
+function resetPresentationFailure(ts: number): void {
+  lastOverlaySampleAt = ts;
+  lastOverlayPresented = false;
+  lastSampledEvent = null;
+  popoverChangedAt = ts;
+  saveCardShownAt = ts;
+  lastAccessibleInputs = new Set();
+  inputVisibleSince = new WeakMap();
+}
+
 function sampleOverlayPresentation(
   now = Date.now(),
   checkInputs = true,
@@ -135,36 +147,43 @@ function sampleOverlayPresentation(
   if (!state.popoverOpen && !state.pendingSave) {
     return false;
   }
-  if (lastOverlaySampleAt > 0 && now - lastOverlaySampleAt > MAX_OVERLAY_SAMPLE_GAP_MS) {
-    popoverChangedAt = now;
-    saveCardShownAt = now;
-    inputVisibleSince = new WeakMap();
-  }
-
-  const presented = overlay.isPresentedToUser();
-  lastOverlaySampleAt = Date.now();
-  lastOverlayPresented = presented;
-  lastSampledEvent = event;
-
-  if (!presented) {
-    popoverChangedAt = lastOverlaySampleAt;
-    saveCardShownAt = lastOverlaySampleAt;
-    lastAccessibleInputs = new Set();
-    inputVisibleSince = new WeakMap();
-    return false;
-  }
-
-  if (checkInputs && state.popoverOpen && state.activeField) {
-    if (lastInputSampleAt > 0 && now - lastInputSampleAt > MAX_INPUT_SAMPLE_GAP_MS) {
+  try {
+    if (lastOverlaySampleAt > 0 && now - lastOverlaySampleAt > MAX_OVERLAY_SAMPLE_GAP_MS) {
+      popoverChangedAt = now;
+      saveCardShownAt = now;
       inputVisibleSince = new WeakMap();
     }
-    const inputs = collectGroupInputs(state.activeField.group, state.activeField.input);
-    const t0 = performance.now();
-    const accessible = checkInputsAccessible(inputs, overlay.getHostElement());
-    lastInputScanDurationMs = performance.now() - t0;
-    recordInputAccessibilitySample(inputs, accessible, Date.now(), state.activeField.input);
+
+    const presented = overlay.isPresentedToUser();
+    const sampleTs = Date.now();
+    if (!presented) {
+      resetPresentationFailure(sampleTs);
+      return false;
+    }
+
+    if (checkInputs && state.popoverOpen && state.activeField) {
+      if (lastInputSampleAt > 0 && now - lastInputSampleAt > MAX_INPUT_SAMPLE_GAP_MS) {
+        inputVisibleSince = new WeakMap();
+      }
+      const inputs = collectGroupInputs(state.activeField.group, state.activeField.input);
+      const t0 = performance.now();
+      const accessible = checkInputsAccessible(inputs, overlay.getHostElement());
+      lastInputScanDurationMs = performance.now() - t0;
+      recordInputAccessibilitySample(inputs, accessible, Date.now(), state.activeField.input);
+      if (!overlay.isPresentedToUser()) {
+        resetPresentationFailure(Date.now());
+        return false;
+      }
+    }
+
+    lastOverlaySampleAt = Date.now();
+    lastOverlayPresented = true;
+    lastSampledEvent = event;
+    return true;
+  } catch {
+    resetPresentationFailure(Date.now());
+    return false;
   }
-  return true;
 }
 
 function ensurePresentationMonitor(): void {
@@ -176,16 +195,19 @@ function ensurePresentationMonitor(): void {
   const tick = () => {
     monitorTimer = null;
     if (!state.popoverOpen && !state.pendingSave) return;
-    const now = Date.now();
-    const inputPaceMs = Math.max(
-      PRESENTATION_SAMPLE_MS,
-      Math.min(150, Math.ceil(lastInputScanDurationMs * 2)),
-    );
-    const shouldCheckInputs =
-      state.popoverOpen && (lastInputSampleAt === 0 || now - lastInputSampleAt >= inputPaceMs);
-    sampleOverlayPresentation(now, shouldCheckInputs);
-    if (state.popoverOpen || state.pendingSave) {
-      monitorTimer = setTimeout(tick, PRESENTATION_SAMPLE_MS);
+    try {
+      const now = Date.now();
+      const inputPaceMs = Math.max(
+        PRESENTATION_SAMPLE_MS,
+        Math.min(150, Math.ceil(lastInputScanDurationMs * 2)),
+      );
+      const shouldCheckInputs =
+        state.popoverOpen && (lastInputSampleAt === 0 || now - lastInputSampleAt >= inputPaceMs);
+      sampleOverlayPresentation(now, shouldCheckInputs);
+    } finally {
+      if (state.popoverOpen || state.pendingSave) {
+        monitorTimer = setTimeout(tick, PRESENTATION_SAMPLE_MS);
+      }
     }
   };
   monitorTimer = setTimeout(tick, PRESENTATION_SAMPLE_MS);
@@ -286,10 +308,16 @@ function evaluateDeliberateFill(
     if (!lastOverlayPresented || now - popoverChangedAt < MIN_REACTION_MS) return null;
   }
   const inputs = collectGroupInputs(group, fieldInput);
-  const accessible =
-    state.activeField?.input === fieldInput && lastAccessibleInputs.size > 0
-      ? lastAccessibleInputs
-      : checkInputsAccessible(inputs, overlay.getHostElement());
+  let accessible: Set<HTMLInputElement>;
+  try {
+    accessible =
+      state.activeField?.input === fieldInput && lastAccessibleInputs.size > 0
+        ? lastAccessibleInputs
+        : checkInputsAccessible(inputs, overlay.getHostElement());
+  } catch {
+    resetPresentationFailure(Date.now());
+    return null;
+  }
   const verified = new Set<HTMLInputElement>();
   for (const inp of inputs) {
     const since = inputVisibleSince.get(inp);
@@ -471,10 +499,8 @@ function captureCredentialsFromGroup(group: DetectedCredentialGroup): void {
   const password = group.passwordField?.value ?? '';
   if (!password) return;
   const login = group.usernameField?.value?.trim() ?? '';
-  const submitUrl =
-    group.container instanceof HTMLFormElement && group.container.action
-      ? group.container.action
-      : window.location.href;
+  const formAction = safeFormAction(group.container);
+  const submitUrl = formAction || window.location.href;
 
   void sendBg<PendingSavePrompt | null>({
     type: 'CAPTURE_SUBMITTED_LOGIN',
@@ -816,7 +842,7 @@ document.addEventListener(
       if (
         (f.kind === 'password' || f.kind === 'new-password') &&
         f.input.value.length > 0 &&
-        f.group.container.contains(btn)
+        safeContains(f.group.container, btn)
       ) {
         captureCredentialsFromGroup(f.group);
         break;
