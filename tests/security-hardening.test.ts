@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShadowOverlayHost, type OverlayCallbacks, type OverlayState } from '@content/autofill-ui';
 import {
   checkInputsAccessible,
+  hasActiveViewTransition,
   isElementVisible,
   isInputAccessibleAtPoint,
+  safeDocumentBody,
   scanDocumentForFields,
 } from '@content/form-detector';
 import { DEFAULT_SETTINGS } from '@shared/types';
@@ -3230,6 +3232,273 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       } finally {
         typoSpy.mockRestore();
         typoHost.remove();
+      }
+    } finally {
+      efpSpy.mockRestore();
+      input.remove();
+    }
+  });
+
+  it('fails closed during active View Transitions in both overlay presentation and input accessibility', () => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 220, 34, 100, 100);
+
+    const host = new ShadowOverlayHost();
+    host.ensureMounted('light');
+
+    const prevDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'activeViewTransition');
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      expect(hasActiveViewTransition(document)).toBe(false);
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+      expect(host.isPresentedToUser()).toBe(true);
+
+      Object.defineProperty(Document.prototype, 'activeViewTransition', {
+        configurable: true,
+        get: () => ({ finished: Promise.resolve() }),
+      });
+      expect(hasActiveViewTransition(document)).toBe(true);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      expect(host.isPresentedToUser()).toBe(false);
+
+      // DOM clobbering (element named activeViewTransition) must not trigger false positives or override prototype getter
+      Object.defineProperty(Document.prototype, 'activeViewTransition', {
+        configurable: true,
+        get: () => null,
+      });
+      const clobber = document.createElement('img');
+      clobber.setAttribute('name', 'activeViewTransition');
+      document.body.appendChild(clobber);
+      try {
+        expect(hasActiveViewTransition(document)).toBe(false);
+        expect(isInputAccessibleAtPoint(input)).toBe(true);
+      } finally {
+        clobber.remove();
+      }
+    } finally {
+      if (prevDesc) {
+        Object.defineProperty(Document.prototype, 'activeViewTransition', prevDesc);
+      } else {
+        delete (Document.prototype as unknown as Record<string, unknown>).activeViewTransition;
+      }
+      efpSpy.mockRestore();
+      host.renderState(
+        {
+          fields: [],
+          activeField: null,
+          popoverOpen: false,
+          showGeneratorInPopover: false,
+          loadingEntries: false,
+          entries: [],
+          status: null,
+          settings: { ...DEFAULT_SETTINGS, showInlineIcon: false },
+          pendingSave: null,
+          savingPending: false,
+          saveError: null,
+          activeIndex: 0,
+        },
+        makeCallbacks(),
+      );
+      input.remove();
+    }
+  });
+
+  it('rejects center-pinhole occlusion via multi-point interior sampling while allowing edge icons', () => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    document.body.appendChild(input);
+    // Input rect: left=100..300 (w=200), top=100..136 (h=36), center=(200, 118)
+    mockRect(input, 200, 36, 100, 100);
+
+    const cover = document.createElement('div');
+    document.body.appendChild(cover);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockImplementation((x, y) => {
+      // Simulate 4 quadrant covers leaving only a 2x2px pinhole around center (200, 118)
+      if (Math.abs(x - 200) <= 1 && Math.abs(y - 118) <= 1) return input;
+      return cover;
+    });
+    try {
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+    } finally {
+      efpSpy.mockRestore();
+    }
+
+    // Legitimate leading left icon (100..132) and trailing right password-toggle icon (256..300) stay outside sample points
+    const edgeIcon = document.createElement('button');
+    document.body.appendChild(edgeIcon);
+    const edgeSpy = vi.spyOn(document, 'elementFromPoint').mockImplementation((x) => {
+      if (x <= 132 || x >= 256) return edgeIcon;
+      return input;
+    });
+    try {
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+    } finally {
+      edgeSpy.mockRestore();
+      edgeIcon.remove();
+      cover.remove();
+      input.remove();
+    }
+  });
+
+  it('honors Flex/Grid CSS order paint inversion and detects replaced content, column-rule, native controls, list-style-image, thick text-decoration, and safeDocumentBody', () => {
+    // 1. Flex/Grid CSS order paint-order inversion (including through display:contents)
+    const flexBox = document.createElement('div');
+    flexBox.style.display = 'flex';
+    const contentsWrap = document.createElement('div');
+    contentsWrap.style.display = 'contents';
+    const flexCover = document.createElement('div');
+    flexCover.style.position = 'relative';
+    flexCover.style.order = '2';
+    flexCover.style.pointerEvents = 'none';
+    flexCover.style.backgroundColor = 'rgb(255, 0, 0)';
+    contentsWrap.appendChild(flexCover);
+    const flexInput = document.createElement('input');
+    flexInput.type = 'password';
+    flexInput.style.position = 'relative';
+    flexInput.style.order = '1';
+    flexBox.appendChild(contentsWrap);
+    flexBox.appendChild(flexInput);
+    document.body.appendChild(flexBox);
+    mockRect(flexBox, 300, 100, 80, 80);
+    mockRect(flexCover, 220, 36, 100, 100);
+    mockRect(flexInput, 220, 36, 100, 100);
+
+    const efpFlex = vi.spyOn(document, 'elementFromPoint').mockReturnValue(flexInput);
+    try {
+      expect(isInputAccessibleAtPoint(flexInput)).toBe(false);
+      // When cover has a lower order than the input, it paints behind the input
+      flexCover.style.order = '0';
+      expect(isInputAccessibleAtPoint(flexInput)).toBe(true);
+    } finally {
+      efpFlex.mockRestore();
+      flexBox.remove();
+    }
+
+    // 2. Opaque CSS/HTML paint primitives
+    const input = document.createElement('input');
+    input.id = 'paint-primitives-pw';
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 220, 36, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      // 2a. Replaced element content: url(...)
+      const rep = document.createElement('div');
+      rep.style.position = 'fixed';
+      rep.style.pointerEvents = 'none';
+      rep.style.zIndex = '9999';
+      rep.style.content = 'url("data:image/svg+xml,<svg/>")';
+      document.body.appendChild(rep);
+      mockRect(rep, 300, 100, 80, 80);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      rep.remove();
+
+      // 2b. Multi-column column-rule
+      const col = document.createElement('div');
+      col.style.position = 'fixed';
+      col.style.pointerEvents = 'none';
+      col.style.zIndex = '9999';
+      col.style.setProperty('column-count', '2');
+      col.style.setProperty('column-rule-style', 'solid');
+      col.style.setProperty('column-rule-width', '400px');
+      col.style.setProperty('column-rule-color', 'rgb(255, 0, 0)');
+      document.body.appendChild(col);
+      mockRect(col, 40, 60, 90, 180);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      col.remove();
+
+      // 2c. Native-painted form controls (<input type="color">, <progress>, <meter>)
+      for (const makeCtrl of [
+        () => {
+          const el = document.createElement('input');
+          el.type = 'color';
+          return el;
+        },
+        () => document.createElement('progress'),
+        () => document.createElement('meter'),
+      ]) {
+        const ctrl = makeCtrl();
+        ctrl.style.position = 'fixed';
+        ctrl.style.pointerEvents = 'none';
+        ctrl.style.zIndex = '9999';
+        document.body.appendChild(ctrl);
+        mockRect(ctrl, 300, 100, 80, 80);
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+        ctrl.remove();
+      }
+
+      // 2d. display: list-item with list-style-image: url(...) (pointer-events: none outside marker)
+      const li = document.createElement('div');
+      li.style.display = 'list-item';
+      li.style.position = 'fixed';
+      li.style.pointerEvents = 'none';
+      li.style.zIndex = '9999';
+      li.style.setProperty('list-style-image', 'url("data:image/svg+xml,<svg/>")');
+      document.body.appendChild(li);
+      mockRect(li, 10, 36, 100, 330);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      li.remove();
+
+      // Normal pointer-events:auto list-item with custom bullet elsewhere in viewport must NOT block
+      const benignLi = document.createElement('li');
+      benignLi.style.display = 'list-item';
+      benignLi.style.setProperty('list-style-image', 'url("data:image/svg+xml,<svg/>")');
+      document.body.appendChild(benignLi);
+      mockRect(benignLi, 120, 20, 500, 20);
+      const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: (x: number, y: number) => (y >= 500 ? [benignLi] : [input]),
+      });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(true);
+      } finally {
+        if (prevEfps) Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+        else delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+        benignLi.remove();
+      }
+
+      // 2e. Thick opaque text-decoration cover blocks, while thin underline on floating text does not
+      const thickTd = document.createElement('div');
+      thickTd.style.position = 'fixed';
+      thickTd.style.pointerEvents = 'none';
+      thickTd.style.zIndex = '9999';
+      thickTd.style.textDecorationLine = 'line-through';
+      thickTd.style.setProperty('text-decoration-thickness', '600px');
+      thickTd.style.setProperty('text-decoration-color', 'rgb(255, 0, 0)');
+      thickTd.textContent = 'Cover';
+      document.body.appendChild(thickTd);
+      mockRect(thickTd, 220, 36, 100, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      thickTd.remove();
+
+      const thinTd = document.createElement('span');
+      thinTd.style.position = 'fixed';
+      thinTd.style.pointerEvents = 'none';
+      thinTd.style.zIndex = '9999';
+      thinTd.style.fontSize = '14px';
+      thinTd.style.textDecorationLine = 'underline';
+      thinTd.style.setProperty('text-decoration-thickness', 'auto');
+      thinTd.style.setProperty('text-decoration-color', 'rgb(0, 0, 0)');
+      thinTd.textContent = 'Placeholder';
+      document.body.appendChild(thinTd);
+      mockRect(thinTd, 220, 36, 100, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+      thinTd.remove();
+
+      // 3. safeDocumentBody resists DOM clobbering
+      const realBody = document.body;
+      const clobberBody = document.createElement('img');
+      clobberBody.setAttribute('name', 'body');
+      document.body.appendChild(clobberBody);
+      try {
+        expect(safeDocumentBody(document)).toBe(realBody);
+      } finally {
+        clobberBody.remove();
       }
     } finally {
       efpSpy.mockRestore();

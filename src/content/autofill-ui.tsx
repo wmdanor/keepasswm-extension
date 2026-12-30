@@ -9,8 +9,10 @@ import type {
 } from '@shared/types';
 import {
   getColorAlpha,
+  hasActiveViewTransition,
   isElementUnaltered,
   isHostPaintTampered,
+  safeDocumentBody,
   safeDocumentElement,
   safeFullscreenElement,
   safeQuerySelectorAll,
@@ -554,7 +556,7 @@ function hasOtherTopLayerElement(root: Document | ShadowRoot, host: HTMLElement)
  * while letting clicks through. The browser does not say what is on top, so any of it counts.
  */
 function pageUsesTopLayer(host: HTMLElement): boolean {
-  if (safeFullscreenElement(document)) {
+  if (safeFullscreenElement(document) || hasActiveViewTransition(document)) {
     return true;
   }
   if (hasOtherTopLayerElement(document, host)) return true;
@@ -601,7 +603,7 @@ export class ShadowOverlayHost {
       shadow.appendChild(style);
       shadow.appendChild(mount);
 
-      (safeDocumentElement(document) || document.body)?.appendChild(host);
+      (safeDocumentElement(document) || safeDocumentBody(document))?.appendChild(host);
       this.hostEl = host;
       this.shadow = shadow;
       this.mountEl = mount;

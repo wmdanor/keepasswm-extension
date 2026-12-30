@@ -18,6 +18,7 @@ import {
   fillInputValue,
   isInputAccessibleAtPoint,
   isSideButton,
+  safeDocumentBody,
   scanDocumentForFields,
   type DetectedCredentialGroup,
   type DetectedField,
@@ -314,7 +315,7 @@ function scheduleScan(): void {
   scanScheduled = true;
   requestAnimationFrame(() => {
     scanScheduled = false;
-    if (!document.body) return;
+    if (!safeDocumentBody(document)) return;
     const fields = scanDocumentForFields(document, overlay.getHostElement());
     const activeStillValid =
       state.activeField && fields.some((f) => f.input === state.activeField?.input)
@@ -915,8 +916,9 @@ async function initContent(): Promise<void> {
     scheduleScan();
   });
 
-  if (document.body) {
-    observer.observe(document.body, {
+  const body = safeDocumentBody(document);
+  if (body) {
+    observer.observe(body, {
       childList: true,
       subtree: true,
       attributes: true,
