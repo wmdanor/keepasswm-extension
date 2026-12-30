@@ -111,10 +111,21 @@ const GET_FORM_ACTION =
   typeof HTMLFormElement !== 'undefined'
     ? Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'action')?.get
     : undefined;
+const GET_INPUT_VALUE =
+  typeof HTMLInputElement !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.get
+    : undefined;
+const GET_TEXTAREA_VALUE =
+  typeof HTMLTextAreaElement !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.get
+    : undefined;
 
 const CSS_PX_NUMBER_RE = /(-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)px\b/gi;
 const CSS_IMAGE_VALUE_RE =
   /\b(?:url|image-set|cross-fade|element|paint|repeating-linear-gradient|repeating-radial-gradient|repeating-conic-gradient|linear-gradient|radial-gradient|conic-gradient)\s*\(/i;
+// Block Elements (U+2580-U+259F), solid geometric squares/bars (■ ▬ ▮ ⬛ ⬜), and solid colored squares
+const SOLID_BLOCK_GLYPH_RE = /[\u2580-\u259F\u25A0\u25AC\u25AE\u2B1B\u2B1C]|\uD83D[\uDFE5-\uDFEB]/;
+const MIN_OPAQUE_TEXT_COVER_FONT_PX = 36;
 const NATIVE_PAINTED_INPUT_TYPES = new Set([
   'image',
   'color',
@@ -284,6 +295,35 @@ export function safeFormAction(el: Element): string {
   } catch {
     return '';
   }
+}
+
+function safeControlValue(el: Element): string {
+  try {
+    if (typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement) {
+      const val = GET_INPUT_VALUE ? GET_INPUT_VALUE.call(el) : el.value;
+      return typeof val === 'string' ? val : '';
+    }
+    if (typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement) {
+      const val = GET_TEXTAREA_VALUE ? GET_TEXTAREA_VALUE.call(el) : el.value;
+      return typeof val === 'string' ? val : '';
+    }
+  } catch {
+    // Ignore DOM errors
+  }
+  return '';
+}
+
+function safeDirectText(el: Element): string {
+  const nodes = safeChildNodes(el);
+  let out = '';
+  for (let i = 0, len = nodes.length; i < len; i++) {
+    const ch = nodes[i];
+    if (ch && ch.nodeType === Node.TEXT_NODE) {
+      const txt = safeTextContent(ch);
+      if (txt) out += txt;
+    }
+  }
+  return out;
 }
 
 function safeCompareDocumentPosition(a: Node, b: Node): number {
@@ -1289,6 +1329,7 @@ function getFilterCoverAlphaAtPoint(
       }
     }
     if (getInsetBoxShadowAlpha(cs.boxShadow || '') > 0) return true;
+    if (hasReplacedImageContent(cs) || hasMultiColumnRuleStyle(cs)) return true;
     if (node) {
       const tag = safeTagName(node).toUpperCase();
       if (
@@ -1299,12 +1340,14 @@ function getFilterCoverAlphaAtPoint(
         tag === 'VIDEO' ||
         tag === 'OBJECT' ||
         tag === 'EMBED' ||
-        SVG_PAINTABLE_TAGS.has(tag)
+        SVG_PAINTABLE_TAGS.has(tag) ||
+        isNativePaintedControl(node, tag) ||
+        hasListItemMarkerImage(cs, node)
       ) {
         return true;
       }
       for (const ch of Array.from(safeChildNodes(node))) {
-        if (ch.nodeType === Node.TEXT_NODE && (ch.textContent ?? '').trim().length > 0) {
+        if (ch.nodeType === Node.TEXT_NODE && safeTextContent(ch).trim().length > 0) {
           return true;
         }
       }
@@ -2075,7 +2118,7 @@ function unescapeCssString(raw: string): string {
   );
 }
 
-function getPseudoVisibleTextLength(content: string): number {
+function extractPseudoVisibleText(content: string): string {
   let text = '';
   let matchedQuote = false;
   for (const m of content.matchAll(/"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'/g)) {
@@ -2083,9 +2126,44 @@ function getPseudoVisibleTextLength(content: string): number {
     text += unescapeCssString(m[1] ?? m[2] ?? '');
   }
   if (!matchedQuote) {
-    return isPseudoImageContent(content) ? 0 : 1;
+    return isPseudoImageContent(content) ? '' : ' ';
   }
-  return text.replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, '').length;
+  return text.replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, '');
+}
+
+function getPseudoVisibleTextLength(content: string): number {
+  const extracted = extractPseudoVisibleText(content);
+  if (extracted === ' ') return 1;
+  return extracted.length;
+}
+
+function getForegroundTextAlpha(style: CSSStyleDeclaration): number {
+  const fillColor =
+    (style as CSSStyleDeclaration & { webkitTextFillColor?: string }).webkitTextFillColor ||
+    style.getPropertyValue('-webkit-text-fill-color') ||
+    style.color ||
+    '';
+  return getColorAlpha(fillColor);
+}
+
+function resolveLayoutRectForContents(
+  el: Element | null,
+  style: CSSStyleDeclaration,
+  rect: DOMRect,
+): DOMRect {
+  if (!el || style.display !== 'contents' || rect.width > 0 || rect.height > 0) {
+    return rect;
+  }
+  const visited = new Set<Element>([el]);
+  let cur: Element | null = flatParentElement(el);
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    if (window.getComputedStyle(cur).display !== 'contents') {
+      return safeBoundingClientRect(cur);
+    }
+    cur = flatParentElement(cur);
+  }
+  return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
 }
 
 function getTextShadowAlphaAtPoint(
@@ -2193,6 +2271,7 @@ function hasReplacedImageContent(style: CSSStyleDeclaration): boolean {
 
 function isNativePaintedControl(el: Element, tag: string): boolean {
   if (tag === 'PROGRESS' || tag === 'METER') return true;
+  if (tag === 'AUDIO') return safeHasAttribute(el, 'controls');
   if (tag === 'INPUT') {
     return NATIVE_PAINTED_INPUT_TYPES.has(safeInputType(el));
   }
@@ -2202,22 +2281,399 @@ function isNativePaintedControl(el: Element, tag: string): boolean {
 function hasListItemMarkerImage(style: CSSStyleDeclaration, el: Element): boolean {
   const disp = style.display;
   if (!disp || (disp !== 'list-item' && !disp.includes('list-item'))) return false;
-  const lsiDirect = style.listStyleImage;
-  const lsi = lsiDirect !== undefined ? lsiDirect : style.getPropertyValue('list-style-image');
+  const lsi = style.listStyleImage || style.getPropertyValue('list-style-image');
   if (lsi && lsi !== 'none') return true;
   try {
     const marker = window.getComputedStyle(el, '::marker');
-    if (marker && hasReplacedImageContent(marker)) return true;
+    if (marker) {
+      if (hasReplacedImageContent(marker)) return true;
+      const mContent = (marker.content || '').trim();
+      const markerAlpha = getForegroundTextAlpha(marker);
+      const markerFontSize = Number.parseFloat(marker.fontSize || style.fontSize || '16') || 16;
+      if (mContent && mContent !== 'normal' && mContent !== 'none') {
+        const mText = extractPseudoVisibleText(mContent);
+        if (
+          mText.length > 0 &&
+          markerAlpha > 0 &&
+          (SOLID_BLOCK_GLYPH_RE.test(mText) || markerFontSize >= MIN_OPAQUE_TEXT_COVER_FONT_PX)
+        ) {
+          return true;
+        }
+      } else {
+        const lst = (style.listStyleType || style.getPropertyValue('list-style-type') || '')
+          .trim()
+          .toLowerCase();
+        if (
+          lst !== 'none' &&
+          markerAlpha > 0 &&
+          markerFontSize >= MIN_OPAQUE_TEXT_COVER_FONT_PX
+        ) {
+          return true;
+        }
+      }
+    }
   } catch {
     // Ignore unsupported ::marker pseudo-element queries
   }
   return false;
 }
 
+function hasSvgStrokeStyle(style: CSSStyleDeclaration, el: Element): boolean {
+  const strokeRaw = (
+    (style as CSSStyleDeclaration & { stroke?: string }).stroke ||
+    style.getPropertyValue('stroke') ||
+    safeGetAttribute(el, 'stroke') ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  if (!strokeRaw || strokeRaw === 'none' || strokeRaw === 'transparent') return false;
+  const swRaw =
+    (style as CSSStyleDeclaration & { strokeWidth?: string }).strokeWidth ||
+    style.getPropertyValue('stroke-width') ||
+    safeGetAttribute(el, 'stroke-width') ||
+    '1';
+  const sw = Number.parseFloat(swRaw);
+  return !Number.isFinite(sw) || sw > 0;
+}
+
+function getSvgStrokeCoverAlphaAtPoint(
+  style: CSSStyleDeclaration,
+  el: Element,
+  tag: string,
+  rect: DOMRect,
+  cx: number,
+  cy: number,
+  precomputedMetrics?: Readonly<TransformExpansionMetrics>,
+): number {
+  if (!SVG_PAINTABLE_TAGS.has(tag)) return 0;
+  const strokeRaw = (
+    (style as CSSStyleDeclaration & { stroke?: string }).stroke ||
+    style.getPropertyValue('stroke') ||
+    safeGetAttribute(el, 'stroke') ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  if (!strokeRaw || strokeRaw === 'none' || strokeRaw === 'transparent') return 0;
+  const swParsed = Number.parseFloat(
+    (style as CSSStyleDeclaration & { strokeWidth?: string }).strokeWidth ||
+      style.getPropertyValue('stroke-width') ||
+      safeGetAttribute(el, 'stroke-width') ||
+      '1',
+  );
+  if (Number.isFinite(swParsed) && swParsed <= 0) return 0;
+  const strokeW = Number.isFinite(swParsed) ? swParsed : 1;
+
+  const strokeOpParsed = Number.parseFloat(
+    (
+      (style as CSSStyleDeclaration & { strokeOpacity?: string }).strokeOpacity ||
+      style.getPropertyValue('stroke-opacity') ||
+      safeGetAttribute(el, 'stroke-opacity') ||
+      '1'
+    ).trim(),
+  );
+  const strokeOpacity = Number.isFinite(strokeOpParsed)
+    ? Math.max(0, Math.min(1, strokeOpParsed))
+    : 1;
+  const strokeBase = strokeRaw.startsWith('url(') ? 1 : getColorAlpha(strokeRaw);
+  const strokeAlpha = strokeBase * strokeOpacity;
+  if (strokeAlpha <= 0) return 0;
+
+  let scale = 1;
+  let failClosed = false;
+  let usedCtm = false;
+  try {
+    const svgEl = el as Element & { getScreenCTM?: () => DOMMatrix | null };
+    if (typeof svgEl.getScreenCTM === 'function') {
+      const ctm = svgEl.getScreenCTM();
+      if (ctm) {
+        const s = Math.max(Math.hypot(ctm.a, ctm.b), Math.hypot(ctm.c, ctm.d));
+        if (Number.isFinite(s) && s > 0) {
+          scale = s;
+          usedCtm = true;
+        } else {
+          failClosed = true;
+        }
+      }
+    }
+  } catch {
+    // Fall back to CSS transform metrics
+  }
+  if (!usedCtm && !failClosed) {
+    const metrics = precomputedMetrics ?? getTransformExpansionMetrics(style, el, false);
+    if (metrics.failClosed) {
+      failClosed = true;
+    } else {
+      scale = metrics.maxScale;
+    }
+  }
+  if (failClosed) return strokeAlpha;
+
+  const join = (
+    (style as CSSStyleDeclaration & { strokeLinejoin?: string }).strokeLinejoin ||
+    style.getPropertyValue('stroke-linejoin') ||
+    safeGetAttribute(el, 'stroke-linejoin') ||
+    'miter'
+  )
+    .trim()
+    .toLowerCase();
+  const miterRaw = Number.parseFloat(
+    (style as CSSStyleDeclaration & { strokeMiterlimit?: string }).strokeMiterlimit ||
+      style.getPropertyValue('stroke-miterlimit') ||
+      safeGetAttribute(el, 'stroke-miterlimit') ||
+      '4',
+  );
+  const miter = Number.isFinite(miterRaw) && miterRaw > 1 ? Math.min(miterRaw, 10) : 1;
+  const factor = join === 'miter' ? miter : Math.SQRT2;
+  const halfExtent = (strokeW * scale * factor) / 2;
+
+  if (
+    cx >= rect.left - halfExtent &&
+    cx <= rect.right + halfExtent &&
+    cy >= rect.top - halfExtent &&
+    cy <= rect.bottom + halfExtent
+  ) {
+    return strokeAlpha;
+  }
+  return 0;
+}
+
+function getForegroundTextCoverAlphaAtPoint(
+  style: CSSStyleDeclaration,
+  el: Element | null,
+  rect: DOMRect,
+  cx: number,
+  cy: number,
+  isPseudo = false,
+  explicitText?: string,
+  precomputedMetrics?: Readonly<TransformExpansionMetrics>,
+): number {
+  const textAlpha = getForegroundTextAlpha(style);
+  if (textAlpha <= 0) return 0;
+
+  let text: string;
+  if (explicitText !== undefined) {
+    text = explicitText;
+  } else if (!el || isPseudo) {
+    return 0;
+  } else {
+    const tag = safeTagName(el).toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      text = safeControlValue(el);
+    } else {
+      text = safeDirectText(el);
+    }
+  }
+  const nonWs = text.replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, '');
+  if (nonWs.length === 0) return 0;
+
+  const metrics = precomputedMetrics ?? getTransformExpansionMetrics(style, el, isPseudo);
+  const fontSize = Number.parseFloat(style.fontSize || '16') || 16;
+  const effScale = metrics.rotated ? metrics.maxScale : Math.max(metrics.scaleX, metrics.scaleY);
+  const effFontPx = fontSize * effScale;
+  const hasBlockGlyph = SOLID_BLOCK_GLYPH_RE.test(nonWs);
+
+  if (!hasBlockGlyph && (!Number.isFinite(effFontPx) || effFontPx < MIN_OPAQUE_TEXT_COVER_FONT_PX)) {
+    return 0;
+  }
+  if (metrics.failClosed) return textAlpha;
+
+  const baseRect = isPseudo ? rect : resolveLayoutRectForContents(el, style, rect);
+  const sx = metrics.rotated ? metrics.maxScale : metrics.scaleX;
+  const sy = metrics.rotated ? metrics.maxScale : metrics.scaleY;
+  const estW = Math.min(200, nonWs.length) * fontSize * sx;
+  const estH = fontSize * 1.4 * sy;
+
+  const ovX = (style.overflowX || style.overflow || 'visible').trim().toLowerCase();
+  const ovY = (style.overflowY || style.overflow || 'visible').trim().toLowerCase();
+  const clipsX = ovX === 'hidden' || ovX === 'clip' || ovX === 'scroll' || ovX === 'auto';
+  const clipsY = ovY === 'hidden' || ovY === 'clip' || ovY === 'scroll' || ovY === 'auto';
+
+  let left = baseRect.left;
+  let right = baseRect.right;
+  if (!clipsX) {
+    const tiRaw = Number.parseFloat(style.textIndent || '0');
+    const textIndent = Number.isFinite(tiRaw) ? tiRaw * sx : 0;
+    const ws = (style.whiteSpace || '').trim().toLowerCase();
+    const allowOverflowX =
+      baseRect.width < fontSize * sx ||
+      hasBlockGlyph ||
+      ws.includes('nowrap') ||
+      ws === 'pre' ||
+      textIndent !== 0;
+    if (allowOverflowX) {
+      const ta = (style.textAlign || '').trim().toLowerCase();
+      const dir = (style.direction || '').trim().toLowerCase();
+      if (ta === 'right' || ta === 'end' || ta === 'center' || dir === 'rtl') {
+        left = Math.min(left, baseRect.right - estW);
+      }
+      if (textIndent < 0) {
+        left = Math.min(left, baseRect.left + textIndent);
+      }
+      right = Math.max(right, baseRect.left + Math.max(0, textIndent) + estW);
+    }
+  }
+
+  let top = baseRect.top;
+  let bottom = baseRect.bottom;
+  if (!clipsY && baseRect.height < fontSize * 0.9 * sy) {
+    bottom = Math.max(bottom, baseRect.top + estH);
+    const lhRaw = Number.parseFloat(style.lineHeight || '');
+    if (baseRect.height <= 2 || (Number.isFinite(lhRaw) && lhRaw < fontSize * 0.8)) {
+      top = Math.min(top, baseRect.top - estH * 0.5);
+    }
+  }
+
+  if (cx >= left && cx <= right && cy >= top && cy <= bottom) {
+    return textAlpha;
+  }
+  return 0;
+}
+
+function getPlaceholderPseudoAlphaAtPoint(
+  el: Element,
+  hostStyle: CSSStyleDeclaration,
+  rect: DOMRect,
+  cx: number,
+  cy: number,
+  precomputedMetrics?: Readonly<TransformExpansionMetrics>,
+): number {
+  const placeholder = safeGetAttribute(el, 'placeholder');
+  if (!placeholder) return 0;
+  let ph: CSSStyleDeclaration;
+  try {
+    ph = window.getComputedStyle(el, '::placeholder');
+  } catch {
+    return 0;
+  }
+  if (!ph || ph.display === 'none' || ph.visibility === 'hidden' || ph.visibility === 'collapse') {
+    return 0;
+  }
+  const rawOp = ph.opacity === '' ? 1 : Number(ph.opacity);
+  const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
+  if (op <= 0) return 0;
+
+  let alpha = 0;
+  const insideBox =
+    rect.width > 0 &&
+    rect.height > 0 &&
+    cx >= rect.left &&
+    cx <= rect.right &&
+    cy >= rect.top &&
+    cy <= rect.bottom;
+  if (insideBox) {
+    alpha = combineAlpha(alpha, getColorAlpha(ph.backgroundColor || ''));
+    const bgImg = (ph.backgroundImage || '').trim().toLowerCase();
+    if (bgImg && bgImg !== 'none') alpha = 1;
+    if (hasBackdropFilter(ph)) alpha = 1;
+    alpha = combineAlpha(alpha, getInsetBoxShadowAlpha(ph.boxShadow || ''));
+    alpha = combineAlpha(
+      alpha,
+      getBorderAlphaAtPoint(ph, el, rect, cx, cy, true, precomputedMetrics),
+    );
+  }
+  alpha = combineAlpha(
+    alpha,
+    getForegroundTextCoverAlphaAtPoint(ph, el, rect, cx, cy, true, placeholder, precomputedMetrics),
+  );
+  alpha = combineAlpha(
+    alpha,
+    getNonHitTestedOverflowPaintAlpha(
+      ph,
+      el,
+      rect,
+      cx,
+      cy,
+      true,
+      placeholder.trim().length > 0,
+      precomputedMetrics,
+    ),
+  );
+  // Ignore mirrored host styles in minimal DOM mocks when hostStyle already matches ph identically
+  if (ph === hostStyle && alpha > 0 && !hasAnyStylePaint(hostStyle)) {
+    return 0;
+  }
+  return op * alpha;
+}
+
+function getDetailsContentPseudoHit(
+  el: Element,
+  hostStyle: CSSStyleDeclaration,
+  hostRect: DOMRect,
+  cx: number,
+  cy: number,
+  precomputedHostMetrics?: Readonly<TransformExpansionMetrics>,
+): { style: CSSStyleDeclaration; paintAlpha: number } | null {
+  let dc: CSSStyleDeclaration;
+  try {
+    dc = window.getComputedStyle(el, '::details-content');
+  } catch {
+    return null;
+  }
+  if (!dc || dc === hostStyle || dc.display === 'none' || dc.visibility === 'hidden' || dc.visibility === 'collapse') {
+    return null;
+  }
+  const rawOp = dc.opacity === '' ? 1 : Number(dc.opacity);
+  const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
+  if (op <= 0) return null;
+
+  const hostMetrics = precomputedHostMetrics ?? getTransformExpansionMetrics(hostStyle, el, false);
+  const dcRect = computePseudoRect(el, hostRect, dc, '""', hostMetrics);
+  const dcMetrics = extendTransformMetrics(hostMetrics, dc);
+
+  let paintAlpha = 0;
+  const inside =
+    dcRect.width > 0 &&
+    dcRect.height > 0 &&
+    cx >= dcRect.left &&
+    cx <= dcRect.right &&
+    cy >= dcRect.top &&
+    cy <= dcRect.bottom;
+  if (inside && !isOutsideBorderRadius(dc, dcRect, cx, cy, dcMetrics)) {
+    paintAlpha = combineAlpha(paintAlpha, getColorAlpha(dc.backgroundColor || ''));
+    const bgImg = (dc.backgroundImage || '').trim().toLowerCase();
+    if (bgImg && bgImg !== 'none') paintAlpha = 1;
+    if (hasBackdropFilter(dc)) paintAlpha = 1;
+    paintAlpha = combineAlpha(paintAlpha, getInsetBoxShadowAlpha(dc.boxShadow || ''));
+    paintAlpha = combineAlpha(paintAlpha, getBorderAlphaAtPoint(dc, el, dcRect, cx, cy, true, dcMetrics));
+  }
+  if (hasOpaqueBorderImageAtPoint(dc, el, dcRect, cx, cy, false, true, dcMetrics)) {
+    paintAlpha = 1;
+  }
+  paintAlpha = combineAlpha(
+    paintAlpha,
+    getNonHitTestedOverflowPaintAlpha(dc, el, dcRect, cx, cy, true, false, dcMetrics),
+  );
+  if (paintAlpha <= 0) return null;
+  return { style: dc, paintAlpha: op * paintAlpha };
+}
+
+function isInsideDetailsSummary(detailsEl: Element, target: Element): boolean {
+  let summaryEl: Element | null = null;
+  const children = safeChildren(detailsEl);
+  for (let i = 0, len = children.length; i < len; i++) {
+    const child = children[i];
+    if (child && safeTagName(child).toUpperCase() === 'SUMMARY') {
+      summaryEl = child;
+      break;
+    }
+  }
+  if (!summaryEl) return false;
+  let cur: Element | null = target;
+  const visited = new Set<Element>();
+  while (cur && cur !== detailsEl && !visited.has(cur)) {
+    if (cur === summaryEl) return true;
+    visited.add(cur);
+    cur = flatParentElement(cur);
+  }
+  return false;
+}
+
 function hasMultiColumnRuleStyle(style: CSSStyleDeclaration): boolean {
-  const rsDirect = style.columnRuleStyle;
-  const ruleStyle =
-    rsDirect !== undefined ? rsDirect : style.getPropertyValue('column-rule-style').trim().toLowerCase();
+  const ruleStyle = (style.columnRuleStyle || style.getPropertyValue('column-rule-style'))
+    .trim()
+    .toLowerCase();
   if (!ruleStyle || ruleStyle === 'none' || ruleStyle === 'hidden') return false;
   const ruleWidth = Number.parseFloat(
     style.columnRuleWidth || style.getPropertyValue('column-rule-width') || '0',
@@ -2747,6 +3203,7 @@ function computePseudoRect(
         : (pos === 'fixed' ? cb.bottom : hostRect.bottom) - mb;
     pseudoRect = new DOMRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
   } else {
+    const baseHost = resolveLayoutRectForContents(el, window.getComputedStyle(el), hostRect);
     const dx =
       pos === 'relative' || pos === 'sticky'
         ? Number.isFinite(pl)
@@ -2770,10 +3227,10 @@ function computePseudoRect(
     const inlineTopOffset = isInline ? padTop + bTop : 0;
     const effW = Number.isFinite(bw) ? bw : autoW;
     const effH = Number.isFinite(bh) ? bh : autoH;
-    const width = Math.max(hostRect.width, effW);
-    const height = Math.max(hostRect.height, effH);
-    const startLeft = hostRect.left + dx + ml;
-    const startTop = hostRect.top + dy + mt - inlineTopOffset;
+    const width = Math.max(baseHost.width, effW);
+    const height = Math.max(baseHost.height, effH);
+    const startLeft = baseHost.left + dx + ml;
+    const startTop = baseHost.top + dy + mt - inlineTopOffset;
     let minLeft = startLeft;
     let maxRight = startLeft + width;
     let minTop = startTop;
@@ -2783,19 +3240,19 @@ function computePseudoRect(
     // margin-left: -200px in flex, or relative top: -40px). Cover the union of start-edge,
     // end-aligned, and far-edge origins.
     if (dx !== 0 || dy !== 0 || ml !== 0 || mr !== 0 || mt !== 0 || mb !== 0) {
-      const endAnchorLeft = hostRect.right - effW + dx + ml - Math.max(0, -mr);
-      const farLeft = hostRect.right + dx + ml;
+      const endAnchorLeft = baseHost.right - effW + dx + ml - Math.max(0, -mr);
+      const farLeft = baseHost.right + dx + ml;
       minLeft = Math.min(minLeft, endAnchorLeft, farLeft);
-      maxRight = Math.max(maxRight, endAnchorLeft + effW, farLeft + effW, hostRect.right + dx - mr);
+      maxRight = Math.max(maxRight, endAnchorLeft + effW, farLeft + effW, baseHost.right + dx - mr);
 
-      const endAnchorTop = hostRect.bottom - effH + dy + mt - inlineTopOffset - Math.max(0, -mb);
-      const farTop = hostRect.bottom + dy + mt - inlineTopOffset;
+      const endAnchorTop = baseHost.bottom - effH + dy + mt - inlineTopOffset - Math.max(0, -mb);
+      const farTop = baseHost.bottom + dy + mt - inlineTopOffset;
       minTop = Math.min(minTop, endAnchorTop, farTop);
       maxBottom = Math.max(
         maxBottom,
         endAnchorTop + effH,
         farTop + effH,
-        hostRect.bottom + dy - mb,
+        baseHost.bottom + dy - mb,
       );
     }
     pseudoRect = new DOMRect(
@@ -2861,7 +3318,8 @@ function getOpaquePseudosAtPoint(
     if (op <= 0 || (!allowLowOpacity && op <= 0.05)) continue;
 
     const hasPseudoImage = isPseudoImageContent(content);
-    const hasPseudoVisibleText = getPseudoVisibleTextLength(content) > 0;
+    const pseudoVisibleText = extractPseudoVisibleText(content);
+    const hasPseudoVisibleText = pseudoVisibleText.length > 0;
 
     // Fast path for hit-tested pseudo-elements when scanning only non-hit-tested covers
     if (overflowOnly) {
@@ -2915,6 +3373,21 @@ function getOpaquePseudosAtPoint(
       if (hasOpaqueBorderImageAtPoint(ps, el, pseudoRect, cx, cy, false, true, pseudoMetrics)) {
         paintAlpha = 1;
       }
+      if (hasPseudoVisibleText && pseudoVisibleText !== ' ') {
+        paintAlpha = combineAlpha(
+          paintAlpha,
+          getForegroundTextCoverAlphaAtPoint(
+            ps,
+            el,
+            pseudoRect,
+            cx,
+            cy,
+            true,
+            pseudoVisibleText,
+            pseudoMetrics,
+          ),
+        );
+      }
     }
 
     paintAlpha = combineAlpha(
@@ -2948,10 +3421,11 @@ function getTypographicPseudoAlphaAtPoint(
   hostSkippedByHitTest = false,
   precomputedHostMetrics?: Readonly<TransformExpansionMetrics>,
 ): number {
-  const rawText = safeTextContent(el).replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, '');
-  if (rawText.length === 0) {
+  let effText = safeTextContent(el).replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/g, '');
+  if (effText.length === 0) {
     const beforeStyle = window.getComputedStyle(el, '::before');
-    if (getPseudoVisibleTextLength(beforeStyle?.content) === 0) return 0;
+    effText = extractPseudoVisibleText(beforeStyle?.content ?? '');
+    if (effText.length === 0) return 0;
   }
 
   let totalAlpha = 0;
@@ -2980,6 +3454,11 @@ function getTypographicPseudoAlphaAtPoint(
         (ps.textShadow !== hostStyle.textShadow || ps.fontSize !== hostStyle.fontSize),
     );
     const hasOwnStroke = hasNonZeroTextStrokeStyle(ps);
+    const psFontSize = Number.parseFloat(ps.fontSize || hostStyle.fontSize || '16') || 16;
+    const psTextAlpha = getForegroundTextAlpha(ps);
+    const hasOpaqueTextCover =
+      psTextAlpha > 0 &&
+      (SOLID_BLOCK_GLYPH_RE.test(effText) || psFontSize >= MIN_OPAQUE_TEXT_COVER_FONT_PX);
     if (
       bgAlpha <= 0 &&
       !hasBgImg &&
@@ -2988,7 +3467,8 @@ function getTypographicPseudoAlphaAtPoint(
       !hasBorder &&
       !hasBImg &&
       !hasOwnTs &&
-      !hasOwnStroke
+      !hasOwnStroke &&
+      !hasOpaqueTextCover
     ) {
       continue;
     }
@@ -3005,7 +3485,7 @@ function getTypographicPseudoAlphaAtPoint(
     }
     const sx = hostMetrics.rotated ? hostMetrics.maxScale : hostMetrics.scaleX;
     const sy = hostMetrics.rotated ? hostMetrics.maxScale : hostMetrics.scaleY;
-    const fontSize = Number.parseFloat(ps.fontSize || hostStyle.fontSize || '16') || 16;
+    const fontSize = psFontSize;
     const padL = (Number.parseFloat(ps.paddingLeft || '0') || 0) * sx;
     const padR = (Number.parseFloat(ps.paddingRight || '0') || 0) * sx;
     const padT = (Number.parseFloat(ps.paddingTop || '0') || 0) * sy;
@@ -3052,6 +3532,9 @@ function getTypographicPseudoAlphaAtPoint(
             paintAlpha,
             getBorderAlphaAtPoint(ps, el, pseudoRect, cx, cy, true, hostMetrics),
           );
+        }
+        if (hasOpaqueTextCover) {
+          paintAlpha = combineAlpha(paintAlpha, psTextAlpha);
         }
       }
       if (hasBImg && hasOpaqueBorderImageAtPoint(ps, el, pseudoRect, cx, cy, false, true, hostMetrics)) {
@@ -3144,6 +3627,7 @@ function getOwnPaintAlphaAtPoint(
   precomputedMetrics?: Readonly<TransformExpansionMetrics>,
 ): number {
   let paintAlpha = 0;
+  const tag = safeTagName(el).toUpperCase();
 
   const insideBox =
     rect.width > 0 &&
@@ -3166,7 +3650,6 @@ function getOwnPaintAlphaAtPoint(
         getBorderAlphaAtPoint(style, el, rect, cx, cy, false, metrics),
       );
 
-      const tag = safeTagName(el).toUpperCase();
       if (
         tag === 'IMG' ||
         tag === 'CANVAS' ||
@@ -3184,6 +3667,23 @@ function getOwnPaintAlphaAtPoint(
       }
     }
   }
+
+  if (SVG_PAINTABLE_TAGS.has(tag)) {
+    paintAlpha = combineAlpha(
+      paintAlpha,
+      getSvgStrokeCoverAlphaAtPoint(style, el, tag, rect, cx, cy, precomputedMetrics),
+    );
+  }
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    paintAlpha = combineAlpha(
+      paintAlpha,
+      getPlaceholderPseudoAlphaAtPoint(el, style, rect, cx, cy, precomputedMetrics),
+    );
+  }
+  paintAlpha = combineAlpha(
+    paintAlpha,
+    getForegroundTextCoverAlphaAtPoint(style, el, rect, cx, cy, false, undefined, precomputedMetrics),
+  );
 
   if (hasOpaqueBorderImageAtPoint(style, el, rect, cx, cy, false, false, precomputedMetrics)) {
     paintAlpha = 1;
@@ -3236,6 +3736,12 @@ function getElementCoveringPaintAlpha(
       alpha,
       getTypographicPseudoAlphaAtPoint(el, style, rect, cx, cy, false, false),
     );
+    if (safeTagName(el).toUpperCase() === 'DETAILS') {
+      const dcHit = getDetailsContentPseudoHit(el, style, rect, cx, cy);
+      if (dcHit) {
+        alpha = combineAlpha(alpha, dcHit.paintAlpha);
+      }
+    }
   }
   return subtreeOpacity * alpha;
 }
@@ -3778,12 +4284,21 @@ function pseudoPaintsAboveTarget(
   if (hostIsAncestor) {
     isFollowing = pseudo === '::after';
     if (cIsPseudoLeaf) {
-      const hostDisp = (hostStyle.display || '').trim().toLowerCase();
+      let containerEl: Element | null = host;
+      let containerDisp = (hostStyle.display || '').trim().toLowerCase();
+      const visitedContainers = new Set<Element>();
+      while (containerEl && containerDisp === 'contents' && !visitedContainers.has(containerEl)) {
+        visitedContainers.add(containerEl);
+        containerEl = flatParentElement(containerEl);
+        containerDisp = containerEl
+          ? (window.getComputedStyle(containerEl).display || '').trim().toLowerCase()
+          : '';
+      }
       if (
-        hostDisp === 'flex' ||
-        hostDisp === 'inline-flex' ||
-        hostDisp === 'grid' ||
-        hostDisp === 'inline-grid'
+        containerDisp === 'flex' ||
+        containerDisp === 'inline-flex' ||
+        containerDisp === 'grid' ||
+        containerDisp === 'inline-grid'
       ) {
         const pPos = (pseudoStyle.position || '').trim().toLowerCase();
         if (pPos !== 'absolute' && pPos !== 'fixed') {
@@ -4146,6 +4661,12 @@ function hasQuickOwnBoxPaint(style: CSSStyleDeclaration, tag: string, el: Elemen
   if (SVG_PAINTABLE_TAGS.has(tag)) return true;
   if (hasReplacedImageContent(style)) return true;
   if (isNativePaintedControl(el, tag)) return true;
+  if (
+    (tag === 'INPUT' || tag === 'TEXTAREA') &&
+    (safeHasAttribute(el, 'placeholder') || safeControlValue(el).trim().length > 0)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -4426,6 +4947,7 @@ function scanNonHitTestedCovers(
       parentOpacity: number,
       parentTopLayerMask: number,
       parentHasShadow: boolean,
+      parentTransformed: boolean,
     ): void => {
       if (activeCount === 0) return;
       if (el === ignoreHost) return;
@@ -4522,6 +5044,13 @@ function scanNonHitTestedCovers(
           ? ownOp
           : parentOpacity * ownOp;
 
+      const trDirect = style.transform;
+      const scDirect = (style as CSSStyleDeclaration & { scale?: string }).scale;
+      const elHasTransform =
+        Boolean(trDirect && trDirect !== 'none') ||
+        Boolean(scDirect && scDirect !== 'none' && scDirect !== '1');
+      const curTransformed = elInTopLayer ? elHasTransform : parentTransformed || elHasTransform;
+
       if (subtreeOpacity > 0) {
         const vis = style.visibility;
         const elOwnVisible = vis !== 'hidden' && vis !== 'collapse';
@@ -4553,6 +5082,25 @@ function scanNonHitTestedCovers(
           hasListMarkerImg &&
           (style.listStylePosition || style.getPropertyValue('list-style-position') || '') !==
             'inside';
+
+        const tag = elOwnVisible ? safeTagName(el).toUpperCase() : '';
+        const hasSvgStroke =
+          elOwnVisible && SVG_PAINTABLE_TAGS.has(tag) && hasSvgStrokeStyle(style, el);
+        const hasDetailsContent = tag === 'DETAILS';
+
+        const elFontSize = elOwnVisible ? Number.parseFloat(style.fontSize || '16') || 16 : 0;
+        let hasCoverText = false;
+        if (elOwnVisible) {
+          if (elFontSize >= MIN_OPAQUE_TEXT_COVER_FONT_PX || curTransformed) {
+            hasCoverText = hasDirectNonEmptyText(el);
+          } else {
+            const dt = safeDirectText(el);
+            if (dt.length > 0 && SOLID_BLOCK_GLYPH_RE.test(dt)) {
+              hasCoverText = true;
+            }
+          }
+        }
+
         const hasOverflowProps =
           hasBoxShadow ||
           hasOutline ||
@@ -4562,7 +5110,9 @@ function scanNonHitTestedCovers(
           hasColumnRule ||
           hasTextDecoration ||
           hasTextStroke ||
-          hasOutsideListMarker;
+          hasOutsideListMarker ||
+          hasSvgStroke ||
+          hasCoverText;
         const checkPseudos =
           !ownCvHidden &&
           (pseudoCandidates === null ||
@@ -4579,12 +5129,21 @@ function scanNonHitTestedCovers(
             slotted ||
             (inShadowRoot && safeHasAttribute(el, 'part')));
 
-        const tag = elOwnVisible ? safeTagName(el).toUpperCase() : '';
         const hasOwnBoxPaint =
           elOwnVisible &&
-          (hasBorderImg || hasListMarkerImg || hasQuickOwnBoxPaint(style, tag, el));
+          (hasBorderImg ||
+            hasListMarkerImg ||
+            hasSvgStroke ||
+            hasCoverText ||
+            hasQuickOwnBoxPaint(style, tag, el));
 
-        if (hasOwnBoxPaint || hasOverflowProps || checkPseudos || checkTypoPseudos) {
+        if (
+          hasOwnBoxPaint ||
+          hasOverflowProps ||
+          checkPseudos ||
+          checkTypoPseudos ||
+          hasDetailsContent
+        ) {
           let cachedRect: DOMRect | null = null;
           const getRect = (): DOMRect => {
             if (!cachedRect) cachedRect = safeBoundingClientRect(el);
@@ -4600,6 +5159,9 @@ function scanNonHitTestedCovers(
             hasTextDecoration ||
             hasTextStroke ||
             hasOutsideListMarker ||
+            hasSvgStroke ||
+            hasCoverText ||
+            hasDetailsContent ||
             checkPseudos ||
             checkTypoPseudos;
           let cachedTransform: Readonly<TransformExpansionMetrics> | null = null;
@@ -4697,6 +5259,15 @@ function scanNonHitTestedCovers(
 
               let cachedOwnBoxCanOcclude: boolean | null = null;
               let cachedAncestorLiftedAboveOutline: boolean | null = null;
+
+              // Fast-skip benign ancestors (e.g. a form card with filter: drop-shadow()) before
+              // running per-point filter/paint evaluations when neither outline nor pseudos apply.
+              if (isAnc && !hasOutline && !checkPseudos && !hasDetailsContent) {
+                cachedOwnBoxCanOcclude = ancestorObscuresNegativeZTarget(t.targetChain, el, style);
+                if (!cachedOwnBoxCanOcclude) {
+                  continue;
+                }
+              }
 
               for (let pi = 0; pi < t.points.length && !t.occluded; pi++) {
                 const p = t.points[pi]!;
@@ -4903,6 +5474,69 @@ function scanNonHitTestedCovers(
                     }
                   }
                 }
+
+                if (hasDetailsContent && !t.occluded) {
+                  const dcHit = getDetailsContentPseudoHit(
+                    el,
+                    style,
+                    getRect(),
+                    p.cx,
+                    p.cy,
+                    getTransform(),
+                  );
+                  if (dcHit) {
+                    const dcPe = (dcHit.style.pointerEvents || style.pointerEvents).trim().toLowerCase();
+                    if (dcPe === 'none' || missingFromHitTest) {
+                      const effectiveDcAlpha = subtreeOpacity * dcHit.paintAlpha;
+                      if (
+                        effectiveDcAlpha > 0 &&
+                        !isClippedAwayFromPoint(
+                          el,
+                          dcHit.style,
+                          p.cx,
+                          p.cy,
+                          docEl,
+                          docBody,
+                          (n) => isSelfInTopLayer(n),
+                          true,
+                          style,
+                        ) &&
+                        (topLayerAboveTarget ||
+                          (isAnc
+                            ? isInsideDetailsSummary(el, t.input)
+                              ? pseudoPaintsAboveTarget(
+                                  t.targetChain,
+                                  el,
+                                  style,
+                                  '::after',
+                                  dcHit.style,
+                                  true,
+                                )
+                              : ancestorObscuresNegativeZTarget(t.targetChain, el, dcHit.style)
+                            : pseudoPaintsAboveTarget(
+                                t.targetChain,
+                                el,
+                                style,
+                                '::after',
+                                dcHit.style,
+                                false,
+                              )))
+                      ) {
+                        if (effectiveDcAlpha > 0.05) {
+                          t.occluded = true;
+                          activeCount--;
+                          break;
+                        }
+                        p.remainingTransmittance *= 1 - effectiveDcAlpha;
+                        if (p.remainingTransmittance < MIN_EFFECTIVE_OPACITY) {
+                          t.occluded = true;
+                          activeCount--;
+                          break;
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -4917,7 +5551,7 @@ function scanNonHitTestedCovers(
         for (let ci = 0, len = children.length; ci < len; ci++) {
           const child = children[ci];
           if (child) {
-            walkElement(child, subtreeOpacity, curTopLayerMask, elHasShadow);
+            walkElement(child, subtreeOpacity, curTopLayerMask, elHasShadow, curTransformed);
             if (activeCount === 0) return;
           }
         }
@@ -4926,6 +5560,7 @@ function scanNonHitTestedCovers(
 
     let rootOpacity = 1;
     let rootTopLayerMask = 0;
+    let rootTransformed = false;
     if (searchRoot instanceof ShadowRoot) {
       const host = searchRoot.host;
       if (isContentsSuppressedInTree(host, displayCache)) return;
@@ -4935,6 +5570,8 @@ function scanNonHitTestedCovers(
         (n) => isSelfInTopLayer(n),
         displayCache,
       );
+      const hostTransform = getCachedTransform(host, window.getComputedStyle(host));
+      rootTransformed = hostTransform.failClosed || hostTransform.rotated || hostTransform.maxScale > 1;
       const maskLimit = Math.min(targets.length, 30);
       for (let ti = 0; ti < maskLimit; ti++) {
         const t = targets[ti]!;
@@ -4957,7 +5594,7 @@ function scanNonHitTestedCovers(
         : Array.from(searchRoot.children);
     for (const child of rootChildren) {
       if (child) {
-        walkElement(child, rootOpacity, rootTopLayerMask, false);
+        walkElement(child, rootOpacity, rootTopLayerMask, false, rootTransformed);
         if (activeCount === 0) return;
       }
     }

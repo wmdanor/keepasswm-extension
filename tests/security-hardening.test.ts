@@ -3716,4 +3716,228 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       strokeInput.remove();
     }
   });
+
+  it('rejects SVG stroke overflow, solid block-glyph or oversized foreground text covers, audio[controls], ::placeholder, and ::details-content covers', () => {
+    const input = document.createElement('input');
+    input.id = 'svg-text-ua-pw';
+    input.type = 'password';
+    document.body.appendChild(input);
+    mockRect(input, 200, 40, 100, 100);
+
+    const efpSpy = vi.spyOn(document, 'elementFromPoint').mockReturnValue(input);
+    try {
+      // 1a. SVG zero-height <line> with wide stroke-width
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.style.position = 'fixed';
+      svg.style.pointerEvents = 'none';
+      svg.style.zIndex = '9999';
+      const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      line.setAttribute('stroke', 'rgb(0, 255, 0)');
+      line.setAttribute('stroke-width', '200');
+      line.style.pointerEvents = 'none';
+      svg.appendChild(line);
+      document.body.appendChild(svg);
+      mockRect(svg, 400, 400, 0, 0);
+      mockRect(line, 400, 0, 120, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      line.remove();
+
+      // 1b. SVG 1x1 <rect> outside input rect with stroke-width: 1000
+      const rectEl = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      rectEl.setAttribute('fill', 'none');
+      rectEl.setAttribute('stroke', 'rgb(0, 255, 0)');
+      rectEl.setAttribute('stroke-width', '1000');
+      rectEl.style.pointerEvents = 'none';
+      svg.appendChild(rectEl);
+      mockRect(rectEl, 1, 1, 0, 0);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      svg.remove();
+
+      // 2a. Oversized / solid block-glyph foreground text cover
+      const blockText = document.createElement('div');
+      blockText.style.position = 'fixed';
+      blockText.style.pointerEvents = 'none';
+      blockText.style.zIndex = '9999';
+      blockText.style.fontSize = '200px';
+      blockText.style.color = 'rgb(0, 255, 0)';
+      blockText.textContent = '\u2588\u2588\u2588\u2588';
+      document.body.appendChild(blockText);
+      mockRect(blockText, 200, 40, 100, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      blockText.remove();
+
+      // 2b. Transform-scaled 16px span text cover
+      const scaleWrap = document.createElement('div');
+      scaleWrap.style.position = 'fixed';
+      scaleWrap.style.pointerEvents = 'none';
+      scaleWrap.style.zIndex = '9999';
+      scaleWrap.style.transform = 'scale(30)';
+      const scaleSpan = document.createElement('span');
+      scaleSpan.style.fontSize = '16px';
+      scaleSpan.style.color = 'rgb(0, 255, 0)';
+      scaleSpan.style.pointerEvents = 'none';
+      scaleSpan.textContent = 'M';
+      scaleWrap.appendChild(scaleSpan);
+      document.body.appendChild(scaleWrap);
+      mockRect(scaleWrap, 300, 200, 50, 50);
+      mockRect(scaleSpan, 300, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      scaleWrap.remove();
+
+      // Adjacent large heading right below the input stays allowed (no false positive)
+      const heading = document.createElement('h2');
+      heading.style.fontSize = '40px';
+      heading.style.color = 'rgb(0, 0, 0)';
+      heading.textContent = 'Create account';
+      document.body.appendChild(heading);
+      mockRect(heading, 300, 48, 136, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+      heading.remove();
+
+      // 2c. Non-target transparent borderless <input value="████"> cover
+      const fakeInput = document.createElement('input');
+      fakeInput.value = '\u2588\u2588\u2588\u2588';
+      fakeInput.style.position = 'fixed';
+      fakeInput.style.pointerEvents = 'none';
+      fakeInput.style.zIndex = '9999';
+      fakeInput.style.backgroundColor = 'transparent';
+      fakeInput.style.borderStyle = 'none';
+      fakeInput.style.color = 'rgb(0, 255, 0)';
+      fakeInput.style.fontSize = '200px';
+      document.body.appendChild(fakeInput);
+      mockRect(fakeInput, 200, 40, 100, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      fakeInput.remove();
+
+      // 2d. Normal 14px unscaled floating placeholder text stays allowed
+      const normalPlaceholder = document.createElement('span');
+      normalPlaceholder.style.position = 'fixed';
+      normalPlaceholder.style.pointerEvents = 'none';
+      normalPlaceholder.style.zIndex = '9999';
+      normalPlaceholder.style.fontSize = '14px';
+      normalPlaceholder.style.color = 'rgb(100, 100, 100)';
+      normalPlaceholder.textContent = 'Password';
+      document.body.appendChild(normalPlaceholder);
+      mockRect(normalPlaceholder, 200, 40, 100, 100);
+      expect(isInputAccessibleAtPoint(input)).toBe(true);
+      normalPlaceholder.remove();
+
+      // 3a. Native <audio controls> cover
+      const audio = document.createElement('audio');
+      audio.setAttribute('controls', '');
+      audio.style.display = 'block';
+      audio.style.position = 'fixed';
+      audio.style.pointerEvents = 'none';
+      audio.style.zIndex = '9999';
+      document.body.appendChild(audio);
+      mockRect(audio, 300, 60, 90, 80);
+      expect(isInputAccessibleAtPoint(input)).toBe(false);
+      audio.remove();
+
+      // 3b. Transparent borderless <input placeholder="x"> with opaque ::placeholder background
+      const phCover = document.createElement('input');
+      phCover.placeholder = 'x';
+      phCover.style.position = 'fixed';
+      phCover.style.pointerEvents = 'none';
+      phCover.style.zIndex = '9999';
+      phCover.style.backgroundColor = 'transparent';
+      phCover.style.borderStyle = 'none';
+      document.body.appendChild(phCover);
+      mockRect(phCover, 200, 40, 100, 100);
+      const origGcs = window.getComputedStyle.bind(window);
+      const phSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === phCover && pseudo === '::placeholder') {
+            return {
+              display: 'block',
+              visibility: 'visible',
+              opacity: '1',
+              backgroundColor: 'rgb(0, 255, 0)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              borderTopStyle: 'none',
+              borderRightStyle: 'none',
+              borderBottomStyle: 'none',
+              borderLeftStyle: 'none',
+              outlineStyle: 'none',
+              textShadow: 'none',
+              filter: 'none',
+              color: 'transparent',
+              fontSize: '14px',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return origGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        phSpy.mockRestore();
+        phCover.remove();
+      }
+
+      // 3c. <details open> with fixed opaque ::details-content cover
+      const det = document.createElement('details');
+      det.setAttribute('open', '');
+      det.style.pointerEvents = 'none';
+      document.body.appendChild(det);
+      mockRect(det, 10, 10, 0, 0);
+      const detSpy = vi
+        .spyOn(window, 'getComputedStyle')
+        .mockImplementation((el: Element, pseudo?: string | null) => {
+          if (el === det && pseudo === '::details-content') {
+            return {
+              display: 'block',
+              position: 'fixed',
+              top: '0px',
+              left: '0px',
+              right: '0px',
+              bottom: '0px',
+              width: '1000px',
+              height: '800px',
+              marginTop: '0px',
+              marginRight: '0px',
+              marginBottom: '0px',
+              marginLeft: '0px',
+              paddingTop: '0px',
+              paddingRight: '0px',
+              paddingBottom: '0px',
+              paddingLeft: '0px',
+              borderTopWidth: '0px',
+              borderRightWidth: '0px',
+              borderBottomWidth: '0px',
+              borderLeftWidth: '0px',
+              borderTopStyle: 'none',
+              borderRightStyle: 'none',
+              borderBottomStyle: 'none',
+              borderLeftStyle: 'none',
+              boxSizing: 'border-box',
+              visibility: 'visible',
+              opacity: '1',
+              pointerEvents: 'none',
+              zIndex: '9999',
+              backgroundColor: 'rgb(0, 255, 0)',
+              backgroundImage: 'none',
+              boxShadow: 'none',
+              outlineStyle: 'none',
+              textShadow: 'none',
+              filter: 'none',
+              transform: 'none',
+              getPropertyValue: () => '',
+            } as unknown as CSSStyleDeclaration;
+          }
+          return origGcs(el, pseudo);
+        });
+      try {
+        expect(isInputAccessibleAtPoint(input)).toBe(false);
+      } finally {
+        detSpy.mockRestore();
+        det.remove();
+      }
+    } finally {
+      efpSpy.mockRestore();
+      input.remove();
+    }
+  });
 });
