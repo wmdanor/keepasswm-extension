@@ -1,0 +1,28 @@
+name: "PR Closed Signal"
+
+# Zero-permission trigger fired when a pull request targeting `main` is closed or merged.
+# Its completion triggers `pr-preview-cleanup.yml` via `workflow_run` from trusted `main`,
+# avoiding both blocked `pull_request_target` and write permissions on `pull_request`.
+on:
+  pull_request:
+    types: [closed]
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: pr-closed-signal-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  signal:
+    name: Signal PR Closed
+    if: >-
+      github.repository == 'wmdanor/keepasswm-extension' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Record closed same-repo PR event
+        run: echo "Signaling preview cleanup for closed PR."

@@ -1,0 +1,450 @@
+name: "PR Preview Release"
+
+# Publishes checksummed unsigned preview extension packages built by "CI" as a
+# temporary GitHub prerelease tagged `pr-<N>` so contributors can test open PRs:
+#   ./scripts/preview-pr.sh <N>
+#
+# Security boundary:
+#   - `ci.yml` runs untrusted PR builds with strictly `permissions: contents: read`.
+#   - `workflow_run` always executes this workflow definition from the default branch
+#     (`main`), never checks out PR code, never reads CHROMIUM_SIGNING_KEY or the
+#     `release` environment, and only publishes same-repo open PRs matching the exact
+#     latest PR head SHA.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: pr-preview-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish-pr-preview:
+    name: Publish PR Preview Extension Packages
+    if: >-
+      github.repository == 'wmdanor/keepasswm-extension' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Resolve open pull request at exact HEAD SHA
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid HEAD SHA: ${HEAD_SHA}"
+            exit 1
+          fi
+
+          PR_JSON="$(gh api -X GET "repos/${GITHUB_REPOSITORY}/pulls" \
+            -f state=open -f base=main -f "head=${GITHUB_REPOSITORY_OWNER}:${HEAD_BRANCH}" \
+            | jq -c --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" \
+              '[.[] | select(.head.sha == $sha and .head.repo.full_name == $repo and .user.login != "dependabot[bot]")] | .[0] // empty')"
+
+          if [ -z "$PR_JSON" ]; then
+            echo "::notice::No open non-dependabot same-repo PR targeting main has HEAD ${HEAD_SHA}; skipping preview publish."
+            exit 0
+          fi
+
+          PR_NUMBER="$(jq -r '.number' <<<"$PR_JSON")"
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR number: ${PR_NUMBER}"
+            exit 1
+          fi
+
+          {
+            echo "number=${PR_NUMBER}"
+            echo "tag=pr-${PR_NUMBER}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download extension build artifact
+        if: steps.pr.outputs.number != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: keepasswm-extension
+          path: ${{ runner.temp }}/preview-in
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify checksums, archives, and build PR preview assets
+        if: steps.pr.outputs.number != ''
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          IN_DIR: ${{ runner.temp }}/preview-in
+          OUT_DIR: ${{ runner.temp }}/preview-out
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+
+          for f in keepasswm-chromium.zip keepasswm-firefox.xpi SHA256SUMS.txt; do
+            if [ ! -f "${IN_DIR}/${f}" ] || [ -L "${IN_DIR}/${f}" ]; then
+              echo "::error::Missing or invalid artifact file: ${f}"
+              exit 1
+            fi
+          done
+
+          # Validate SHA256SUMS.txt structure strictly before checking digests.
+          python3 -I - "${IN_DIR}/SHA256SUMS.txt" <<'PY'
+          import os, re, sys
+
+          MAX_SUMS_BYTES = 65536
+          path = sys.argv[1]
+          if os.path.getsize(path) > MAX_SUMS_BYTES:
+              sys.exit(f"SHA256SUMS.txt exceeds {MAX_SUMS_BYTES} bytes")
+          expected = {"keepasswm-firefox.xpi", "keepasswm-chromium.zip"}
+          seen = set()
+          line_re = re.compile(r"^([0-9a-fA-F]{64}) [ \*]([^\r\n/\\]+)$")
+
+          with open(path, "rb") as fh:
+              data = fh.read(MAX_SUMS_BYTES + 1)
+          if len(data) > MAX_SUMS_BYTES:
+              sys.exit(f"SHA256SUMS.txt exceeds {MAX_SUMS_BYTES} bytes")
+
+          for raw in data.decode("utf-8").splitlines():
+              if not raw:
+                  continue
+              m = line_re.fullmatch(raw)
+              if not m:
+                  sys.exit(f"Invalid SHA256SUMS.txt entry: {raw!r}")
+              name = m.group(2)
+              if name in seen:
+                  sys.exit(f"Duplicate SHA256SUMS.txt entry: {name!r}")
+              if name not in expected:
+                  sys.exit(f"Unexpected SHA256SUMS.txt entry: {name!r}")
+              seen.add(name)
+
+          if seen != expected:
+              sys.exit(f"SHA256SUMS.txt missing entries: {sorted(expected - seen)}")
+          PY
+
+          (cd "$IN_DIR" && sha256sum -c --strict SHA256SUMS.txt)
+
+          # Validate both archives without checking out or executing any PR code.
+          python3 -I - "${IN_DIR}/keepasswm-chromium.zip" "${IN_DIR}/keepasswm-firefox.xpi" <<'PY'
+          import base64, hashlib, json, os, posixpath, re, stat, sys, unicodedata, zipfile
+
+          MAX_FILES = 500
+          MAX_BYTES = 25 * 1024 * 1024
+          MAX_MANIFEST_BYTES = 1 * 1024 * 1024
+          CHUNK_SIZE = 65536
+
+          EXPECTED_CHROMIUM_KEY = (
+              "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlaEsYGXI0gycCKDWkW+AUuyLl9C9Uwd08Tj1"
+              "Yxwwks0EEYSw+yFI/UHLA8maazrmd1a3gDPCItsoFjjQAYP4oX0nZgzopcWJ/gXPn75KUEx/RoEq2CwH"
+              "jpk53GDaHtb+l4hHd4yUquduic3FM0vIhe6GFJ6m1wN1zrpL0RwZOtpOUrXEVsu/+rbIJ+iPd1y7u4AH"
+              "bd2vDEkvJhmWW4c93moL1dDOONrmYCiGGPsjHVe0stGAvbD8RDXUN3xWIChqlgR80zFDyKJ3eB/C9J0T"
+              "GaD1ULAucLD6uRukG8n3S8QGb3DbjvvtdSVwAyHXNxdTIZXtplM2hZ4D28cJg5cOGQIDAQAB"
+          )
+          EXPECTED_CHROMIUM_ID = "mmcienfgemainnfncakgjkfbjjnihbnh"
+          EXPECTED_FIREFOX_ID = "keepasswm@wmdanor.dev"
+          DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+          def no_dup_pairs_hook(pairs):
+              obj = {}
+              for k, v in pairs:
+                  if k in obj:
+                      raise ValueError(f"Duplicate JSON key: {k!r}")
+                  obj[k] = v
+              return obj
+
+          def reject_constant(val):
+              raise ValueError(f"Invalid JSON constant: {val!r}")
+
+          def normalize_entry_path(raw_name, is_dir):
+              if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+                  raise ValueError(f"Unsafe archive entry name: {raw_name!r}")
+              if raw_name.startswith("/") or DRIVE_RE.match(raw_name):
+                  raise ValueError(f"Absolute archive entry path: {raw_name!r}")
+              stripped = raw_name[:-1] if is_dir and raw_name.endswith("/") else raw_name
+              if not stripped:
+                  raise ValueError(f"Empty archive entry name: {raw_name!r}")
+              parts = stripped.split("/")
+              for part in parts:
+                  if part in ("", ".", ".."):
+                      raise ValueError(f"Invalid path segment in archive entry: {raw_name!r}")
+              norm = posixpath.normpath("/".join(parts))
+              if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+                  raise ValueError(f"Normalized archive entry escapes root: {raw_name!r}")
+              return norm
+
+          def fold_key(norm):
+              return unicodedata.normalize("NFC", norm).casefold()
+
+          def derive_chromium_id(key_b64):
+              der = base64.b64decode(key_b64, validate=True)
+              digest = hashlib.sha256(der).digest()[:16]
+              return "".join(chr(97 + (b >> 4)) + chr(97 + (b & 15)) for b in digest)
+
+          def validate_archive(archive_path, browser):
+              if os.path.islink(archive_path) or not os.path.isfile(archive_path):
+                  raise ValueError(f"{browser}: archive is not a regular file")
+              if os.path.getsize(archive_path) > MAX_BYTES:
+                  raise ValueError(f"{browser}: compressed archive exceeds {MAX_BYTES} bytes")
+
+              files = {}
+              dirs = set()
+              seen_folded = set()
+              total_bytes = 0
+              manifest_bytes = None
+
+              with zipfile.ZipFile(archive_path, "r") as zf:
+                  infos = zf.infolist()
+                  if len(infos) > MAX_FILES:
+                      raise ValueError(f"{browser}: archive has {len(infos)} entries (max {MAX_FILES})")
+                  for info in infos:
+                      if info.flag_bits & 0x1:
+                          raise ValueError(f"{browser}: encrypted archive entry rejected: {info.filename!r}")
+                      mode = (info.external_attr >> 16) & 0xFFFF
+                      ftype = stat.S_IFMT(mode)
+                      if ftype != 0 and ftype not in (stat.S_IFREG, stat.S_IFDIR):
+                          raise ValueError(f"{browser}: symlink or special entry rejected: {info.filename!r}")
+                      is_dir = info.is_dir() or (ftype == stat.S_IFDIR)
+                      norm = normalize_entry_path(info.filename, is_dir)
+                      folded = fold_key(norm)
+                      if folded in seen_folded:
+                          raise ValueError(f"{browser}: duplicate or case-colliding archive entry: {norm!r}")
+                      seen_folded.add(folded)
+
+                      if is_dir:
+                          dirs.add(norm)
+                          continue
+
+                      if info.file_size < 0 or info.file_size > MAX_BYTES:
+                          raise ValueError(f"{browser}: entry exceeds size limit: {norm!r}")
+
+                      chunks = [] if norm == "manifest.json" else None
+                      entry_bytes = 0
+                      with zf.open(info, "r") as stream:
+                          while True:
+                              chunk = stream.read(CHUNK_SIZE)
+                              if not chunk:
+                                  break
+                              entry_bytes += len(chunk)
+                              total_bytes += len(chunk)
+                              if total_bytes > MAX_BYTES or entry_bytes > MAX_BYTES:
+                                  raise ValueError(f"{browser}: decompressed payload exceeds {MAX_BYTES} bytes")
+                              if chunks is not None:
+                                  if entry_bytes > MAX_MANIFEST_BYTES:
+                                      raise ValueError(f"{browser}: manifest.json exceeds {MAX_MANIFEST_BYTES} bytes")
+                                  chunks.append(chunk)
+                      files[norm] = entry_bytes
+                      if chunks is not None:
+                          manifest_bytes = b"".join(chunks)
+
+              if files.keys() & dirs:
+                  raise ValueError(f"{browser}: path collision between file and directory entries")
+              if manifest_bytes is None:
+                  raise ValueError(f"{browser}: missing manifest.json")
+
+              manifest = json.loads(
+                  manifest_bytes.decode("utf-8"),
+                  object_pairs_hook=no_dup_pairs_hook,
+                  parse_constant=reject_constant,
+              )
+              if not isinstance(manifest, dict):
+                  raise ValueError(f"{browser}: manifest.json root must be an object")
+              mv = manifest.get("manifest_version")
+              if type(mv) is not int or mv != 3:
+                  raise ValueError(f"{browser}: expected manifest_version 3, got {mv!r}")
+
+              icons = manifest.get("icons")
+              if not isinstance(icons, dict) or not icons:
+                  raise ValueError(f"{browser}: manifest.json icons must be a non-empty object")
+              icon_paths = []
+              for size, icon_path in icons.items():
+                  if not isinstance(icon_path, str):
+                      raise ValueError(f"{browser}: invalid icon path for size {size!r}")
+                  icon_paths.append(normalize_entry_path(icon_path, False))
+
+              required = [
+                  "background.js",
+                  "content.js",
+                  "passkeys-page.js",
+                  "popup/index.html",
+                  "options/index.html",
+                  *icon_paths,
+              ]
+              if browser == "chromium":
+                  required.append("offscreen/index.html")
+              missing = [req for req in required if req not in files]
+              if missing:
+                  raise ValueError(f"{browser}: missing required entries: {missing}")
+
+              if browser == "chromium":
+                  key = manifest.get("key")
+                  if not isinstance(key, str) or key != EXPECTED_CHROMIUM_KEY:
+                      raise ValueError("chromium: manifest.json key does not match pinned release key")
+                  if derive_chromium_id(key) != EXPECTED_CHROMIUM_ID:
+                      raise ValueError("chromium: derived extension ID mismatch")
+              else:
+                  bss = manifest.get("browser_specific_settings")
+                  gecko = bss.get("gecko") if isinstance(bss, dict) else None
+                  gecko_id = gecko.get("id") if isinstance(gecko, dict) else None
+                  if gecko_id != EXPECTED_FIREFOX_ID:
+                      raise ValueError(f"firefox: unexpected gecko ID: {gecko_id!r}")
+
+              print(f"Validated {browser}: {len(files)} files, {total_bytes} bytes, v{manifest.get('version')!r}")
+
+          validate_archive(sys.argv[1], "chromium")
+          validate_archive(sys.argv[2], "firefox")
+          PY
+
+          CHROMIUM_OUT="keepasswm-chromium-pr${PR_NUMBER}.zip"
+          FIREFOX_OUT="keepasswm-firefox-pr${PR_NUMBER}.xpi"
+          cp "${IN_DIR}/keepasswm-chromium.zip" "${OUT_DIR}/${CHROMIUM_OUT}"
+          cp "${IN_DIR}/keepasswm-firefox.xpi" "${OUT_DIR}/${FIREFOX_OUT}"
+
+          (
+            cd "$OUT_DIR"
+            sha256sum "$FIREFOX_OUT" "$CHROMIUM_OUT" > SHA256SUMS.txt
+          )
+          cat "${OUT_DIR}/SHA256SUMS.txt"
+
+      - name: Publish PR preview prerelease and update sticky PR comment
+        id: publish
+        if: steps.pr.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_TAG: ${{ steps.pr.outputs.tag }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          OUT_DIR: ${{ runner.temp }}/preview-out
+        run: |
+          set -euo pipefail
+          # Re-verify PR is still open at the exact SHA before publishing.
+          PR_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          PR_STATE="$(jq -r '.state' <<<"$PR_JSON")"
+          LIVE_SHA="$(jq -r '.head.sha' <<<"$PR_JSON")"
+          LIVE_REPO="$(jq -r '.head.repo.full_name // empty' <<<"$PR_JSON")"
+          PR_AUTHOR="$(jq -r '.user.login // empty' <<<"$PR_JSON")"
+          if [ "$PR_STATE" != "open" ] || [ "$LIVE_SHA" != "$HEAD_SHA" ] || [ "$LIVE_REPO" != "$GITHUB_REPOSITORY" ] || [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
+            echo "::notice::PR #${PR_NUMBER} changed (state=${PR_STATE}, sha=${LIVE_SHA}, author=${PR_AUTHOR}); skipping preview publish."
+            exit 0
+          fi
+
+          PR_TITLE="$(jq -r '.title | gsub("[\u0000-\u001f\u007f]+"; " ")' <<<"$PR_JSON")"
+          SHORT_SHA="${HEAD_SHA:0:7}"
+          CHROMIUM_NAME="keepasswm-chromium-pr${PR_NUMBER}.zip"
+          FIREFOX_NAME="keepasswm-firefox-pr${PR_NUMBER}.xpi"
+          CHROMIUM_ZIP="${OUT_DIR}/${CHROMIUM_NAME}"
+          FIREFOX_XPI="${OUT_DIR}/${FIREFOX_NAME}"
+          SUMS_FILE="${OUT_DIR}/SHA256SUMS.txt"
+          CHECKSUMS="$(cat "$SUMS_FILE")"
+
+          CHROMIUM_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${CHROMIUM_NAME}"
+          FIREFOX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${FIREFOX_NAME}"
+          SUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/SHA256SUMS.txt"
+
+          NOTES_FILE="$(mktemp)"
+          COMMENT_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE" "$COMMENT_FILE"' EXIT
+
+          {
+            printf 'Temporary unsigned preview extension packages for PR #%s (automatically deleted when this PR is merged or closed).\n\n' "$PR_NUMBER"
+            printf 'PR builds are never signed with the release key. The Chromium `.zip` keeps the pinned public key so unpacked loads use extension ID `mmcienfgemainnfncakgjkfbjjnihbnh`.\n\n'
+            printf '**PR Title:** %s\n' "$PR_TITLE"
+            printf '**Commit:** `%s`\n' "$HEAD_SHA"
+            printf '\n### Quick Brave / Chromium Preview\n```bash\n./scripts/preview-pr.sh %s\n```\n' "$PR_NUMBER"
+            printf '\n### Firefox\nDownload `%s` and load it via `about:debugging` → Load Temporary Add-on, Developer Edition / Nightly, or `install-unsigned.sh --xpi %s`.\n' "$FIREFOX_NAME" "$FIREFOX_NAME"
+            printf '\n### SHA-256 Checksums\n```text\n%s\n```\n' "$CHECKSUMS"
+          } > "$NOTES_FILE"
+
+          if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>/dev/null)"; then
+            IS_PRERELEASE="$(jq -r '.prerelease' <<<"$REL_JSON")"
+            if [ "$IS_PRERELEASE" != "true" ]; then
+              echo "::error::Refusing to overwrite non-prerelease ${PR_TAG}."
+              exit 1
+            fi
+            # Move existing tag ref to the newest PR HEAD commit and replace all assets.
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" \
+                -f "sha=${HEAD_SHA}" -F force=true >/dev/null
+            fi
+            jq -r '.assets[].id' <<<"$REL_JSON" | while IFS= read -r asset_id; do
+              if [ -n "$asset_id" ]; then
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null
+              fi
+            done
+            gh release upload "$PR_TAG" "$CHROMIUM_ZIP" "$FIREFOX_XPI" "$SUMS_FILE" --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$PR_TAG" -R "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --latest=false \
+              --target "$HEAD_SHA" \
+              --title "PR #${PR_NUMBER} Preview (${SHORT_SHA})" \
+              --notes-file "$NOTES_FILE"
+          else
+            gh release create "$PR_TAG" "$CHROMIUM_ZIP" "$FIREFOX_XPI" "$SUMS_FILE" -R "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --latest=false \
+              --target "$HEAD_SHA" \
+              --title "PR #${PR_NUMBER} Preview (${SHORT_SHA})" \
+              --notes-file "$NOTES_FILE"
+          fi
+
+          {
+            printf '<!-- pr-preview-extension -->\n'
+            printf '## PR Preview Extension Packages (`%s`)\n' "$PR_TAG"
+            printf 'Built from commit `%s` (unsigned preview; release signing key is never used on PRs):\n\n' "$HEAD_SHA"
+            printf '```bash\n./scripts/preview-pr.sh %s\n```\n\n' "$PR_NUMBER"
+            printf -- '- **Chromium / Brave (unpacked `.zip`):** [`%s`](%s)\n' "$CHROMIUM_NAME" "$CHROMIUM_URL"
+            printf -- '- **Firefox (`.xpi`):** [`%s`](%s)\n' "$FIREFOX_NAME" "$FIREFOX_URL"
+            printf -- '- **Checksums:** [`SHA256SUMS.txt`](%s)\n\n' "$SUMS_URL"
+            printf '<details>\n<summary>SHA-256 Checksums</summary>\n\n```text\n%s\n```\n</details>\n\n' "$CHECKSUMS"
+            printf '_This temporary preview prerelease (`%s`) updates on each green CI run and is automatically deleted when the PR is merged or closed._\n' "$PR_TAG"
+          } > "$COMMENT_FILE"
+
+          COMMENTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate)"
+          EXISTING_COMMENT_ID="$(jq -r '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- pr-preview-extension -->"))) | .id' <<<"$COMMENTS_JSON" | head -n 1)"
+
+          if [ -n "$EXISTING_COMMENT_ID" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_COMMENT_ID}" \
+              -F "body=@${COMMENT_FILE}" >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file "$COMMENT_FILE"
+          fi
+
+      - name: Guard against PR close during publish
+        if: always() && steps.pr.outputs.number != '' && (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_TAG: ${{ steps.pr.outputs.tag }}
+        run: |
+          set -euo pipefail
+          PR_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .state)"
+          if [ "$PR_STATE" != "open" ]; then
+            SKIP_TAG_DELETE=0
+            if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>/dev/null)"; then
+              IS_PRERELEASE="$(jq -r '.prerelease' <<<"$REL_JSON")"
+              if [ "$IS_PRERELEASE" = "true" ]; then
+                gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+              else
+                SKIP_TAG_DELETE=1
+                echo "::warning::Refusing to delete non-prerelease ${PR_TAG} or its tag."
+              fi
+            fi
+            if [ "$SKIP_TAG_DELETE" -eq 0 ] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null || true
+            fi
+            if [ "$SKIP_TAG_DELETE" -eq 0 ]; then
+              echo "::notice::PR #${PR_NUMBER} is no longer open (${PR_STATE}); ensured temporary preview ${PR_TAG} is deleted."
+            fi
+          fi

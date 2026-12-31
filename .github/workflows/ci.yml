@@ -109,6 +109,7 @@ jobs:
           bash -n scripts/install-unsigned.sh
           bash -n scripts/generate-signing-key.sh
           bash -n scripts/sign-release.sh
+          bash -n scripts/preview-pr.sh
 
       - name: Run security audit gate self-test
         run: python3 scripts/dev/check-pr-security-audit.py --self-test
@@ -294,6 +295,9 @@ jobs:
           python3 -c 'import sys, xml.etree.ElementTree as e; e.parse(sys.argv[1])' updates.xml
           ls "keepasswm-chromium-$TAG.crx" "keepasswm-chromium-$TAG.zip" "keepasswm-firefox-$TAG.xpi"
 
+      - name: Generate package checksums
+        run: sha256sum keepasswm-firefox.xpi keepasswm-chromium.zip > SHA256SUMS.txt
+
       - name: Upload packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -301,6 +305,7 @@ jobs:
           path: |
             keepasswm-firefox.xpi
             keepasswm-chromium.zip
+            SHA256SUMS.txt
           retention-days: 14
 
   e2e:
