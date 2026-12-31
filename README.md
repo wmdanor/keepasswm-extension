@@ -146,13 +146,15 @@ For open, non-draft same-repo PRs by the maintainer, once both CI and the transp
 #### Chromium / Brave — Side-by-Side **KeePassWM Preview** (Recommended)
 One-time setup on Linux (Chromium, Brave, Brave Origin, Edge, Vivaldi):
 
-```bash
-bash scripts/install-native-host.sh --browser chromium --preview-extension
-```
+> **Required temporary Desktop workaround (companion KeePassWM Desktop update not yet released):** Current KeePassWM Desktop builds rewrite `io.github.wmdanor.keepasswm.json` with only the stable extension origin on startup and whenever you click **OK** in Browser Integration settings. Until the companion Desktop update ships, follow these steps in order:
 
-Restart the browser and pair **KeePassWM Preview** with KeePassWM once. (In Google Chrome, drag `keepasswm-chromium-preview-*.crx` from the PR comment or `preview` release onto `chrome://extensions` with **Developer mode** enabled; it updates itself after that.)
-
-> **KeePassWM Desktop compatibility:** Older KeePassWM Desktop builds rewrite `io.github.wmdanor.keepasswm.json` at startup with only the stable extension origin, which disconnects **KeePassWM Preview** after a restart. Updating to the companion KeePassWM Desktop release (which preserves `chrome-extension://niboalddkefeefggmblpkhnkijcfmmoa/`) fixes this permanently. On older Desktop builds, you can temporarily disable **Update native messaging manifest files at startup** in **KeePassWM → Settings → Browser Integration** (while disabled, KeePassWM will not automatically update the manifest's binary path if you move the AppImage or executable).
+1. In KeePassWM Desktop, open **Settings → Browser Integration → Advanced**, uncheck **Update native messaging manifest files at startup**, and click **OK**. *(Trade-off: if you later move the AppImage or `keepassxc-proxy` binary, update the manifest manually or re-run the script below.)*
+2. Run:
+   ```bash
+   bash scripts/install-native-host.sh --browser chromium --preview-extension
+   ```
+   *(If you later click **OK** in KeePassWM Desktop's Browser Integration settings, Desktop rewrites the manifest back to the stable origin only — re-run this command afterwards until the companion Desktop update ships.)*
+3. Restart the browser and pair **KeePassWM Preview** with KeePassWM once. (In Google Chrome, drag `keepasswm-chromium-preview-*.crx` from the PR comment or `preview` release onto `chrome://extensions` with **Developer mode** enabled; it updates itself after that.)
 
 To test any audited PR:
 1. Open `brave://extensions` (or `chrome://extensions`).

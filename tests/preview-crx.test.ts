@@ -788,4 +788,29 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
       expect(existsSync(hostFile(dir))).toBe(false);
     }
   }, 60_000);
+
+  it('replaces a non-object JSON native host manifest ([]) cleanly under --keep', () => {
+    const fakeHome = join(baseTemp, 'host-nonobj-home');
+    const xdgConfig = join(fakeHome, '.config');
+    const chromiumDir = join(xdgConfig, 'chromium');
+    const hostDir = join(chromiumDir, 'NativeMessagingHosts');
+    mkdirSync(hostDir, { recursive: true });
+    const manifestPath = join(hostDir, 'io.github.wmdanor.keepasswm.json');
+    writeFileSync(manifestPath, '[]\n');
+
+    const proxy = join(baseTemp, 'dummy-proxy-nonobj');
+    writeFileSync(proxy, '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    chmodSync(proxy, 0o755);
+
+    const env = { ...process.env, HOME: fakeHome, XDG_CONFIG_HOME: xdgConfig };
+    const res = spawnSync(
+      'bash',
+      [INSTALL_HOST_SCRIPT, '--browser', 'chromium', '--keep', '--proxy', proxy],
+      { env, encoding: 'utf8' },
+    );
+    expect(res.status, res.stderr || res.stdout).toBe(0);
+    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    expect(parsed.path).toBe(proxy);
+    expect(parsed.allowed_origins).toEqual([`chrome-extension://${CHROMIUM_EXTENSION_ID}/`]);
+  });
 });

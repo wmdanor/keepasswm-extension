@@ -205,8 +205,10 @@ if [[ "$PREVIEW_EXTENSION" -eq 1 ]]; then
     printf '{\n  "external_update_url": "%s"\n}\n' "$PREVIEW_UPDATE_URL" > "$file"
     echo "The preview extension will be installed when this browser starts: ${file%/External Extensions/*}"
   done
-  echo "Note: KeePassWM Desktop preserves the preview origin once updated with companion Desktop support."
-  echo "On older Desktop builds, disable 'Update native messaging manifest files at startup' in Browser Integration settings."
+  echo "Note: the companion KeePassWM Desktop update that preserves the preview origin is not yet released."
+  echo "Until it ships: first open KeePassWM Desktop -> Settings -> Browser Integration -> Advanced,"
+  echo "uncheck 'Update native messaging manifest files at startup' and click OK, then run/re-run"
+  echo "--preview-extension (clicking OK in Desktop Browser Integration settings resets the manifest to stable only)."
 fi
 
 desired_origins_json() {
@@ -373,7 +375,7 @@ if allowed_key == "allowed_origins" and keep_flag == "1" and os.path.isfile(mani
     try:
         with open(manifest_path, encoding="utf-8") as fh:
             existing = json.load(fh)
-        existing_origins = existing.get("allowed_origins")
+        existing_origins = existing.get("allowed_origins") if isinstance(existing, dict) else None
         if isinstance(existing_origins, list):
             merged = []
             for origin in existing_origins:

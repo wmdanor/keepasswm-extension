@@ -362,6 +362,7 @@ jobs:
           CRX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${CRX_NAME}"
           SUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/SHA256SUMS.txt"
           SIGNED_MARKER="<!-- signed-preview-sha:${HEAD_SHA} -->"
+          UNAUDITED_MARKER="<!-- signed-preview-unaudited-sha:${HEAD_SHA} -->"
 
           NOTES_FILE="$(mktemp)"
           COMMENT_FILE="$(mktemp)"
@@ -369,6 +370,10 @@ jobs:
           trap 'rm -f "$NOTES_FILE" "$COMMENT_FILE" "$ERR_FILE"' EXIT
 
           KEEP_SIGNED_CRX=0
+          KEEP_UNAUDITED=0
+          KEEP_MARKER=""
+          PR_TITLE_SUFFIX=""
+          AUDIT_BANNER=""
           REL_EXISTS=0
           REL_JSON=""
           if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>"$ERR_FILE")"; then
@@ -378,10 +383,19 @@ jobs:
               echo "::error::Refusing to overwrite non-prerelease ${PR_TAG}."
               exit 1
             fi
-            HAS_MARKER="$(jq -r --arg m "$SIGNED_MARKER" '(.body // "") | contains($m)' <<<"$REL_JSON")"
+            HAS_AUDITED="$(jq -r --arg m "$SIGNED_MARKER" '(.body // "") | contains($m)' <<<"$REL_JSON")"
+            HAS_UNAUDITED="$(jq -r --arg m "$UNAUDITED_MARKER" '(.body // "") | contains($m)' <<<"$REL_JSON")"
             HAS_CRX="$(jq -r --arg n "$CRX_NAME" '[.assets[].name] | index($n) != null' <<<"$REL_JSON")"
-            if [ "$HAS_MARKER" = "true" ] && [ "$HAS_CRX" = "true" ]; then
+            if [ "$HAS_CRX" = "true" ] && { [ "$HAS_AUDITED" = "true" ] || [ "$HAS_UNAUDITED" = "true" ]; }; then
               KEEP_SIGNED_CRX=1
+              if [ "$HAS_AUDITED" = "true" ]; then
+                KEEP_MARKER="$SIGNED_MARKER"
+              else
+                KEEP_MARKER="$UNAUDITED_MARKER"
+                KEEP_UNAUDITED=1
+                PR_TITLE_SUFFIX=" · UNAUDITED"
+                AUDIT_BANNER="> **WARNING: UNAUDITED (manual maintainer dispatch)** — \`security-audit/transparent-review\` had not passed when this preview was signed."
+              fi
               gh release download "$PR_TAG" -p "$CRX_NAME" -D "$OUT_DIR" -R "$GITHUB_REPOSITORY" --clobber
               (
                 cd "$OUT_DIR"
@@ -397,7 +411,10 @@ jobs:
 
           {
             if [ "$KEEP_SIGNED_CRX" -eq 1 ]; then
-              printf '%s\n' "$SIGNED_MARKER"
+              printf '%s\n' "$KEEP_MARKER"
+              if [ -n "$AUDIT_BANNER" ]; then
+                printf '%s\n\n' "$AUDIT_BANNER"
+              fi
             fi
             printf 'Temporary preview extension packages for PR #%s (automatically deleted when this PR is merged or closed).\n\n' "$PR_NUMBER"
             if [ "$KEEP_SIGNED_CRX" -eq 1 ]; then
@@ -435,21 +452,21 @@ jobs:
               --prerelease \
               --latest=false \
               --target "$HEAD_SHA" \
-              --title "PR #${PR_NUMBER} Preview (${SHORT_SHA})" \
+              --title "PR #${PR_NUMBER} Preview (${SHORT_SHA}${PR_TITLE_SUFFIX})" \
               --notes-file "$NOTES_FILE"
           else
             gh release create "$PR_TAG" "${UPLOAD_ASSETS[@]}" -R "$GITHUB_REPOSITORY" \
               --prerelease \
               --latest=false \
               --target "$HEAD_SHA" \
-              --title "PR #${PR_NUMBER} Preview (${SHORT_SHA})" \
+              --title "PR #${PR_NUMBER} Preview (${SHORT_SHA}${PR_TITLE_SUFFIX})" \
               --notes-file "$NOTES_FILE"
           fi
 
           COMMENTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate | jq -s 'add // []')"
           EXISTING_COMMENT="$(jq -c '[.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- pr-preview-extension -->")))] | .[0] // empty' <<<"$COMMENTS_JSON")"
           EXISTING_COMMENT_ID="$(jq -r '.id // empty' <<<"$EXISTING_COMMENT")"
-          EXISTING_HAS_SIGNED="$(jq -r --arg m "$SIGNED_MARKER" '(.body // "") | contains($m)' <<<"$EXISTING_COMMENT")"
+          EXISTING_HAS_SIGNED="$(jq -r --arg a "$SIGNED_MARKER" --arg u "$UNAUDITED_MARKER" '(.body // "") as $b | ($b | contains($a)) or ($b | contains($u))' <<<"$EXISTING_COMMENT")"
 
           if [ -n "$EXISTING_COMMENT_ID" ] && [ "$EXISTING_HAS_SIGNED" = "true" ]; then
             echo "::notice::Sticky PR comment already carries signed preview marker for ${HEAD_SHA}; preserving it."
@@ -461,7 +478,10 @@ jobs:
             printf '## PR Preview Extension Packages (`%s`)\n' "$PR_TAG"
             printf 'Built from commit `%s`:\n\n' "$HEAD_SHA"
             if [ "$KEEP_SIGNED_CRX" -eq 1 ]; then
-              printf '%s\n' "$SIGNED_MARKER"
+              printf '%s\n' "$KEEP_MARKER"
+              if [ "$KEEP_UNAUDITED" -eq 1 ]; then
+                printf '%s\n\n' "$AUDIT_BANNER"
+              fi
               printf -- '- **Signed KeePassWM Preview (`.crx`, PR snapshot):** [`%s`](%s)\n' "$CRX_NAME" "$CRX_URL"
             else
               printf '**Signed KeePassWM Preview `.crx`:** _Awaiting `security-audit/transparent-review` before signing._\n\n'
@@ -1138,6 +1158,7 @@ jobs:
           TITLE_SUFFIX=""
           AUDIT_BANNER=""
           if [ "$IS_AUDITED" != "true" ]; then
+            SIGNED_MARKER="<!-- signed-preview-unaudited-sha:${HEAD_SHA} -->"
             TITLE_SUFFIX=" · UNAUDITED"
             AUDIT_BANNER="> **WARNING: UNAUDITED (manual maintainer dispatch)** — \`security-audit/transparent-review\` had not passed when this preview was signed."
             VERSION_LABEL="${BASE_VERSION} (channel v${PREVIEW_VERSION} · UNAUDITED)"
