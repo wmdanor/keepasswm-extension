@@ -1,0 +1,122 @@
+name: "Cleanup PR Preview Release"
+
+# Deletes temporary `pr-<N>` prereleases and tags for closed or merged same-repo PRs.
+# Runs strictly from trusted `main` via `workflow_run` (after `PR Closed Signal` on PR
+# close/merge), `push` (on merge to `main`), or `workflow_dispatch`. Never uses blocked
+# `pull_request_target`, never grants write permissions to `pull_request` workflows, and
+# never checks out or runs PR code.
+on:
+  workflow_run:
+    workflows: ["PR Closed Signal"]
+    types: [completed]
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pr-preview-cleanup
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cleanup-pr-preview:
+    name: Delete Temporary PR Preview Release
+    if: >-
+      github.repository == 'wmdanor/keepasswm-extension' &&
+      github.repository_owner == 'wmdanor' &&
+      (
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.event == 'pull_request' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.path == '.github/workflows/pr-closed-signal.yml' &&
+         github.event.workflow_run.head_repository.full_name == github.repository) ||
+        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+         github.ref == 'refs/heads/main')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Delete pr-<N> prereleases and tags for closed same-repo PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ERR_FILE="$(mktemp)"
+          trap 'rm -f "$ERR_FILE"' EXIT
+
+          REL_TAGS="$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select(.prerelease == true and (.tag_name | test("^pr-[1-9][0-9]*$"))) | .tag_name'
+          )"
+          REF_TAGS="$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/pr-" \
+              --jq '.[].ref | sub("^refs/tags/"; "") | select(test("^pr-[1-9][0-9]*$"))'
+          )"
+          CANDIDATE_TAGS="$(printf '%s\n%s\n' "$REL_TAGS" "$REF_TAGS" | awk 'NF' | sort -u)"
+
+          if [ -z "$CANDIDATE_TAGS" ]; then
+            echo "No temporary pr-<N> preview releases or tags found."
+            exit 0
+          fi
+
+          while IFS= read -r PR_TAG; do
+            [ -n "$PR_TAG" ] || continue
+            if [[ ! "$PR_TAG" =~ ^pr-([1-9][0-9]*)$ ]]; then
+              echo "::warning::Skipping unexpected tag name: ${PR_TAG}"
+              continue
+            fi
+            PR_NUMBER="${BASH_REMATCH[1]}"
+
+            if ! PR_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" 2>"$ERR_FILE")"; then
+              if grep -q "(HTTP 404)" "$ERR_FILE"; then
+                echo "::notice::No pull request found for ${PR_TAG}; skipping."
+                continue
+              fi
+              echo "::error::Failed to query PR #${PR_NUMBER}: $(cat "$ERR_FILE")"
+              exit 1
+            fi
+
+            PR_STATE="$(jq -r '.state // empty' <<<"$PR_JSON")"
+            HEAD_REPO="$(jq -r '.head.repo.full_name // empty' <<<"$PR_JSON")"
+
+            if [ "$PR_STATE" != "closed" ]; then
+              echo "PR #${PR_NUMBER} is ${PR_STATE}; keeping ${PR_TAG}."
+              continue
+            fi
+            if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+              echo "::notice::PR #${PR_NUMBER} is from an external repository; skipping ${PR_TAG}."
+              continue
+            fi
+
+            if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>"$ERR_FILE")"; then
+              IS_PRERELEASE="$(jq -r '.prerelease' <<<"$REL_JSON")"
+              if [ "$IS_PRERELEASE" != "true" ]; then
+                echo "::warning::Refusing to delete non-prerelease ${PR_TAG}."
+                continue
+              fi
+              gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY"
+              echo "Deleted temporary PR preview release and tag ${PR_TAG}."
+            elif grep -q "(HTTP 404)" "$ERR_FILE"; then
+              echo "No temporary PR preview release found for ${PR_TAG}."
+            else
+              echo "::error::Failed to inspect release ${PR_TAG}: $(cat "$ERR_FILE")"
+              exit 1
+            fi
+
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>"$ERR_FILE"; then
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null
+              echo "Deleted lingering tag ${PR_TAG}."
+            elif ! grep -q "(HTTP 404)" "$ERR_FILE"; then
+              echo "::error::Failed to inspect tag ${PR_TAG}: $(cat "$ERR_FILE")"
+              exit 1
+            fi
+          done <<<"$CANDIDATE_TAGS"
