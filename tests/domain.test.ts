@@ -63,10 +63,57 @@ describe('shared/domain', () => {
     expect(res.reason).toBe('no-entry-url');
   });
 
-  it('reads entry URLs with and without a scheme', () => {
+  it('reads entry URLs with and without a scheme and rejects non-web opaque schemes', () => {
+    expect(parseEntryUrl('example.com')?.href).toBe('https://example.com/');
     expect(parseEntryUrl('example.com:8080/x')?.href).toBe('https://example.com:8080/x');
+    expect(parseEntryUrl('localhost:3000')?.href).toBe('https://localhost:3000/');
+    expect(parseEntryUrl('192.168.1.1:8443')?.href).toBe('https://192.168.1.1:8443/');
+    expect(parseEntryUrl('[::1]:8080')?.href).toBe('https://[::1]:8080/');
+    expect(parseEntryUrl('ftp://files.example.com')?.protocol).toBe('ftp:');
     expect(parseEntryUrl('ftp://files.example.com')?.hostname).toBe('files.example.com');
-    expect(parseEntryUrl('javascript:alert(1)')).toBeNull();
-    expect(parseEntryUrl(' ')).toBeNull();
+    for (const bad of [
+      'mailto:user@example.com',
+      'javascript:alert(1)',
+      'javascript:80',
+      'ssh:host',
+      'ftp:host',
+      'data:text/html,<script>',
+      'tel:12345',
+      'about:blank',
+      'file:/etc/passwd',
+      'http:example.com',
+      'https:example.com',
+      'example.com:99999',
+      ' ',
+    ]) {
+      expect(parseEntryUrl(bad), bad).toBeNull();
+    }
+  });
+
+  it('rejects non-web entry URLs and non-http active tabs in checkDomainMatch and mayRevealToPage', () => {
+    expect(checkDomainMatch('ftp://files.example.com', 'https://files.example.com/')).toMatchObject({
+      matches: false,
+      reason: 'no-entry-url',
+    });
+    expect(checkDomainMatch('ssh://host.example', 'https://host.example/')).toMatchObject({
+      matches: false,
+      reason: 'no-entry-url',
+    });
+    expect(checkDomainMatch('mailto:user@example.com', 'https://example.com/')).toMatchObject({
+      matches: false,
+      reason: 'no-entry-url',
+    });
+    expect(checkDomainMatch('https://example.com', 'example.com')).toMatchObject({
+      matches: false,
+      reason: 'non-http-tab',
+    });
+    expect(checkDomainMatch('ftp://files.example.com', 'ftp://files.example.com/')).toMatchObject({
+      matches: false,
+      reason: 'non-http-tab',
+    });
+    expect(mayRevealToPage('ftp://files.example.com', 'ftp://files.example.com/')).toBe(false);
+    expect(mayRevealToPage('file:///tmp/a', 'file:///tmp/a')).toBe(false);
+    expect(mayRevealToPage('mailto:a@b.c', 'mailto:a@b.c')).toBe(false);
+    expect(mayRevealToPage('null', 'null')).toBe(false);
   });
 });

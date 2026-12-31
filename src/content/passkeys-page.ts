@@ -6,6 +6,7 @@
  */
 
 import { fromBase64, toBase64 } from '@shared/base64';
+import { sanitizePublicKeyOptions } from '@shared/passkeys';
 import { isPasskeyContext, PASSKEY_CHANNEL } from './passkeys-channel';
 
 interface BridgeRequestMsg {
@@ -26,11 +27,6 @@ interface BridgeResponseMsg {
   error?: string;
 }
 
-/** Unlike `instanceof`, also recognizes buffers created in another frame. */
-function isBufferSource(value: unknown): value is BufferSource {
-  return ArrayBuffer.isView(value) || Object.prototype.toString.call(value) === '[object ArrayBuffer]';
-}
-
 function bytesToBase64Url(input: BufferSource): string {
   const bytes = ArrayBuffer.isView(input)
     ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
@@ -40,25 +36,6 @@ function bytesToBase64Url(input: BufferSource): string {
 
 function base64UrlToArrayBuffer(b64url: string): ArrayBuffer {
   return fromBase64(b64url.replace(/-/g, '+').replace(/_/g, '/')).buffer as ArrayBuffer;
-}
-
-function serializePublicKeyOptions(value: unknown): unknown {
-  if (isBufferSource(value)) {
-    return bytesToBase64Url(value);
-  }
-  if (Array.isArray(value)) {
-    return value.map(serializePublicKeyOptions);
-  }
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined && typeof v !== 'function') {
-        out[k] = serializePublicKeyOptions(v);
-      }
-    }
-    return out;
-  }
-  return value;
 }
 
 function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'create'): PublicKeyCredential {
@@ -202,7 +179,12 @@ function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'cre
       if (!options?.publicKey || mediation === 'conditional') {
         return nativeCreate(options);
       }
-      const serialized = serializePublicKeyOptions(options.publicKey) as Record<string, unknown>;
+      let serialized: Record<string, unknown>;
+      try {
+        serialized = sanitizePublicKeyOptions(options.publicKey, bytesToBase64Url);
+      } catch {
+        return nativeCreate(options);
+      }
       const res = await callExtension('create', serialized, options.signal);
       if (res.ok && res.data && Object.keys(res.data).length > 0) {
         return buildPublicKeyCredential(res.data, 'create');
@@ -223,7 +205,12 @@ function buildPublicKeyCredential(raw: Record<string, unknown>, op: 'get' | 'cre
       ) {
         return nativeGet(options);
       }
-      const serialized = serializePublicKeyOptions(options.publicKey) as Record<string, unknown>;
+      let serialized: Record<string, unknown>;
+      try {
+        serialized = sanitizePublicKeyOptions(options.publicKey, bytesToBase64Url);
+      } catch {
+        return nativeGet(options);
+      }
       const res = await callExtension('get', serialized, options.signal);
       if (res.ok && res.data && Object.keys(res.data).length > 0) {
         return buildPublicKeyCredential(res.data, 'get');

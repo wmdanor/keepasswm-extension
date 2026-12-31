@@ -5,15 +5,49 @@ export interface DomainMatchResult {
   reason?: 'different-domain' | 'different-port' | 'no-entry-url' | 'scheme-downgrade' | 'non-http-tab';
 }
 
+function isHttpProtocol(protocol: string): boolean {
+  return protocol === 'http:' || protocol === 'https:';
+}
+
+function parseHttpTabUrl(raw?: string): URL | null {
+  if (!raw || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    return isHttpProtocol(parsed.protocol) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Reads the URL field of an entry, where people often leave out the scheme. */
 export function parseEntryUrl(raw?: string): URL | null {
   if (!raw || !raw.trim()) return null;
   const trimmed = raw.trim();
   try {
-    const normalized = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
-      ? trimmed
-      : `https://${trimmed}`;
-    return new URL(normalized);
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+      return new URL(trimmed);
+    }
+    let direct: URL | null = null;
+    try {
+      direct = new URL(trimmed);
+    } catch {
+      direct = null;
+    }
+    if (direct) {
+      // WHATWG URL parsed `<scheme>:<rest>` without `://`. Only treat explicit `localhost:<port>`
+      // or dotted `<host>:<port>` web hosts as schemeless URLs, never non-web schemes.
+      const colonIdx = trimmed.indexOf(':');
+      const hostLike = colonIdx > 0 ? trimmed.slice(0, colonIdx).toLowerCase() : '';
+      const rest = colonIdx > 0 ? trimmed.slice(colonIdx + 1) : '';
+      const portMatch = rest.match(/^(\d{1,5})(?:[/?#]|$)/);
+      const portNum = portMatch ? Number(portMatch[1]) : 0;
+      const isSchemelessHostPort =
+        (hostLike === 'localhost' || hostLike.includes('.')) &&
+        portNum >= 1 &&
+        portNum <= 65535;
+      if (!isSchemelessHostPort) return null;
+    }
+    return new URL(`https://${trimmed}`);
   } catch {
     return null;
   }
@@ -30,17 +64,33 @@ function isSameHostOrSubdomain(host: string, parent: string): boolean {
 /** Whether a page may be shown a password that was typed on `sourceOrigin`. */
 export function mayRevealToPage(sourceOrigin: string, pageUrl: string): boolean {
   try {
-    return new URL(sourceOrigin).origin === new URL(pageUrl).origin;
+    const source = new URL(sourceOrigin);
+    const page = new URL(pageUrl);
+    return (
+      isHttpProtocol(source.protocol) &&
+      isHttpProtocol(page.protocol) &&
+      source.origin !== 'null' &&
+      page.origin !== 'null' &&
+      source.origin === page.origin
+    );
   } catch {
     return false;
   }
 }
 
 export function checkDomainMatch(entryUrl: string | undefined, activeUrl: string | undefined): DomainMatchResult {
-  const activeParsed = parseEntryUrl(activeUrl);
-  const activeHost = activeParsed?.hostname ?? '';
+  let rawActive: URL | null = null;
+  if (activeUrl && activeUrl.trim()) {
+    try {
+      rawActive = new URL(activeUrl.trim());
+    } catch {
+      rawActive = null;
+    }
+  }
+  const activeParsed = parseHttpTabUrl(activeUrl);
+  const activeHost = activeParsed?.hostname ?? rawActive?.hostname ?? '';
 
-  if (!activeParsed || (activeParsed.protocol !== 'http:' && activeParsed.protocol !== 'https:')) {
+  if (!activeParsed) {
     return {
       matches: false,
       entryHost: parseEntryUrl(entryUrl)?.hostname ?? '',
@@ -50,9 +100,10 @@ export function checkDomainMatch(entryUrl: string | undefined, activeUrl: string
   }
 
   const entryParsed = parseEntryUrl(entryUrl);
+  const isWebEntry = entryParsed !== null && isHttpProtocol(entryParsed.protocol);
   const entryHost = entryParsed?.hostname ?? '';
 
-  if (!entryParsed || !entryHost) {
+  if (!entryParsed || !isWebEntry || !entryHost) {
     return {
       matches: false,
       entryHost: '',

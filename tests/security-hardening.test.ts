@@ -1046,4 +1046,201 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       wrap.remove();
     }
   });
+
+  it('ignores outline-width when outline is disabled in stylesheets and respects clip-path clipping on shadow overlays', () => {
+    const user = document.createElement('input');
+    user.type = 'text';
+    user.autocomplete = 'username';
+    const decoy = document.createElement('div');
+    decoy.style.position = 'fixed';
+    decoy.style.pointerEvents = 'none';
+    decoy.style.boxShadow = '0 0 0 500px rgb(255, 255, 255)';
+    const clipAncestor = document.createElement('div');
+    clipAncestor.style.position = 'relative';
+    clipAncestor.appendChild(decoy);
+    document.body.appendChild(user);
+    document.body.appendChild(clipAncestor);
+    mockRect(user, 180, 36, 100, 100);
+    mockRect(clipAncestor, 20, 20, 10, 10);
+    mockRect(decoy, 10, 10, 10, 10);
+
+    const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+    Object.defineProperty(document, 'elementsFromPoint', {
+      configurable: true,
+      value: () => [user, document.body, document.documentElement],
+    });
+    const origStyleSheets = Object.getOwnPropertyDescriptor(document, 'styleSheets');
+    const origGcs = window.getComputedStyle.bind(window);
+    const noopSheet = {
+      cssRules: [
+        {
+          selectorText: '.outline-off',
+          style: {
+            getPropertyValue: (p: string) =>
+              p === 'outline-style' ? 'none' : p === 'outline-width' ? 'medium' : '',
+          },
+        },
+        {
+          selectorText: '.outline-shorthand-off',
+          style: {
+            getPropertyValue: (p: string) =>
+              p === 'outline' ? '2px none red' : p === 'outline-width' ? '2px' : '',
+          },
+        },
+      ],
+    };
+    Object.defineProperty(document, 'styleSheets', {
+      configurable: true,
+      get: () => [noopSheet],
+    });
+
+    try {
+      // Unclipped giant shadow must block
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+
+      // Strictly zero-area clip-path shapes on the element itself must NOT falsely block
+      for (const cp of [
+        'inset(50%)',
+        'rect(0px 10px 0px 10px)',
+        'xywh(0px 0px 0px 100%)',
+        'circle(0px at 50% 50%)',
+        'ellipse(0px 50px)',
+        'polygon(0 0, 0 0, 0 0)',
+        'polygon(50% 0, 50% 100%, 50% 50%)',
+        'polygon(0 10px, 100% 10px, 50% 10px)',
+      ]) {
+        decoy.style.clipPath = cp;
+        expect(isInputAccessibleAtPoint(user), cp).toBe(true);
+      }
+
+      // Clipped on ancestor also unblocks the child's giant shadow
+      decoy.style.clipPath = '';
+      clipAncestor.style.clipPath = 'inset(50%)';
+      expect(isInputAccessibleAtPoint(user)).toBe(true);
+      clipAncestor.style.clipPath = '';
+
+      // Unknown, malformed, or non-zero-area clip-paths fail conservatively (still block)
+      for (const cp of [
+        'url(#unknown-mask)',
+        'polygon(invalid, syntax)',
+        'polygon(0 0, 10px 0, 10px 5px)',
+        'inset(0px 10px 0px 0px)',
+        'rect(0px, 10px, 0px, 10px)',
+        'ellipse(0px invalid)',
+        'ellipse(0px)',
+        'xywh(0px 0px 0px -10px)',
+      ]) {
+        decoy.style.clipPath = cp;
+        expect(isInputAccessibleAtPoint(user), cp).toBe(false);
+      }
+
+      // Rotated offset-path box with non-zero-area clip-path stays blocked; zero-area unblocks
+      decoy.style.setProperty('offset-path', 'path("M 0 0 L 200 200")');
+      decoy.style.clipPath = 'polygon(0 0, 10px 0, 10px 5px)';
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+      decoy.style.clipPath = 'inset(50%)';
+      expect(isInputAccessibleAtPoint(user)).toBe(true);
+      decoy.style.removeProperty('offset-path');
+
+      // Transformed element stays blocked on non-zero-area clip-path; zero-area still unblocks
+      decoy.style.clipPath = 'polygon(0 0, 10px 0, 10px 5px)';
+      decoy.style.transform = 'scale(100)';
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+      decoy.style.clipPath = 'inset(50%)';
+      expect(isInputAccessibleAtPoint(user)).toBe(true);
+      decoy.style.transform = '';
+      decoy.style.clipPath = '';
+
+      // SVG cover under a scaled viewBox and SVG shape inside a clipped <g> must stay blocked
+      // for non-zero-area clip-paths, while zero-area clip-path still unblocks.
+      const svgCover = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svgCover.setAttribute('viewBox', '0 0 10 10');
+      svgCover.style.position = 'fixed';
+      svgCover.style.pointerEvents = 'none';
+      const svgGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      const svgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      svgRect.setAttribute('width', '10');
+      svgRect.setAttribute('height', '10');
+      svgRect.setAttribute('fill', 'rgb(255, 255, 255)');
+      svgGroup.appendChild(svgRect);
+      svgCover.appendChild(svgGroup);
+      document.body.appendChild(svgCover);
+      mockRect(svgCover, 400, 200, 50, 50);
+      mockRect(svgGroup, 400, 200, 50, 50);
+      mockRect(svgRect, 400, 200, 50, 50);
+      try {
+        // Temporarily disable decoy shadow so only SVG occlusion is evaluated
+        decoy.style.boxShadow = 'none';
+        svgRect.style.clipPath = 'polygon(0 0, 10px 0, 10px 5px)';
+        expect(isInputAccessibleAtPoint(user)).toBe(false);
+        svgRect.style.clipPath = '';
+        svgGroup.style.clipPath = 'inset(0px 10px 0px 0px)';
+        expect(isInputAccessibleAtPoint(user)).toBe(false);
+        svgGroup.style.clipPath = 'inset(50%)';
+        expect(isInputAccessibleAtPoint(user)).toBe(true);
+      } finally {
+        svgCover.remove();
+        decoy.style.boxShadow = '0 0 0 500px rgb(255, 255, 255)';
+      }
+
+      // Stylesheet rules disabling outline must not cause unrelated elements to be indexed,
+      // while var(...) references containing none/hidden as hyphenated segments MUST still be indexed.
+      const varSheet = {
+        cssRules: [
+          ...noopSheet.cssRules,
+          {
+            selectorText: '.outline-var-none',
+            style: {
+              getPropertyValue: (p: string) =>
+                p === 'outline' ? 'var(--outline-none, 2px solid red)' : '',
+            },
+          },
+          {
+            selectorText: '.outline-var-hidden',
+            style: {
+              getPropertyValue: (p: string) =>
+                p === 'outline' ? 'var(--border-hidden)' : '',
+            },
+          },
+        ],
+      };
+      Object.defineProperty(document, 'styleSheets', {
+        configurable: true,
+        get: () => [varSheet],
+      });
+      const plain = document.createElement('span');
+      plain.className = 'outline-off outline-shorthand-off';
+      const varNoneEl = document.createElement('span');
+      varNoneEl.className = 'outline-var-none';
+      const varHiddenEl = document.createElement('span');
+      varHiddenEl.className = 'outline-var-hidden';
+      document.body.appendChild(plain);
+      document.body.appendChild(varNoneEl);
+      document.body.appendChild(varHiddenEl);
+      mockRect(plain, 20, 20, 900, 900);
+      mockRect(varNoneEl, 20, 20, 900, 900);
+      mockRect(varHiddenEl, 20, 20, 900, 900);
+      const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => origGcs(el, pseudo));
+      try {
+        // Check without decoy occlusion so the scan inspects every stylesheet candidate
+        decoy.style.boxShadow = 'none';
+        expect(isInputAccessibleAtPoint(user)).toBe(true);
+        expect(gcsSpy.mock.calls.some(([el]) => el === plain)).toBe(false);
+        expect(gcsSpy.mock.calls.some(([el]) => el === varNoneEl)).toBe(true);
+        expect(gcsSpy.mock.calls.some(([el]) => el === varHiddenEl)).toBe(true);
+      } finally {
+        gcsSpy.mockRestore();
+        plain.remove();
+        varNoneEl.remove();
+        varHiddenEl.remove();
+      }
+    } finally {
+      if (origStyleSheets) Object.defineProperty(document, 'styleSheets', origStyleSheets);
+      else delete (document as unknown as Record<string, unknown>).styleSheets;
+      if (prevEfps) Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+      else delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+      user.remove();
+      clipAncestor.remove();
+    }
+  });
 });

@@ -101,4 +101,49 @@ describe('background/clipboard', () => {
     vi.useRealTimers();
     await vi.waitFor(() => expect(clipboard).toBe(''));
   });
+
+  it('cancels pending timers and alarms when clearCopiedSecret runs early and serializes concurrent calls', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('browser', { ...browserApi, offscreen });
+    const { scheduleClipboardClear, clearCopiedSecret } = await startBackground();
+    await scheduleClipboardClear('secret', 15);
+    clearAlarm.mockClear();
+
+    await Promise.all([clearCopiedSecret(), clearCopiedSecret()]);
+    expect(clearAlarm).toHaveBeenCalledWith('clear-clipboard');
+    expect(offscreen.createDocument).toHaveBeenCalledOnce();
+    expect(sendToOffscreen).toHaveBeenCalledOnce();
+    expect(offscreen.closeDocument).toHaveBeenCalledOnce();
+
+    // New copy scheduled while a clear runs must not have its digest wiped out by the earlier clear
+    await Promise.all([clearCopiedSecret(), scheduleClipboardClear('newer', 60)]);
+    expect(session.size).toBe(1);
+    vi.advanceTimersByTime(20_000);
+    expect(offscreen.createDocument).toHaveBeenCalledOnce();
+  });
+
+  it('cleans up stale offscreen documents via getContexts and recovers from already-exists errors', async () => {
+    const getContexts = vi.fn(async () => [{ contextType: 'OFFSCREEN_DOCUMENT' }]);
+    vi.stubGlobal('browser', {
+      ...browserApi,
+      runtime: { ...browserApi.runtime, getContexts },
+      offscreen,
+    });
+    const { scheduleClipboardClear, clearCopiedSecret } = await startBackground();
+    await scheduleClipboardClear('secret', 60);
+    await clearCopiedSecret();
+    expect(getContexts).toHaveBeenCalledWith({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
+    expect(offscreen.closeDocument).toHaveBeenCalledTimes(2);
+    expect(offscreen.createDocument).toHaveBeenCalledOnce();
+    expect(sendToOffscreen).toHaveBeenCalledOnce();
+
+    // Fallback when runtime.getContexts is absent and createDocument reports a stale document
+    vi.clearAllMocks();
+    vi.stubGlobal('browser', { ...browserApi, offscreen });
+    offscreen.createDocument.mockRejectedValueOnce(new Error('Only a single offscreen document may be created'));
+    await scheduleClipboardClear('secret-2', 60);
+    await clearCopiedSecret();
+    expect(sendToOffscreen).toHaveBeenCalledOnce();
+    expect(offscreen.closeDocument).toHaveBeenCalledOnce();
+  });
 });

@@ -1007,11 +1007,25 @@ function collectStylesheetCandidates(root: Document | ShadowRoot): RootStyleshee
         const os = styleDecl?.getPropertyValue?.('outline-style')?.trim().toLowerCase() ?? '';
         const ow = styleDecl?.getPropertyValue?.('outline-width')?.trim().toLowerCase() ?? '';
         const ol = styleDecl?.getPropertyValue?.('outline')?.trim().toLowerCase() ?? '';
+        const outlineHasVar = ol.includes('var(');
+        const outlineTokens = outlineHasVar ? [] : ol.split(/\s+/).filter(Boolean);
+        const outlineHasNoneToken =
+          !outlineHasVar && outlineTokens.some((t) => t === 'none' || t === 'hidden');
+        const outlineDisabled = os === 'none' || os === 'hidden' || outlineHasNoneToken;
+        const hasOutlineShorthand =
+          Boolean(ol) &&
+          (outlineHasVar ||
+            (ol !== 'none' &&
+              ol !== 'initial' &&
+              ol !== 'unset' &&
+              ol !== '0' &&
+              ol !== '0px' &&
+              !outlineHasNoneToken));
         const hasOutsetPaint =
           (Boolean(bs) && bs !== 'none' && bs !== 'initial' && bs !== 'unset') ||
           (Boolean(os) && os !== 'none' && os !== 'hidden' && os !== 'initial' && os !== 'unset') ||
-          (Boolean(ow) && ow !== '0px' && ow !== '0') ||
-          (Boolean(ol) && ol !== 'none' && ol !== '0' && ol !== '0px');
+          (!outlineDisabled && Boolean(ow) && ow !== '0px' && ow !== '0') ||
+          hasOutlineShorthand;
         if (hasOutsetPaint && effectiveSel) {
           for (const rawSel of splitTopLevelCommas(effectiveSel, true)) {
             if (/::/.test(rawSel) || /:(?:before|after)\b/i.test(rawSel)) continue;
@@ -1255,6 +1269,129 @@ function getEffectiveSubtreeOpacity(
   return effectiveOpacity;
 }
 
+function parseLengthOrPercentToken(
+  raw: string | undefined,
+): { value: number; unit: string } | null {
+  if (!raw) return null;
+  const m = raw.trim().toLowerCase().match(/^([+-]?(?:\d+\.?\d*|\.\d+))(px|%|vw|vh)?$/);
+  if (!m) return null;
+  const value = Number.parseFloat(m[1]!);
+  if (!Number.isFinite(value)) return null;
+  const unit = m[2] ?? '';
+  if (!unit && value !== 0) return null;
+  return { value, unit: value === 0 ? '0' : unit };
+}
+
+function isZeroPercentOrLength(raw: string | undefined): boolean {
+  const parsed = parseLengthOrPercentToken(raw);
+  return parsed !== null && parsed.value === 0;
+}
+
+function isNonNegativeLengthOrPercent(raw: string | undefined): boolean {
+  const parsed = parseLengthOrPercentToken(raw);
+  return parsed !== null && parsed.value >= 0;
+}
+
+function tokensOrderedGte(
+  a: { value: number; unit: string },
+  b: { value: number; unit: string },
+): boolean {
+  if (a.unit === '0' && b.unit === '0') return true;
+  if (a.unit === '0') return b.value < 0;
+  if (b.unit === '0') return a.value > 0;
+  return a.unit === b.unit && a.value >= b.value;
+}
+
+/**
+ * Conservatively checks whether a CSS `clip-path` basic shape has zero area in every
+ * coordinate system (independent of element rects, SVG `viewBox`, `offset-path`, transforms,
+ * or zoom). Returns `false` for non-zero-area shapes, `url(...)`, non-`border-box` geometry
+ * boxes, or unrecognized syntax so overlays are never falsely ignored.
+ */
+function isZeroAreaClipPath(rawClipPath: string | undefined): boolean {
+  if (!rawClipPath) return false;
+  let cp = rawClipPath.trim().toLowerCase();
+  if (!cp || cp === 'none') return false;
+  cp = cp.replace(/^border-box\s+/, '').replace(/\s+border-box$/, '');
+  const match = cp.match(/^([a-z]+)\((.*)\)$/);
+  if (!match) return false;
+  const fn = match[1]!;
+  const body = match[2]!.trim();
+
+  if (fn === 'circle') {
+    const atParts = body.split(/\s+at\s+/);
+    if (atParts.length > 2 || (atParts.length === 2 && !atParts[1]?.trim())) return false;
+    return isZeroPercentOrLength(atParts[0]);
+  }
+  if (fn === 'ellipse') {
+    const atParts = body.split(/\s+at\s+/);
+    if (atParts.length > 2 || (atParts.length === 2 && !atParts[1]?.trim())) return false;
+    const parts = (atParts[0]?.trim() ?? '').split(/\s+/).filter(Boolean);
+    if (parts.length !== 2) return false;
+    const isValidRadius = (t: string) =>
+      isNonNegativeLengthOrPercent(t) || t === 'closest-side' || t === 'farthest-side';
+    if (!isValidRadius(parts[0]!) || !isValidRadius(parts[1]!)) return false;
+    return isZeroPercentOrLength(parts[0]) || isZeroPercentOrLength(parts[1]);
+  }
+  if (fn === 'inset') {
+    const dims = body.replace(/\s+round\s+.*$/, '').trim();
+    const parts = dims.split(/\s+/).filter(Boolean);
+    if (parts.length < 1 || parts.length > 4) return false;
+    const parsed = parts.map(parseLengthOrPercentToken);
+    if (parsed.some((p) => p === null)) return false;
+    const top = parsed[0]!;
+    const right = parsed[1] ?? top;
+    const bottom = parsed[2] ?? top;
+    const left = parsed[3] ?? right;
+    const axisSumGe100 = (a: { value: number; unit: string }, b: { value: number; unit: string }) =>
+      (a.unit === '%' || a.unit === '0') && (b.unit === '%' || b.unit === '0') && a.value + b.value >= 100;
+    return axisSumGe100(top, bottom) || axisSumGe100(left, right);
+  }
+  if (fn === 'xywh') {
+    const dims = body.replace(/\s+round\s+.*$/, '').trim();
+    const parts = dims.split(/\s+/).filter(Boolean);
+    if (parts.length !== 4) return false;
+    if (!parseLengthOrPercentToken(parts[0]) || !parseLengthOrPercentToken(parts[1])) return false;
+    if (!isNonNegativeLengthOrPercent(parts[2]) || !isNonNegativeLengthOrPercent(parts[3])) return false;
+    return isZeroPercentOrLength(parts[2]) || isZeroPercentOrLength(parts[3]);
+  }
+  if (fn === 'rect') {
+    const dims = body.replace(/\s+round\s+.*$/, '').trim();
+    const parts = dims.split(/\s+/).filter(Boolean);
+    if (parts.length !== 4) return false;
+    const top = parts[0] === 'auto' ? { value: 0, unit: '0' } : parseLengthOrPercentToken(parts[0]);
+    const right = parts[1] === 'auto' ? { value: 100, unit: '%' } : parseLengthOrPercentToken(parts[1]);
+    const bottom = parts[2] === 'auto' ? { value: 100, unit: '%' } : parseLengthOrPercentToken(parts[2]);
+    const left = parts[3] === 'auto' ? { value: 0, unit: '0' } : parseLengthOrPercentToken(parts[3]);
+    if (!top || !right || !bottom || !left) return false;
+    return tokensOrderedGte(top, bottom) || tokensOrderedGte(left, right);
+  }
+  if (fn === 'polygon') {
+    const withoutRule = body.replace(/^(?:nonzero|evenodd)\s*,\s*/, '');
+    const rawPts = withoutRule.split(',').map((s) => s.trim()).filter(Boolean);
+    if (rawPts.length === 0) return false;
+    const xs: { value: number; unit: string }[] = [];
+    const ys: { value: number; unit: string }[] = [];
+    for (const pt of rawPts) {
+      const coords = pt.split(/\s+/).filter(Boolean);
+      if (coords.length !== 2) return false;
+      const vx = parseLengthOrPercentToken(coords[0]);
+      const vy = parseLengthOrPercentToken(coords[1]);
+      if (!vx || !vy) return false;
+      xs.push(vx);
+      ys.push(vy);
+    }
+    if (rawPts.length < 3) return true;
+    const allEqual = (vals: { value: number; unit: string }[]) => {
+      const first = vals[0]!;
+      return vals.every((v) => v.unit === first.unit && v.value === first.value);
+    };
+    return allEqual(xs) || allEqual(ys);
+  }
+
+  return false;
+}
+
 function isClippedAwayFromPoint(
   el: Element,
   elStyle: CSSStyleDeclaration,
@@ -1267,6 +1404,16 @@ function isClippedAwayFromPoint(
   hostStyle?: CSSStyleDeclaration,
 ): boolean {
   if (!isPseudo && isSelfInTopLayer(el)) return false;
+
+  if (
+    !isPseudo &&
+    el !== docEl &&
+    el !== docBody &&
+    elStyle.display !== 'contents' &&
+    isZeroAreaClipPath(elStyle.clipPath)
+  ) {
+    return true;
+  }
 
   let waitingForFixedCB = elStyle.position === 'fixed';
   let waitingForAbsCB = elStyle.position === 'absolute';
@@ -1282,6 +1429,13 @@ function isClippedAwayFromPoint(
       if (isSelfInTopLayer(cur)) return false;
       cur = flatParentElement(cur);
       continue;
+    }
+    if (
+      cur !== docEl &&
+      cur !== docBody &&
+      isZeroAreaClipPath(curStyle.clipPath)
+    ) {
+      return true;
     }
     if (waitingForFixedCB) {
       if (createsFixedContainingBlock(curStyle)) {
