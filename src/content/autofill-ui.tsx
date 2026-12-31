@@ -7,7 +7,19 @@ import type {
   LoginEntry,
   PendingSavePrompt,
 } from '@shared/types';
-import { isElementUnaltered, shadowRootsUnder, type DetectedField } from './form-detector';
+import {
+  getColorAlpha,
+  hasActiveViewTransition,
+  isElementUnaltered,
+  isHostPaintTampered,
+  safeDocumentBody,
+  safeDocumentElement,
+  safeFullscreenElement,
+  safeMatches,
+  safeQuerySelectorAll,
+  shadowRootsUnder,
+  type DetectedField,
+} from './form-detector';
 import { OVERLAY_CSS } from './overlay-styles';
 
 export interface OverlayState {
@@ -22,6 +34,7 @@ export interface OverlayState {
   pendingSave: PendingSavePrompt | null;
   savingPending: boolean;
   saveError: string | null;
+  popoverNotice?: string | null;
   activeIndex: number;
 }
 
@@ -52,7 +65,11 @@ function ShieldKeyIcon({ size = 15 }: { size?: number }) {
   );
 }
 
-function computePopoverRect(input: HTMLInputElement): { top: number; left: number; width: number } {
+export function computePopoverRect(input: HTMLInputElement): {
+  top: number;
+  left: number;
+  width: number;
+} {
   const rect = input.getBoundingClientRect();
   const width = Math.max(296, Math.min(340, rect.width));
   const estimatedHeight = 290;
@@ -184,6 +201,12 @@ function OverlayApp({
               ✕
             </button>
           </div>
+
+          {state.popoverNotice && (
+            <div class="kp-pop-notice" role="status">
+              {state.popoverNotice}
+            </div>
+          )}
 
           {phase === 'locked' && (
             <div class="kp-cta-row">
@@ -366,7 +389,7 @@ function OverlayApp({
             </label>
 
             {state.saveError && (
-              <div style={{ color: 'var(--kp-danger)', fontSize: '12px' }}>{state.saveError}</div>
+              <div class="kp-save-error">{state.saveError}</div>
             )}
 
             <div class="kp-save-actions">
@@ -405,48 +428,148 @@ function OverlayApp({
 const HOST_STYLE: Readonly<Record<string, string>> = {
   display: 'block',
   position: 'fixed',
-  inset: '0 auto auto 0',
-  width: '0',
-  height: '0',
-  margin: '0',
-  padding: '0',
-  border: '0',
-  overflow: 'visible',
-  background: 'transparent',
+  top: '0px',
+  left: '0px',
+  right: 'auto',
+  bottom: 'auto',
+  width: '0px',
+  height: '0px',
+  'margin-top': '0px',
+  'margin-right': '0px',
+  'margin-bottom': '0px',
+  'margin-left': '0px',
+  'padding-top': '0px',
+  'padding-right': '0px',
+  'padding-bottom': '0px',
+  'padding-left': '0px',
+  'border-top-width': '0px',
+  'border-right-width': '0px',
+  'border-bottom-width': '0px',
+  'border-left-width': '0px',
+  'border-top-style': 'none',
+  'border-right-style': 'none',
+  'border-bottom-style': 'none',
+  'border-left-style': 'none',
+  'border-image-source': 'none',
+  'overflow-x': 'visible',
+  'overflow-y': 'visible',
+  'background-color': 'transparent',
+  'background-image': 'none',
+  'box-shadow': 'none',
+  'outline-style': 'none',
+  'outline-width': '0px',
   'z-index': '2147483647',
   opacity: '1',
   visibility: 'visible',
   'pointer-events': 'auto',
   filter: 'none',
   'backdrop-filter': 'none',
+  '-webkit-backdrop-filter': 'none',
   'mix-blend-mode': 'normal',
   'clip-path': 'none',
+  clip: 'auto',
   mask: 'none',
+  'mask-image': 'none',
+  '-webkit-mask-image': 'none',
+  '-webkit-mask-box-image': 'none',
   transform: 'none',
   translate: 'none',
   rotate: 'none',
   scale: 'none',
   perspective: 'none',
+  'offset-path': 'none',
+  'will-change': 'auto',
   contain: 'none',
   'content-visibility': 'visible',
-  animation: 'none',
-  transition: 'none',
+  zoom: '1',
+  'animation-name': 'none',
+  'transition-property': 'none',
+  'transition-duration': '0s',
 };
+
+/** Longhand inline !important properties verified directly on the host before trusting user actions. */
+const VERIFIED_HOST_PROPERTIES: ReadonlyArray<readonly [string, string]> = [
+  ['display', 'block'],
+  ['position', 'fixed'],
+  ['top', '0px'],
+  ['left', '0px'],
+  ['right', 'auto'],
+  ['bottom', 'auto'],
+  ['width', '0px'],
+  ['height', '0px'],
+  ['margin-top', '0px'],
+  ['margin-right', '0px'],
+  ['margin-bottom', '0px'],
+  ['margin-left', '0px'],
+  ['padding-top', '0px'],
+  ['padding-right', '0px'],
+  ['padding-bottom', '0px'],
+  ['padding-left', '0px'],
+  ['border-top-width', '0px'],
+  ['border-right-width', '0px'],
+  ['border-bottom-width', '0px'],
+  ['border-left-width', '0px'],
+  ['border-top-style', 'none'],
+  ['border-right-style', 'none'],
+  ['border-bottom-style', 'none'],
+  ['border-left-style', 'none'],
+  ['border-image-source', 'none'],
+  ['overflow-x', 'visible'],
+  ['overflow-y', 'visible'],
+  ['background-color', 'transparent'],
+  ['background-image', 'none'],
+  ['box-shadow', 'none'],
+  ['outline-style', 'none'],
+  ['outline-width', '0px'],
+  ['z-index', '2147483647'],
+  ['opacity', '1'],
+  ['visibility', 'visible'],
+  ['pointer-events', 'auto'],
+  ['filter', 'none'],
+  ['backdrop-filter', 'none'],
+  ['mix-blend-mode', 'normal'],
+  ['clip-path', 'none'],
+  ['clip', 'auto'],
+  ['mask-image', 'none'],
+  ['transform', 'none'],
+  ['translate', 'none'],
+  ['rotate', 'none'],
+  ['scale', 'none'],
+  ['perspective', 'none'],
+  ['offset-path', 'none'],
+  ['will-change', 'auto'],
+  ['contain', 'none'],
+  ['content-visibility', 'visible'],
+  ['zoom', '1'],
+  ['animation-name', 'none'],
+  ['transition-property', 'none'],
+  ['transition-duration', '0s'],
+];
+
+function hasOtherTopLayerElement(root: Document | ShadowRoot, host: HTMLElement): boolean {
+  for (const selector of [':modal', ':popover-open', ':fullscreen']) {
+    try {
+      if (Array.from(safeQuerySelectorAll(root, selector)).some((el) => el !== host)) {
+        return true;
+      }
+    } catch {
+      // Ignore unsupported pseudo-classes in minimal DOM implementations
+    }
+  }
+  return false;
+}
 
 /**
  * Whether the page has something of its own in the top layer, where it may be painted over ours
  * while letting clicks through. The browser does not say what is on top, so any of it counts.
  */
 function pageUsesTopLayer(host: HTMLElement): boolean {
-  if (document.fullscreenElement && document.fullscreenElement !== document.documentElement) {
+  if (safeFullscreenElement(document) || hasActiveViewTransition(document)) {
     return true;
   }
-  if (typeof host.showPopover !== 'function') return false;
-  const hasOpenPopover = (root: Document | ShadowRoot) =>
-    Array.from(root.querySelectorAll(':popover-open')).some((el) => el !== host);
-  if (hasOpenPopover(document)) return true;
-  for (const shadow of shadowRootsUnder(document)) {
-    if (hasOpenPopover(shadow)) return true;
+  if (hasOtherTopLayerElement(document, host)) return true;
+  for (const shadow of shadowRootsUnder(document, host)) {
+    if (hasOtherTopLayerElement(shadow, host)) return true;
   }
   return false;
 }
@@ -471,20 +594,30 @@ export class ShadowOverlayHost {
       applyHostStyle(host);
 
       // Closed shadow root prevents page scripts from reading saved titles/usernames
-      // or dispatching synthetic clicks inside the autofill UI.
+      // or dispatching synthetic clicks inside the autofill UI. Randomize custom property
+      // names per mount so document-global @property / CSS.registerProperty cannot poison them.
       const shadow = host.attachShadow({ mode: 'closed' });
       const style = document.createElement('style');
-      style.textContent = OVERLAY_CSS;
+      const tokenId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+          : Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) =>
+              b.toString(16).padStart(2, '0'),
+            ).join('');
+      style.textContent = OVERLAY_CSS.replace(/--kp-/g, `--kp-${tokenId}-`);
       const mount = document.createElement('div');
+      mount.className = 'kp-root';
+      mount.setAttribute('data-theme', theme);
       shadow.appendChild(style);
       shadow.appendChild(mount);
 
-      (document.documentElement || document.body).appendChild(host);
+      (safeDocumentElement(document) || safeDocumentBody(document))?.appendChild(host);
       this.hostEl = host;
       this.shadow = shadow;
       this.mountEl = mount;
     } else {
       this.hostEl.setAttribute('data-theme', theme);
+      this.mountEl?.setAttribute('data-theme', theme);
       applyHostStyle(this.hostEl);
     }
     this.raise(false);
@@ -520,7 +653,7 @@ export class ShadowOverlayHost {
     const host = this.hostEl;
     if (!host || typeof host.showPopover !== 'function') return;
     try {
-      const open = host.matches(':popover-open');
+      const open = safeMatches(host, ':popover-open');
       if (open && toFront) host.hidePopover();
       if (!open || toFront) host.showPopover();
     } catch {
@@ -531,15 +664,15 @@ export class ShadowOverlayHost {
   /** Whether the user can really see the overlay they are clicking on. */
   isPresentedToUser(): boolean {
     const host = this.hostEl;
-    if (!host || host.parentElement !== document.documentElement) return false;
-    if (typeof host.showPopover === 'function' && !host.matches(':popover-open')) return false;
-    for (const [name, value] of Object.entries({
-      opacity: '1',
-      visibility: 'visible',
-      filter: 'none',
-      transform: 'none',
-      'clip-path': 'none',
-    })) {
+    const rootEl = safeDocumentElement(document);
+    if (!host || !rootEl || host.parentElement !== rootEl) return false;
+    if (typeof host.showPopover === 'function' && !safeMatches(host, ':popover-open')) return false;
+    // Reject active CSS transitions/animations, which outrank !important inline styles in the CSS cascade
+    if (typeof host.getAnimations === 'function' && host.getAnimations().length > 0) return false;
+    if (typeof rootEl.getAnimations === 'function' && rootEl.getAnimations().length > 0) {
+      return false;
+    }
+    for (const [name, value] of VERIFIED_HOST_PROPERTIES) {
       if (
         host.style.getPropertyValue(name) !== value ||
         host.style.getPropertyPriority(name) !== 'important'
@@ -547,7 +680,65 @@ export class ShadowOverlayHost {
         return false;
       }
     }
-    if (!isElementUnaltered(document.documentElement)) return false;
+    const cs = window.getComputedStyle(host);
+    if (
+      cs.position !== 'fixed' ||
+      cs.top !== '0px' ||
+      cs.left !== '0px' ||
+      cs.width !== '0px' ||
+      cs.height !== '0px' ||
+      cs.marginTop !== '0px' ||
+      cs.marginRight !== '0px' ||
+      cs.marginBottom !== '0px' ||
+      cs.marginLeft !== '0px' ||
+      cs.paddingTop !== '0px' ||
+      cs.paddingRight !== '0px' ||
+      cs.paddingBottom !== '0px' ||
+      cs.paddingLeft !== '0px' ||
+      cs.borderTopWidth !== '0px' ||
+      cs.borderRightWidth !== '0px' ||
+      cs.borderBottomWidth !== '0px' ||
+      cs.borderLeftWidth !== '0px' ||
+      cs.overflowX !== 'visible' ||
+      cs.overflowY !== 'visible' ||
+      cs.pointerEvents !== 'auto' ||
+      cs.zIndex !== '2147483647'
+    ) {
+      return false;
+    }
+    if (getColorAlpha(cs.backgroundColor || '') > 0) return false;
+    if (cs.backgroundImage && cs.backgroundImage !== 'none') return false;
+    if (cs.boxShadow && cs.boxShadow !== 'none') return false;
+    if (cs.outlineStyle && cs.outlineStyle !== 'none') return false;
+    if (cs.outlineWidth && cs.outlineWidth !== '0px') return false;
+    for (const prop of [
+      'border-image-source',
+      'backdrop-filter',
+      '-webkit-backdrop-filter',
+      'perspective',
+      'contain',
+    ]) {
+      const val = cs.getPropertyValue(prop).trim().toLowerCase();
+      if (val && val !== 'none') return false;
+    }
+    if (isHostPaintTampered(host)) return false;
+    if (!isElementUnaltered(host) || !isElementUnaltered(rootEl)) return false;
+    if (this.mountEl) {
+      for (const panel of Array.from(this.mountEl.querySelectorAll('.kp-popover, .kp-save-card'))) {
+        const panelStyle = window.getComputedStyle(panel);
+        if (
+          panelStyle.display === 'none' ||
+          panelStyle.visibility === 'hidden' ||
+          panelStyle.visibility === 'collapse'
+        ) {
+          return false;
+        }
+        const bg = (panelStyle.backgroundColor || '').trim();
+        if (bg && getColorAlpha(bg) < 0.85) {
+          return false;
+        }
+      }
+    }
     return !pageUsesTopLayer(host);
   }
 

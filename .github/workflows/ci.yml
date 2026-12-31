@@ -113,6 +113,153 @@ jobs:
       - name: Run security audit gate self-test
         run: python3 scripts/dev/check-pr-security-audit.py --self-test
 
+      - name: Verify workflow action pinning and PR least privilege
+        run: |
+          PY=python3
+          "$PY" -c "import yaml" 2>/dev/null || PY=/usr/bin/python3
+          "$PY" - <<'PY'
+          import glob, re, sys, yaml
+
+          errors = []
+          paths = sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml")))
+
+          def check_uses(path, where, ref):
+              if not isinstance(ref, str) or not ref.strip():
+                  errors.append(f"{path} ({where}): invalid uses reference: {ref!r}")
+                  return
+              ref = ref.strip()
+              if ref.startswith("./"):
+                  return
+              if ref.startswith("docker://"):
+                  if not re.search(r"@sha256:[0-9a-f]{64}$", ref):
+                      errors.append(f"{path} ({where}): docker action not pinned to sha256 digest: {ref}")
+              elif not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
+                  errors.append(f"{path} ({where}): action not pinned to 40-char SHA: {ref}")
+
+          def check_read_only_perms(path, where, perms):
+              if isinstance(perms, str):
+                  if perms != "read-all":
+                      errors.append(f"{path} ({where}): pull_request workflow must not request {perms!r}")
+                  return
+              if isinstance(perms, dict):
+                  for scope, level in perms.items():
+                      if level not in ("read", "none"):
+                          errors.append(f"{path} ({where}): pull_request workflow must not request {scope}: {level}")
+                  return
+              errors.append(f"{path} ({where}): invalid permissions value: {perms!r}")
+
+          DANGEROUS_PRT_RUN_RE = re.compile(
+              r"\b(?:git\s+(?:fetch|checkout|pull|merge|cherry-pick|clone)\b|gh\s+pr\s+checkout\b)"
+              r"|github\.(?:event\.pull_request\.head|head_ref)\b",
+              re.IGNORECASE,
+          )
+          DANGEROUS_PRT_REF_RE = re.compile(
+              r"github\.(?:event\.pull_request\.head|head_ref)\b",
+              re.IGNORECASE,
+          )
+
+          def check_prt_mapping(path, where, mapping):
+              if not isinstance(mapping, dict):
+                  return
+              for k, v in mapping.items():
+                  if isinstance(v, str) and DANGEROUS_PRT_REF_RE.search(v):
+                      errors.append(
+                          f"{path} ({where}.{k}): pull_request_target must not reference PR head ref"
+                      )
+
+          def check_image_ref(path, where, image_cfg):
+              img = image_cfg.get("image") if isinstance(image_cfg, dict) else image_cfg
+              if isinstance(img, str) and img.strip() and not re.search(r"@sha256:[0-9a-f]{64}$", img.strip()):
+                  errors.append(f"{path} ({where}): container image not pinned to sha256 digest: {img}")
+
+          for path in paths:
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      doc = yaml.safe_load(fh)
+              except Exception as exc:
+                  errors.append(f"{path}: failed to parse YAML: {exc}")
+                  continue
+              if not isinstance(doc, dict):
+                  errors.append(f"{path}: workflow root must be a YAML mapping")
+                  continue
+
+              # PyYAML parses unquoted YAML 1.1 `on:` as boolean True
+              raw_on = doc.get("on") if "on" in doc else doc.get(True)
+              if isinstance(raw_on, str):
+                  triggers = {raw_on}
+              elif isinstance(raw_on, list):
+                  triggers = {str(item) for item in raw_on}
+              elif isinstance(raw_on, dict):
+                  triggers = {str(k) for k in raw_on.keys()}
+              else:
+                  errors.append(f"{path}: missing or invalid 'on' trigger declaration")
+                  triggers = set()
+
+              jobs = doc.get("jobs")
+              if not isinstance(jobs, dict):
+                  errors.append(f"{path}: missing or invalid 'jobs' mapping")
+                  jobs = {}
+
+              if "pull_request" in triggers:
+                  if "permissions" not in doc or doc["permissions"] is None:
+                      errors.append(f"{path}: pull_request workflow must declare explicit top-level permissions")
+                  else:
+                      check_read_only_perms(path, "top-level permissions", doc["permissions"])
+                  for job_id, job in jobs.items():
+                      if isinstance(job, dict) and "permissions" in job and job["permissions"] is not None:
+                          check_read_only_perms(path, f"job.{job_id}.permissions", job["permissions"])
+
+              has_prt = "pull_request_target" in triggers
+              if has_prt:
+                  check_prt_mapping(path, "env", doc.get("env"))
+
+              for job_id, job in jobs.items():
+                  if not isinstance(job, dict):
+                      continue
+                  if "uses" in job:
+                      check_uses(path, f"job.{job_id}", job["uses"])
+                  if "container" in job:
+                      check_image_ref(path, f"job.{job_id}.container", job["container"])
+                  services = job.get("services")
+                  if isinstance(services, dict):
+                      for svc_id, svc_cfg in services.items():
+                          check_image_ref(path, f"job.{job_id}.services.{svc_id}", svc_cfg)
+                  if has_prt:
+                      check_prt_mapping(path, f"job.{job_id}.env", job.get("env"))
+                      check_prt_mapping(path, f"job.{job_id}.with", job.get("with"))
+                  steps = job.get("steps") or []
+                  if not isinstance(steps, list):
+                      continue
+                  for idx, step in enumerate(steps, 1):
+                      if not isinstance(step, dict):
+                          continue
+                      where = f"job.{job_id}.steps[{idx}]"
+                      uses = step.get("uses")
+                      if uses is not None:
+                          check_uses(path, where, uses)
+                      if has_prt:
+                          if isinstance(uses, str) and uses.strip().lower().startswith("actions/checkout@"):
+                              with_cfg = step.get("with")
+                              if not isinstance(with_cfg, dict):
+                                  with_cfg = {}
+                              if with_cfg.get("persist-credentials") is not False:
+                                  errors.append(f"{path} ({where}): pull_request_target checkout must set persist-credentials: false")
+                              if with_cfg.get("ref") != "main":
+                                  errors.append(f"{path} ({where}): pull_request_target checkout must pin ref: main")
+                              if "repository" in with_cfg:
+                                  errors.append(f"{path} ({where}): pull_request_target checkout must not override repository")
+                          run_script = step.get("run")
+                          if isinstance(run_script, str) and DANGEROUS_PRT_RUN_RE.search(run_script):
+                              errors.append(f"{path} ({where}): pull_request_target run step must not fetch/checkout PR head code")
+                          check_prt_mapping(path, f"{where}.with", step.get("with"))
+                          check_prt_mapping(path, f"{where}.env", step.get("env"))
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("OK: all workflows YAML-verified, SHA-pinned, and least-privilege.")
+          PY
+
       - name: Package extension
         run: npm run package
 

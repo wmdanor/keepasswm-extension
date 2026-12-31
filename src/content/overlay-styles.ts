@@ -5,6 +5,11 @@
 export const OVERLAY_CSS = `
 :host {
   all: initial;
+}
+
+.kp-root {
+  all: initial;
+  display: block;
   font-family: system-ui, "Segoe UI", Inter, Roboto, Ubuntu, sans-serif;
   color-scheme: light;
   scrollbar-width: thin;
@@ -32,8 +37,8 @@ export const OVERLAY_CSS = `
 }
 
 @media (prefers-color-scheme: dark) {
-  :host([data-theme="system"]),
-  :host(:not([data-theme])) {
+  .kp-root[data-theme="system"],
+  .kp-root:not([data-theme]) {
     color-scheme: dark;
     --kp-bg: #1e2228;
     --kp-bg-elevated: #262b33;
@@ -54,7 +59,7 @@ export const OVERLAY_CSS = `
   }
 }
 
-:host([data-theme="dark"]) {
+.kp-root[data-theme="dark"] {
   color-scheme: dark;
   --kp-bg: #1e2228;
   --kp-bg-elevated: #262b33;
@@ -394,6 +399,22 @@ input {
 
 .kp-input:focus {
   border-color: var(--kp-accent);
+}
+
+.kp-save-error {
+  color: var(--kp-danger);
+  font-size: 12px;
+}
+
+.kp-pop-notice {
+  margin: 0 10px 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--kp-border);
+  background: var(--kp-bg-elevated);
+  color: var(--kp-text-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
 }
 
 .kp-save-actions {

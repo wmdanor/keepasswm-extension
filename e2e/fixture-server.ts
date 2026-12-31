@@ -221,6 +221,168 @@ const PAGES: Record<string, string> = {
     </script>`,
   ),
 
+  '/styled-login': htmlPage(
+    'Styled Login Fixture',
+    `<style>
+      body { perspective: 1000px; }
+      .tw-outline-wrap {
+        position: relative;
+        display: block;
+        border-radius: 6px;
+        outline: 2px solid #2563eb;
+        outline-offset: -2px;
+      }
+      .tw-outline-outset {
+        position: relative;
+        display: block;
+        border-radius: 8px;
+        outline: 2px solid #64748b;
+        outline-offset: 2px;
+        margin-top: 8px;
+      }
+      .focus-tint {
+        position: absolute;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.08);
+        pointer-events: none;
+        border-radius: 6px;
+      }
+      .placeholder-wrap .fake-ph {
+        position: absolute;
+        left: 8px;
+        right: 0;
+        top: 0;
+        height: 36px;
+        line-height: 36px;
+        color: #64748b;
+        pointer-events: none;
+      }
+      .floating-wrap label {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #475569;
+      }
+      .mui-field { position: relative; }
+      .mui-field::before {
+        content: "\\00a0";
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 0;
+        bottom: 0;
+        border-bottom: 1px solid rgba(0, 0, 0, 0.42);
+        pointer-events: none;
+      }
+      .rotated-chevron {
+        position: fixed;
+        top: 620px;
+        left: 40px;
+        width: 20px;
+        height: 20px;
+        transform: rotate(180deg);
+        pointer-events: none;
+      }
+      .rotated-chevron::before {
+        content: "\\25be";
+        display: block;
+      }
+      .rotated-diamond {
+        position: fixed;
+        top: 420px;
+        left: 40px;
+        width: 16px;
+        height: 16px;
+        transform: rotate(45deg);
+        pointer-events: none;
+      }
+      .rotated-diamond::before {
+        content: "";
+        display: block;
+        width: 12px;
+        height: 12px;
+        border-right: 2px solid #334155;
+        border-bottom: 2px solid #334155;
+      }
+      .card-3d {
+        position: fixed;
+        top: 32px;
+        left: 620px;
+        width: 200px;
+        height: 110px;
+        transform: rotateX(1deg);
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+        background: #ffffff;
+        padding: 12px;
+      }
+      .flip-3d {
+        position: fixed;
+        top: 180px;
+        left: 620px;
+        width: 200px;
+        height: 110px;
+        transform: rotateY(180deg);
+        transform-style: preserve-3d;
+        background: #ffffff;
+      }
+      .page-shell {
+        position: relative;
+        padding: 16px;
+        border-radius: 10px;
+      }
+      .decor-bg {
+        position: absolute;
+        inset: 0;
+        background: #eef2ff;
+        pointer-events: none;
+        border-radius: 10px;
+      }
+      .page-shell main {
+        position: relative;
+      }
+      .page-shell main::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: #2563eb;
+        pointer-events: none;
+        transform: scale(0);
+      }
+      #styled-form input {
+        box-shadow: 0 7px 29px rgba(100, 100, 111, 0.2);
+      }
+    </style>
+    <h1>Styled Sign In</h1>
+    <div class="page-shell">
+      <div class="decor-bg" aria-hidden="true"></div>
+      <main>
+        <form id="styled-form" method="POST" action="/dashboard">
+          <div class="tw-outline-wrap">
+            <label class="placeholder-wrap mui-field">
+              <span class="fake-ph">Username</span>
+              <input id="styled-user" name="username" type="text" autocomplete="username" />
+            </label>
+            <div class="focus-tint" aria-hidden="true"></div>
+          </div>
+          <div class="tw-outline-outset floating-wrap mui-field">
+            <label for="styled-pass"><mat-label>Password</mat-label></label>
+            <input id="styled-pass" name="password" type="password" autocomplete="current-password" />
+          </div>
+          <button id="styled-submit" type="submit">Sign In</button>
+        </form>
+      </main>
+    </div>
+    <div class="card-3d" aria-hidden="true"><p>3D card</p></div>
+    <div class="flip-3d" aria-hidden="true"><p>3D flip carousel</p></div>
+    <i class="rotated-chevron" aria-hidden="true"></i>
+    <span class="rotated-diamond" aria-hidden="true"></span>
+    <script>
+      document.getElementById('styled-form').addEventListener('submit', (e) => e.preventDefault());
+    </script>`,
+  ),
+
   '/dashboard': htmlPage(
     'Dashboard Fixture',
     `<h1>Welcome</h1><p id="status">Signed in successfully.</p>`,
