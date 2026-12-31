@@ -15,6 +15,7 @@ import {
   safeDocumentBody,
   safeDocumentElement,
   safeFullscreenElement,
+  safeMatches,
   safeQuerySelectorAll,
   shadowRootsUnder,
   type DetectedField,
@@ -652,7 +653,7 @@ export class ShadowOverlayHost {
     const host = this.hostEl;
     if (!host || typeof host.showPopover !== 'function') return;
     try {
-      const open = host.matches(':popover-open');
+      const open = safeMatches(host, ':popover-open');
       if (open && toFront) host.hidePopover();
       if (!open || toFront) host.showPopover();
     } catch {
@@ -665,7 +666,7 @@ export class ShadowOverlayHost {
     const host = this.hostEl;
     const rootEl = safeDocumentElement(document);
     if (!host || !rootEl || host.parentElement !== rootEl) return false;
-    if (typeof host.showPopover === 'function' && !host.matches(':popover-open')) return false;
+    if (typeof host.showPopover === 'function' && !safeMatches(host, ':popover-open')) return false;
     // Reject active CSS transitions/animations, which outrank !important inline styles in the CSS cascade
     if (typeof host.getAnimations === 'function' && host.getAnimations().length > 0) return false;
     if (typeof rootEl.getAnimations === 'function' && rootEl.getAnimations().length > 0) {

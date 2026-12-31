@@ -873,4 +873,177 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       outer.remove();
     }
   });
+
+  it('keeps z-axis zero scale pseudos, high-alpha blurred outset/inset shadows, and nested descendant pseudos blocking', () => {
+    const wrap = document.createElement('div');
+    wrap.className = 'nested-wrap';
+    wrap.style.position = 'relative';
+    const inner = document.createElement('div');
+    inner.style.position = 'relative';
+    const user = document.createElement('input');
+    user.type = 'text';
+    const pass = document.createElement('input');
+    pass.type = 'password';
+    inner.appendChild(user);
+    inner.appendChild(pass);
+    wrap.appendChild(inner);
+    document.body.appendChild(wrap);
+
+    mockRect(wrap, 300, 200, 50, 50);
+    mockRect(inner, 300, 200, 50, 50);
+    mockRect(user, 160, 36, 120, 132);
+    mockRect(pass, 160, 36, 120, 176);
+
+    const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+    Object.defineProperty(document, 'elementsFromPoint', {
+      configurable: true,
+      value: (_x: number, y: number) => [y < 172 ? user : pass, inner, wrap, document.body],
+    });
+
+    const origGcs = window.getComputedStyle.bind(window);
+    const makePseudoStyle = (transform: string, scaleVal: string) =>
+      ({
+        content: '""',
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+        pointerEvents: 'none',
+        position: 'absolute',
+        top: '0px',
+        left: '0px',
+        right: '0px',
+        bottom: '0px',
+        width: '300px',
+        height: '200px',
+        backgroundColor: 'rgb(255, 255, 255)',
+        backgroundImage: 'none',
+        boxShadow: 'none',
+        outlineStyle: 'none',
+        outlineWidth: '0px',
+        transform,
+        getPropertyValue: (prop: string) => (prop === 'scale' ? scaleVal : ''),
+      }) as unknown as CSSStyleDeclaration;
+
+    try {
+      // 1. scale: 1 1 0 and transform: scale3d(1, 1, 0) collapse only Z, NOT 2D area -> MUST block
+      for (const [transform, scaleVal] of [
+        ['none', '1 1 0'],
+        ['scale3d(1, 1, 0)', 'none'],
+      ] as const) {
+        const spy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+          if (el === inner && pseudo === '::after') return makePseudoStyle(transform, scaleVal);
+          return origGcs(el, pseudo);
+        });
+        try {
+          expect(isInputAccessibleAtPoint(user)).toBe(false);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+
+      // 2. scale: 0 1 and transform: scaleX(0) collapse a 2D axis -> MUST allow
+      for (const [transform, scaleVal] of [
+        ['none', '0 1'],
+        ['scaleX(0)', 'none'],
+      ] as const) {
+        const spy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+          if (el === inner && pseudo === '::after') return makePseudoStyle(transform, scaleVal);
+          return origGcs(el, pseudo);
+        });
+        try {
+          expect(isInputAccessibleAtPoint(user)).toBe(true);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+
+      // 3. High-alpha blurred outset shadow at 60px (0.3 * blur) past edge -> MUST block
+      const outsetEl = document.createElement('div');
+      outsetEl.style.position = 'absolute';
+      outsetEl.style.pointerEvents = 'none';
+      outsetEl.style.boxShadow = '0px 0px 200px 0px rgb(255, 255, 255)';
+      wrap.appendChild(outsetEl);
+      mockRect(outsetEl, 400, 300, 0, -210); // bottom edge at y=90, input center at y=150 (60px = 0.3 * blur)
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+      outsetEl.remove();
+
+      // 4. High-alpha blurred inset shadow on 300x200 overlay over centered input -> MUST block
+      const insetEl = document.createElement('div');
+      insetEl.style.position = 'absolute';
+      insetEl.style.pointerEvents = 'none';
+      insetEl.style.boxShadow = 'inset 0px 0px 180px 0px rgb(255, 255, 255)';
+      wrap.appendChild(insetEl);
+      mockRect(insetEl, 300, 200, 50, 50);
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+      insetEl.remove();
+
+      // 5. Soft field shadow (8px gap) and focus glow (10px gap) remain allowed
+      user.style.boxShadow = '0px 7px 29px rgba(100, 100, 111, 0.2)';
+      pass.style.boxShadow = '0px 7px 29px rgba(100, 100, 111, 0.2)';
+      expect(checkInputsAccessible([user, pass]).size).toBe(2);
+      user.style.boxShadow = '0px 0px 25px rgba(0, 123, 255, 0.5)';
+      mockRect(pass, 160, 36, 120, 178); // 10px gap
+      expect(checkInputsAccessible([user, pass]).size).toBe(2);
+      user.style.boxShadow = '';
+      pass.style.boxShadow = '';
+
+      // 6. Descendant nested pseudo selector `.nested-wrap { ::after { ... } }` indexes `.nested-wrap *`
+      const origStyleSheets = Object.getOwnPropertyDescriptor(document, 'styleSheets');
+      const fakeSheet = {
+        cssRules: [
+          {
+            selectorText: '.nested-wrap',
+            style: { getPropertyValue: () => '' },
+            cssRules: [
+              {
+                selectorText: '::after',
+                style: { getPropertyValue: (p: string) => (p === 'content' ? '""' : '') },
+              },
+            ],
+          },
+        ],
+      };
+      Object.defineProperty(document, 'styleSheets', {
+        configurable: true,
+        get: () => [fakeSheet],
+      });
+      // Non-tiny, non-overlapping host so only stylesheet candidate discovery triggers checking `inner::after`
+      mockRect(inner, 10, 10, 0, 0);
+      const nestedSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        if (el === inner && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            position: 'fixed',
+            top: '50px',
+            left: '50px',
+            width: '300px',
+            height: '200px',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            outlineStyle: 'none',
+            outlineWidth: '0px',
+            transform: 'none',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        return origGcs(el, pseudo);
+      });
+      try {
+        expect(isInputAccessibleAtPoint(user)).toBe(false);
+      } finally {
+        nestedSpy.mockRestore();
+        if (origStyleSheets) Object.defineProperty(document, 'styleSheets', origStyleSheets);
+        else delete (document as unknown as Record<string, unknown>).styleSheets;
+      }
+    } finally {
+      if (prevEfps) Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+      else delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+      wrap.remove();
+    }
+  });
 });

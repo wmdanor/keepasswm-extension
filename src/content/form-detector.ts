@@ -275,7 +275,7 @@ export function safeQuerySelectorAll(
   return Element.prototype.querySelectorAll.call(root, selector);
 }
 
-function safeMatches(el: Element, selector: string): boolean {
+export function safeMatches(el: Element, selector: string): boolean {
   try {
     if (typeof el.matches === 'function') return el.matches(selector);
     return typeof Element !== 'undefined' && typeof Element.prototype.matches === 'function'
@@ -719,6 +719,35 @@ function parseBoxShadowLayers(raw: string): ParsedBoxShadowLayer[] {
   return layers;
 }
 
+function normalCdf(x: number): number {
+  // Abramowitz & Stegun 7.1.26 rational approximation (max error < 1.5e-7).
+  const z = Math.abs(x) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * z);
+  const poly =
+    ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+  const erf = 1 - poly * Math.exp(-z * z);
+  return x >= 0 ? 0.5 * (1 + erf) : 0.5 * (1 - erf);
+}
+
+function gaussianRectCoverage(
+  left: number,
+  right: number,
+  top: number,
+  bottom: number,
+  cx: number,
+  cy: number,
+  blur: number,
+): number {
+  if (left >= right || top >= bottom) return 0;
+  if (blur <= 0) {
+    return cx >= left && cx <= right && cy >= top && cy <= bottom ? 1 : 0;
+  }
+  const sigma = blur / 2;
+  const xCov = normalCdf((cx - left) / sigma) - normalCdf((cx - right) / sigma);
+  const yCov = normalCdf((cy - top) / sigma) - normalCdf((cy - bottom) / sigma);
+  return Math.max(0, Math.min(1, xCov * yCov));
+}
+
 function getBoxShadowAlphaAtPoint(
   style: CSSStyleDeclaration,
   rect: DOMRect,
@@ -733,57 +762,33 @@ function getBoxShadowAlphaAtPoint(
 
   let alpha = 0;
   for (const layer of layers) {
-    // Near the outer edge of a CSS blur halo, Gaussian alpha drops to near zero;
-    // count only the dense inner quarter of the blur radius beyond spread, and halve
-    // alpha outside the solid spread core so soft field shadows do not block neighbors.
-    const blurReach = layer.blur * 0.25;
+    let layerAlpha = 0;
     if (layer.inset) {
       if (!insideBox) continue;
-      const innerLeft = rect.left + layer.offsetX + layer.spread + blurReach;
-      const innerRight = rect.right + layer.offsetX - layer.spread - blurReach;
-      const innerTop = rect.top + layer.offsetY + layer.spread + blurReach;
-      const innerBottom = rect.bottom + layer.offsetY - layer.spread - blurReach;
-      if (
-        innerLeft < innerRight &&
-        innerTop < innerBottom &&
-        cx > innerLeft &&
-        cx < innerRight &&
-        cy > innerTop &&
-        cy < innerBottom
-      ) {
-        continue;
-      }
-      const inSolidCore =
-        layer.blur === 0 ||
-        cx <= rect.left + layer.offsetX + layer.spread ||
-        cx >= rect.right + layer.offsetX - layer.spread ||
-        cy <= rect.top + layer.offsetY + layer.spread ||
-        cy >= rect.bottom + layer.offsetY - layer.spread;
-      alpha = combineAlpha(alpha, inSolidCore ? layer.alpha : layer.alpha * 0.5);
+      // Unshadowed interior hole rectangle inside the box.
+      const holeLeft = rect.left + layer.offsetX + layer.spread;
+      const holeRight = rect.right + layer.offsetX - layer.spread;
+      const holeTop = rect.top + layer.offsetY + layer.spread;
+      const holeBottom = rect.bottom + layer.offsetY - layer.spread;
+      const holeCov = gaussianRectCoverage(holeLeft, holeRight, holeTop, holeBottom, cx, cy, layer.blur);
+      layerAlpha = layer.alpha * (1 - holeCov);
     } else {
       // Outset shadows are clipped out of the element's own border box.
       if (insideBox) continue;
-      const grow = layer.spread + blurReach;
-      const sLeft = rect.left + layer.offsetX - grow;
-      const sRight = rect.right + layer.offsetX + grow;
-      const sTop = rect.top + layer.offsetY - grow;
-      const sBottom = rect.bottom + layer.offsetY + grow;
-      if (sLeft < sRight && sTop < sBottom && cx >= sLeft && cx <= sRight && cy >= sTop && cy <= sBottom) {
-        const coreLeft = rect.left + layer.offsetX - layer.spread;
-        const coreRight = rect.right + layer.offsetX + layer.spread;
-        const coreTop = rect.top + layer.offsetY - layer.spread;
-        const coreBottom = rect.bottom + layer.offsetY + layer.spread;
-        const inSolidCore =
-          layer.blur === 0 ||
-          (layer.spread > 0 &&
-            cx >= coreLeft &&
-            cx <= coreRight &&
-            cy >= coreTop &&
-            cy <= coreBottom);
-        alpha = combineAlpha(alpha, inSolidCore ? layer.alpha : layer.alpha * 0.5);
+      const sLeft = rect.left + layer.offsetX - layer.spread;
+      const sRight = rect.right + layer.offsetX + layer.spread;
+      const sTop = rect.top + layer.offsetY - layer.spread;
+      const sBottom = rect.bottom + layer.offsetY + layer.spread;
+      const maxDist = Math.max(sLeft - cx, cx - sRight, sTop - cy, cy - sBottom);
+      if (sLeft >= sRight || sTop >= sBottom || maxDist > 2.5 * Math.max(0, layer.blur)) {
+        continue;
       }
+      layerAlpha = layer.alpha * gaussianRectCoverage(sLeft, sRight, sTop, sBottom, cx, cy, layer.blur);
     }
-    if (alpha >= 1) return 1;
+    if (layerAlpha > 0) {
+      alpha = combineAlpha(alpha, layerAlpha);
+      if (alpha >= 1) return 1;
+    }
   }
   return alpha;
 }
@@ -880,46 +885,40 @@ interface RootStylesheetCandidates {
   fallbackScan: boolean;
 }
 
+const MAX_NESTED_SELECTORS = 64;
+
 function isZeroScaleTransform(style: CSSStyleDeclaration): boolean {
   const scaleProp = style.getPropertyValue('scale').trim().toLowerCase();
   if (scaleProp && scaleProp !== 'none') {
-    for (const tok of scaleProp.split(/\s+/)) {
+    for (const tok of scaleProp.split(/\s+/).slice(0, 2)) {
       const val = Number.parseFloat(tok);
       if (Number.isFinite(val) && val === 0) return true;
     }
   }
-  const t = (style.transform || '').trim().toLowerCase();
-  if (!t || t === 'none') return false;
-  const m2d = t.match(/^matrix\(([^)]+)\)$/);
-  if (m2d) {
-    const n = m2d[1]!.split(',').map((s) => Number.parseFloat(s.trim()));
-    if (n.length === 6 && n.every(Number.isFinite)) {
-      return (n[0] === 0 && n[1] === 0) || (n[2] === 0 && n[3] === 0);
+  const t = (style.transform || '').trim();
+  if (!t || t.toLowerCase() === 'none') return false;
+  if (typeof DOMMatrixReadOnly === 'function') {
+    try {
+      const m = new DOMMatrixReadOnly(t);
+      const xZero = m.m11 === 0 && m.m12 === 0 && m.m13 === 0 && m.m14 === 0;
+      const yZero = m.m21 === 0 && m.m22 === 0 && m.m23 === 0 && m.m24 === 0;
+      return xZero || yZero;
+    } catch {
+      return false;
     }
   }
-  const m3d = t.match(/^matrix3d\(([^)]+)\)$/);
-  if (m3d) {
-    const n = m3d[1]!.split(',').map((s) => Number.parseFloat(s.trim()));
-    if (n.length === 16 && n.every(Number.isFinite)) {
-      return (
-        (n[0] === 0 && n[1] === 0 && n[2] === 0) ||
-        (n[4] === 0 && n[5] === 0 && n[6] === 0)
-      );
-    }
-  }
-  return /\bscale(?:[xy]|3d)?\(\s*(?:0+(?:\.0+)?%?)\s*(?:[,)]|$)|\bscale(?:3d)?\([^,)]+,\s*(?:0+(?:\.0+)?%?)\s*[,)]/i.test(
-    t,
-  );
+  return false;
 }
 
-function resolveNestedSelector(parentSel: string, childSel: string): string {
+function resolveNestedSelector(parentSel: string, childSel: string): string | null {
   if (!parentSel) return childSel;
   const parentParts = splitTopLevelCommas(parentSel, true);
   const childParts = splitTopLevelCommas(childSel, true);
+  if (parentParts.length * childParts.length > MAX_NESTED_SELECTORS) return null;
   const combined: string[] = [];
   for (const p of parentParts) {
     for (const c of childParts) {
-      combined.push(c.includes('&') ? c.replace(/&/g, p) : `${p} ${c}`);
+      combined.push(c.includes('&') ? c.replace(/&/g, () => p) : `${p} ${c}`);
     }
   }
   return combined.join(', ');
@@ -972,6 +971,10 @@ function collectStylesheetCandidates(root: Document | ShadowRoot): RootStyleshee
       } else if ('selectorText' in rule && 'style' in rule) {
         const styleRule = rule as CSSStyleRule;
         const effectiveSel = resolveNestedSelector(parentSel, styleRule.selectorText || '');
+        if (effectiveSel === null) {
+          fallbackScan = true;
+          continue;
+        }
         const styleDecl = styleRule.style;
 
         if (/:(?:before|after)\b/i.test(effectiveSel)) {
@@ -983,7 +986,13 @@ function collectStylesheetCandidates(root: Document | ShadowRoot): RootStyleshee
                 if (/:(?:before|after)\b/i.test(rawSel)) fallbackScan = true;
                 continue;
               }
-              const hostSel = (m[1] || '*').trim() || '*';
+              const rawPrefix = m[1] || '';
+              const trimmedPrefix = rawPrefix.trim();
+              const hostSel = !trimmedPrefix
+                ? '*'
+                : /[\s>+~]$/.test(rawPrefix)
+                  ? `${trimmedPrefix} *`
+                  : trimmedPrefix;
               const bucket = m[2]!.toLowerCase() === 'before' ? beforeHosts : afterHosts;
               try {
                 for (const el of safeQuerySelectorAll(root, hostSel)) bucket.add(el);
@@ -1009,7 +1018,7 @@ function collectStylesheetCandidates(root: Document | ShadowRoot): RootStyleshee
             try {
               for (const el of safeQuerySelectorAll(root, rawSel)) outsetHosts.add(el);
             } catch {
-              // Ignore non-queryable pseudo selectors
+              fallbackScan = true;
             }
           }
         }
@@ -1782,6 +1791,7 @@ function scanNonHitTestedCovers(
   for (const searchRoot of roots) {
     const { beforeHosts, afterHosts, outsetHosts, fallbackScan } = collectStylesheetCandidates(searchRoot);
     let fallbackZeroPseudoBudget = 200;
+    let fallbackOutsetBudget = 200;
 
     const stack: Element[] = [];
     if (searchRoot instanceof Document) {
@@ -1813,9 +1823,13 @@ function scanNonHitTestedCovers(
       const isTinyOrZeroBox = rect.width <= 4 || rect.height <= 4;
       const isSvgShape = SVG_SHAPE_TAGS.has(tag);
       const rawInlineStyle = safeGetAttribute(el, 'style');
-      const checkOutset =
+      let checkOutset =
         outsetHosts.has(el) ||
         (rawInlineStyle !== null && /box-shadow|outline/i.test(rawInlineStyle));
+      if (fallbackScan && !overlapsTargets && !checkOutset && fallbackOutsetBudget > 0) {
+        fallbackOutsetBudget--;
+        checkOutset = true;
+      }
 
       let checkBefore = overlapsTargets || beforeHosts.has(el);
       let checkAfter = overlapsTargets || afterHosts.has(el);
