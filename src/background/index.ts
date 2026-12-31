@@ -1,6 +1,7 @@
 import { KeePassNativeClient } from '@protocol/native-client';
 import { KeePassProtocolError } from '@protocol/errors';
 import { generateLocalPassword } from '@shared/password';
+import { sanitizePublicKeyOptions } from '@shared/passkeys';
 import {
   DEFAULT_SETTINGS,
   type BgRequest,
@@ -36,12 +37,19 @@ import {
 } from './storage';
 
 const PENDING_SAVE_TTL_MS = 90_000;
+const CAPTURE_RATE_WINDOW_MS = 60_000;
+const CAPTURE_RATE_MAX = 15;
 
 let currentSettings: ExtensionSettings = { ...DEFAULT_SETTINGS };
 const pendingSaves = new Map<number, PendingSaveCredential>();
 const tabMatchCounts = new Map<number, number>();
 /** Entries each page origin was given, per tab; it may only ask for the 2FA codes of those. */
 const releasedEntries = new Map<number, Map<string, Set<string>>>();
+/** Origins that already used their single unprompted passkeys-get call in a tab. */
+const unpromptedPasskeyGets = new Map<number, Set<string>>();
+/** Recent credential capture lookup timestamps per tab and origin. */
+const captureTimestamps = new Map<number, Map<string, number[]>>();
+let passkeyInFlight = false;
 
 // The browser stops this script when it is idle, and an event can restart it before the settings are back
 const settingsLoaded = loadSettings().then((settings) => {
@@ -62,8 +70,12 @@ const client = new KeePassNativeClient({
     void handleStatusChanged(status);
   },
   onDatabaseLocked: () => {
+    pendingSaves.clear();
     tabMatchCounts.clear();
     releasedEntries.clear();
+    unpromptedPasskeyGets.clear();
+    captureTimestamps.clear();
+    void clearCopiedSecret();
   },
   onDatabaseUnlocked: () => {
     void refreshActiveTabBadge();
@@ -123,16 +135,33 @@ async function refreshActiveTabBadge(status = client.getStatus()): Promise<void>
   }
 }
 
+function recordCaptureAttempt(tabId: number, origin: string): boolean {
+  const now = Date.now();
+  const byOrigin = captureTimestamps.get(tabId) ?? new Map<string, number[]>();
+  const recent = (byOrigin.get(origin) ?? []).filter((ts) => now - ts < CAPTURE_RATE_WINDOW_MS);
+  if (recent.length >= CAPTURE_RATE_MAX) {
+    byOrigin.set(origin, recent);
+    captureTimestamps.set(tabId, byOrigin);
+    return false;
+  }
+  recent.push(now);
+  byOrigin.set(origin, recent);
+  captureTimestamps.set(tabId, byOrigin);
+  return true;
+}
+
 async function handleCaptureSubmittedLogin(
   sender: Sender,
   req: Extract<BgRequest, { type: 'CAPTURE_SUBMITTED_LOGIN' }>,
 ): Promise<PendingSaveCredential | null> {
   const tabId = sender.tab?.id;
-  if (tabId === undefined || !currentSettings.showSavePrompt) return null;
+  if (tabId === undefined || sender.tab?.active !== true || !currentSettings.showSavePrompt) {
+    return null;
+  }
   if (!req.password) return null;
+  const origin = senderOrigin(sender);
   const url = lookupUrlFor(sender, req.url);
   const submitUrl = normalizeHttpUrl(req.submitUrl);
-  const origin = senderOrigin(sender);
   const frameId = sender.frameId ?? 0;
 
   // An embedded frame must not replace the login captured from the page itself
@@ -141,6 +170,10 @@ async function handleCaptureSubmittedLogin(
   if (req.alreadySaved) {
     pendingSaves.delete(tabId);
     return null;
+  }
+
+  if (!recordCaptureAttempt(tabId, origin)) {
+    throw new Error('Too many login save checks; please try again shortly');
   }
 
   let existingUuid: string | undefined;
@@ -198,11 +231,11 @@ async function handleCaptureSubmittedLogin(
 
 /** The tab's pending save, if this sender is the page or the frame it was captured in. */
 function getPendingSaveFor(sender: Sender): PendingSaveCredential | null {
+  const callerOrigin = senderOrigin(sender);
   const pending = getValidPendingSave(sender.tab?.id);
   if (!pending) return null;
   const isTopFrame = sender.frameId === 0;
-  const isSourceFrame =
-    sender.frameId === pending.frameId && senderOrigin(sender) === pending.origin;
+  const isSourceFrame = sender.frameId === pending.frameId && callerOrigin === pending.origin;
   return isTopFrame || isSourceFrame ? pending : null;
 }
 
@@ -215,16 +248,21 @@ function rememberReleasedEntries(tabId: number, origin: string, entries: LoginEn
 /** WebAuthn is not available to frames embedded by another origin unless that origin allows it. */
 async function assertSameOriginWithAncestors(sender: Sender): Promise<void> {
   const origin = senderOrigin(sender);
+  const visited = new Set<number>();
   let frameId = sender.frameId ?? 0;
   while (frameId !== 0) {
+    if (visited.has(frameId)) {
+      throw new Error('Passkeys are not available in embedded third-party frames');
+    }
+    visited.add(frameId);
     const tabId = sender.tab?.id;
     const frame =
       tabId === undefined ? null : await browser.webNavigation.getFrame({ tabId, frameId });
     const parent =
-      !frame || tabId === undefined
+      !frame || tabId === undefined || frame.parentFrameId < 0
         ? null
         : await browser.webNavigation.getFrame({ tabId, frameId: frame.parentFrameId });
-    if (!frame || !parent || originOf(parent.url) !== origin) {
+    if (!frame || !parent || originOf(frame.url) !== origin || originOf(parent.url) !== origin) {
       throw new Error('Passkeys are not available in embedded third-party frames');
     }
     frameId = frame.parentFrameId;
@@ -239,12 +277,24 @@ async function fillInTab(
     throw new Error('The page changed. Reopen the popup and try again.');
   }
 
-  // Never broadcast to the whole tab: that would hand the login to embedded third-party frames
+  // Never broadcast to the whole tab: require every frame and ancestor up to the top frame
+  // to match the expected origin (blocks A -> B -> A and unverified frames).
   const frames = await browser.webNavigation.getAllFrames({ tabId: req.tabId });
-  const frameIds = (frames ?? [])
-    .filter((f) => originOf(f.url) === req.expectedOrigin)
-    .map((f) => f.frameId)
-    .sort((a, b) => a - b);
+  const frameById = new Map((frames ?? []).map((f) => [f.frameId, f]));
+  const isSameOriginChain = (frameId: number): boolean => {
+    const visited = new Set<number>();
+    let currentId = frameId;
+    while (true) {
+      if (visited.has(currentId)) return false;
+      visited.add(currentId);
+      const frame = frameById.get(currentId);
+      if (!frame || originOf(frame.url) !== req.expectedOrigin) return false;
+      if (currentId === 0) return true;
+      if (frame.parentFrameId === currentId || frame.parentFrameId < 0) return false;
+      currentId = frame.parentFrameId;
+    }
+  };
+  const frameIds = [...frameById.keys()].filter(isSameOriginChain).sort((a, b) => a - b);
 
   const cmd: TabCommand = {
     type: 'CMD_FILL_CREDENTIALS',
@@ -429,30 +479,42 @@ async function handleRequest(
         return { ok: true, data: status };
       }
 
-      case 'PASSKEYS_GET': {
-        if (!currentSettings.enablePasskeys) {
-          return { ok: false, error: 'Passkeys disabled in settings' };
-        }
-        await assertSameOriginWithAncestors(sender);
-        const response = await client.passkeysGet(
-          req.publicKey,
-          senderOrigin(sender),
-          req.userActivated === true,
-        );
-        return { ok: true, data: response };
-      }
-
+      case 'PASSKEYS_GET':
       case 'PASSKEYS_REGISTER': {
         if (!currentSettings.enablePasskeys) {
           return { ok: false, error: 'Passkeys disabled in settings' };
         }
-        await assertSameOriginWithAncestors(sender);
-        const response = await client.passkeysRegister(
-          req.publicKey,
-          senderOrigin(sender),
-          req.userActivated === true,
-        );
-        return { ok: true, data: response };
+        const tabId = sender.tab?.id;
+        if (tabId === undefined || sender.tab?.active !== true) {
+          return { ok: false, error: 'Passkeys are only available in the active tab' };
+        }
+        const origin = senderOrigin(sender);
+        if (req.type === 'PASSKEYS_REGISTER' && req.userActivated !== true) {
+          return { ok: false, error: 'Passkey registration needs a user action' };
+        }
+        const publicKey = sanitizePublicKeyOptions(req.publicKey);
+        if (passkeyInFlight) {
+          return { ok: false, error: 'Another passkey request is already in progress' };
+        }
+        passkeyInFlight = true;
+        try {
+          await assertSameOriginWithAncestors(sender);
+          if (req.type === 'PASSKEYS_GET' && req.userActivated !== true) {
+            const used = unpromptedPasskeyGets.get(tabId) ?? new Set<string>();
+            if (used.has(origin)) {
+              return { ok: false, error: 'Passkey request needs a user action' };
+            }
+            used.add(origin);
+            unpromptedPasskeyGets.set(tabId, used);
+          }
+          const response =
+            req.type === 'PASSKEYS_REGISTER'
+              ? await client.passkeysRegister(publicKey, origin, req.userActivated === true)
+              : await client.passkeysGet(publicKey, origin, req.userActivated === true);
+          return { ok: true, data: response };
+        } finally {
+          passkeyInFlight = false;
+        }
       }
 
       case 'FILL_IN_TAB':
@@ -495,6 +557,19 @@ browser.tabs.onActivated.addListener(() => {
 });
 
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status === 'loading') {
+    unpromptedPasskeyGets.delete(tabId);
+  } else if (changeInfo.url !== undefined) {
+    const newOrigin = originOf(changeInfo.url);
+    const used = unpromptedPasskeyGets.get(tabId);
+    if (used) {
+      for (const usedOrigin of used) {
+        if (usedOrigin !== newOrigin) used.delete(usedOrigin);
+      }
+      if (used.size === 0) unpromptedPasskeyGets.delete(tabId);
+    }
+  }
+
   if (changeInfo.status === 'complete' && tab.active && isHttpUrl(tab.url)) {
     const phase = client.getStatus().phase;
     if (phase === 'disconnected' || phase === 'error') {
@@ -503,7 +578,8 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       void refreshActiveTabBadge();
     }
 
-    // Re-announce any pending credential save after login redirect completes
+    // Never send the plaintext password over tabs.sendMessage; the content script re-fetches
+    // via GET_PENDING_SAVE so background verifies sender.origin first.
     const pending = getValidPendingSave(tabId);
     if (pending) {
       void browser.tabs
@@ -511,7 +587,7 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
           tabId,
           {
             type: 'PENDING_SAVE_READY',
-            pending: toSavePrompt(pending, tab.url),
+            pending: { ...toSavePrompt(pending, tab.url), password: null },
           } satisfies BroadcastEvent,
           { frameId: 0 },
         )
@@ -524,6 +600,8 @@ browser.tabs.onRemoved.addListener((tabId) => {
   pendingSaves.delete(tabId);
   tabMatchCounts.delete(tabId);
   releasedEntries.delete(tabId);
+  unpromptedPasskeyGets.delete(tabId);
+  captureTimestamps.delete(tabId);
 });
 
 browser.windows.onFocusChanged.addListener((windowId) => {

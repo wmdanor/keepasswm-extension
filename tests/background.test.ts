@@ -16,9 +16,14 @@ interface FakeFrame {
 
 const server = new MockKeePassServer();
 const sendToTab = vi.fn(async (..._args: unknown[]): Promise<unknown> => false);
+const sessionStore = new Map<string, unknown>();
+const clearAlarm = vi.fn(async () => true);
+const createAlarm = vi.fn();
 let tabUrl = `${BANK}/login`;
 let frames: FakeFrame[] = [];
 let onMessage: (msg: unknown, sender: unknown) => Promise<BgResponse> | undefined;
+let onTabUpdated: (tabId: number, changeInfo: { status?: string; url?: string }, tab: { id: number; active: boolean; url: string }) => void;
+let onTabRemoved: (tabId: number) => void;
 
 const event = () => ({ addListener: vi.fn() });
 
@@ -31,15 +36,23 @@ function fakeBrowser() {
       sendMessage: async () => {},
       onMessage: { addListener: (cb: typeof onMessage) => (onMessage = cb) },
     },
-    storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
-    alarms: { onAlarm: event() },
+    storage: {
+      local: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+      session: {
+        get: async (key: string) => (sessionStore.has(key) ? { [key]: sessionStore.get(key) } : {}),
+        set: async (items: Record<string, unknown>) =>
+          Object.entries(items).forEach(([k, v]) => sessionStore.set(k, v)),
+        remove: async (key: string) => void sessionStore.delete(key),
+      },
+    },
+    alarms: { create: createAlarm, clear: clearAlarm, onAlarm: event() },
     tabs: {
       query: async () => [],
       get: async () => ({ id: TAB, url: tabUrl }),
       sendMessage: sendToTab,
       onActivated: event(),
-      onUpdated: event(),
-      onRemoved: event(),
+      onUpdated: { addListener: (cb: typeof onTabUpdated) => (onTabUpdated = cb) },
+      onRemoved: { addListener: (cb: typeof onTabRemoved) => (onTabRemoved = cb) },
     },
     webNavigation: {
       getAllFrames: async () => frames,
@@ -57,8 +70,8 @@ function fakeBrowser() {
   };
 }
 
-function page(url: string, frameId = 0, origin = new URL(url).origin) {
-  return { id: EXT_ID, url, origin, frameId, tab: { id: TAB } };
+function page(url: string, frameId = 0, origin: string | undefined = new URL(url).origin, active = true) {
+  return { id: EXT_ID, url, origin, frameId, tab: { id: TAB, active } };
 }
 
 const popup = { id: EXT_ID, url: `${EXT_URL}popup/index.html` };
@@ -72,6 +85,10 @@ const entry: LoginEntry = { uuid: 'u1', name: 'Bank', login: 'alice', password: 
 describe('background request handling', () => {
   beforeAll(async () => {
     vi.stubGlobal('browser', fakeBrowser());
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText: async () => '', writeText: async () => {} },
+    });
     await import('@background/index');
     await send({ type: 'ASSOCIATE' }, popup);
   });
@@ -80,6 +97,9 @@ describe('background request handling', () => {
     server.received.length = 0;
     server.logins = [{ uuid: 'u1', name: 'Bank', login: 'alice', password: 'secret' }];
     sendToTab.mockReset().mockResolvedValue(false);
+    sessionStore.clear();
+    clearAlarm.mockClear();
+    createAlarm.mockClear();
     tabUrl = `${BANK}/login`;
     frames = [
       { frameId: 0, parentFrameId: -1, url: `${BANK}/login` },
@@ -87,6 +107,7 @@ describe('background request handling', () => {
       { frameId: 4, parentFrameId: 0, url: `${BANK}/embedded-login` },
       { frameId: 5, parentFrameId: 3, url: `${BANK}/nested` },
     ];
+    onTabRemoved(TAB);
   });
 
   it.each([
@@ -112,6 +133,8 @@ describe('background request handling', () => {
     }
     const sandboxed = page(`${BANK}/user-content`, 4, 'null');
     expect((await send({ type: 'GET_LOGINS', url: sandboxed.url }, sandboxed)).ok).toBe(false);
+    const missingOrigin = { ...page(`${BANK}/user-content`, 0), origin: undefined };
+    expect((await send({ type: 'GET_LOGINS', url: missingOrigin.url }, missingOrigin)).ok).toBe(false);
     expect(server.received).toHaveLength(0);
   });
 
@@ -133,13 +156,17 @@ describe('background request handling', () => {
     expect((await send({ type: 'GET_TOTP', uuid: 'u2' }, popup)).ok).toBe(true);
   });
 
-  it('fills only frames of the site shown in the popup, one at a time', async () => {
+  it('fills only frames whose full ancestor chain matches the site shown in the popup', async () => {
+    frames.push(
+      { frameId: 6, parentFrameId: 99, url: `${BANK}/orphan` },
+      { frameId: 7, parentFrameId: 8, url: `${BANK}/cycle-a` },
+      { frameId: 8, parentFrameId: 7, url: `${BANK}/cycle-b` },
+    );
     const fill: BgRequest = { type: 'FILL_IN_TAB', tabId: TAB, expectedOrigin: BANK, entry };
     expect(await send(fill, popup)).toEqual({ ok: true, data: false });
     expect(sendToTab.mock.calls.map((c) => c[2])).toEqual([
       { frameId: 0 },
       { frameId: 4 },
-      { frameId: 5 },
     ]);
 
     sendToTab.mockReset().mockResolvedValue(true);
@@ -154,7 +181,7 @@ describe('background request handling', () => {
     expect(sendToTab).not.toHaveBeenCalled();
   });
 
-  it('saves a captured login where it was captured and hides it from other sites', async () => {
+  it('saves a captured login where it was captured and hides it from other sites and sandboxed pages', async () => {
     server.logins = [{ uuid: 'u1', name: 'Bank', login: 'alice', password: 'old' }];
     const captured = await send<PendingSavePrompt>(
       {
@@ -169,6 +196,24 @@ describe('background request handling', () => {
     if (!captured.ok) throw new Error(captured.error);
     expect(captured.data).toMatchObject({ password: 'typed', isUpdate: true });
     expect(captured.data).not.toHaveProperty('existingUuid');
+
+    // tabs.onUpdated announcement must never include the plaintext password
+    onTabUpdated(TAB, { status: 'complete' }, { id: TAB, active: true, url: `${BANK}/dashboard` });
+    expect(sendToTab).toHaveBeenCalledWith(
+      TAB,
+      expect.objectContaining({
+        type: 'PENDING_SAVE_READY',
+        pending: expect.objectContaining({ id: captured.data.id, password: null }),
+      }),
+      { frameId: 0 },
+    );
+
+    const sandboxedTop = page(`${BANK}/dashboard`, 0, 'null');
+    expect((await send({ type: 'GET_PENDING_SAVE' }, sandboxedTop)).ok).toBe(false);
+    expect(
+      (await send({ type: 'SAVE_PENDING', id: captured.data.id, login: 'alice', password: null }, sandboxedTop)).ok,
+    ).toBe(false);
+    expect((await send({ type: 'DISMISS_PENDING_SAVE' }, sandboxedTop)).ok).toBe(false);
 
     const other = await send<PendingSavePrompt>({ type: 'GET_PENDING_SAVE' }, page('https://app.example/'));
     expect(other).toMatchObject({ ok: true, data: { origin: BANK, password: null } });
@@ -186,6 +231,46 @@ describe('background request handling', () => {
       password: 'typed',
     });
     expect((await send(save, page('https://app.example/'))).ok).toBe(false);
+  });
+
+  it('rejects background-tab capture and rate-limits rapid credential probing', async () => {
+    const inactive = await send(
+      {
+        type: 'CAPTURE_SUBMITTED_LOGIN',
+        url: `${BANK}/login`,
+        submitUrl: `${BANK}/login`,
+        login: 'alice',
+        password: 'typed',
+      },
+      page(`${BANK}/login`, 0, BANK, false),
+    );
+    expect(inactive).toEqual({ ok: true, data: null });
+    expect(server.received).toHaveLength(0);
+
+    for (let i = 0; i < 15; i++) {
+      const ok = await send(
+        {
+          type: 'CAPTURE_SUBMITTED_LOGIN',
+          url: `${BANK}/login`,
+          submitUrl: `${BANK}/login`,
+          login: 'alice',
+          password: `guess-${i}`,
+        },
+        page(`${BANK}/login`),
+      );
+      expect(ok.ok).toBe(true);
+    }
+    const throttled = await send(
+      {
+        type: 'CAPTURE_SUBMITTED_LOGIN',
+        url: `${BANK}/login`,
+        submitUrl: `${BANK}/login`,
+        login: 'alice',
+        password: 'guess-overflow',
+      },
+      page(`${BANK}/login`),
+    );
+    expect(throttled.ok).toBe(false);
   });
 
   it.each([
@@ -206,8 +291,43 @@ describe('background request handling', () => {
     expect(pending).toMatchObject({ ok: true, data: offered ? { password: login.password } : null });
   });
 
-  it('takes the passkey origin from the browser and refuses third-party frames', async () => {
+  it('clears pending saves, copied secret timer/digest, and passkey allowances when database locks', async () => {
+    await send({ type: 'SECRET_COPIED', value: 'pw-to-clear' }, popup);
+    expect(sessionStore.size).toBe(1);
+    await send(
+      {
+        type: 'CAPTURE_SUBMITTED_LOGIN',
+        url: `${BANK}/login`,
+        submitUrl: `${BANK}/login`,
+        login: 'alice',
+        password: 'new-password',
+      },
+      page(`${BANK}/login`),
+    );
     server.replies['passkeys-get'] = { response: { id: 'cred' } };
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(true);
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(false);
+
+    clearAlarm.mockClear();
+    server.emitPush({ action: 'database-locked' });
+    await vi.waitFor(() => expect(clearAlarm).toHaveBeenCalled());
+    expect(sessionStore.size).toBe(0);
+    expect(await send({ type: 'GET_PENDING_SAVE' }, page(`${BANK}/login`))).toEqual({ ok: true, data: null });
+
+    // Re-associate / unlock and confirm unprompted passkey allowance was reset on lock
+    server.emitPush({ action: 'database-unlocked' });
+    await vi.waitFor(async () =>
+      expect(await send<{ phase: string }>({ type: 'GET_STATUS' }, popup)).toMatchObject({
+        ok: true,
+        data: { phase: 'ready' },
+      }),
+    );
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(true);
+  });
+
+  it('takes the passkey origin from the browser, enforces active/activation/bounds/limits, and refuses third-party frames', async () => {
+    server.replies['passkeys-get'] = { response: { id: 'cred' } };
+    server.replies['passkeys-register'] = { response: { id: 'new-cred' } };
     const msg: BgRequest = { type: 'PASSKEYS_GET', publicKey: {}, userActivated: true };
     const spoofed = { ...msg, origin: ADS } as BgRequest;
     expect((await send(spoofed, page(`${BANK}/login`))).ok).toBe(true);
@@ -217,6 +337,32 @@ describe('background request handling', () => {
     server.received.length = 0;
     expect((await send(msg, page(`${ADS}/banner`, 3))).ok).toBe(false);
     expect((await send(msg, page(`${BANK}/nested`, 5))).ok).toBe(false);
+    expect((await send(msg, page(`${BANK}/login`, 0, BANK, false))).ok).toBe(false);
+    expect((await send({ type: 'PASSKEYS_REGISTER', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(false);
+    expect((await send({ type: 'PASSKEYS_REGISTER', publicKey: {}, userActivated: true }, page(`${BANK}/login`, 0, BANK, false))).ok).toBe(false);
+
+    // Oversized / cyclic publicKey rejected before forwarding
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: cyclic, userActivated: true }, page(`${BANK}/login`))).ok).toBe(false);
     expect(server.received).toHaveLength(0);
+
+    // Unprompted GET allowed once per (tabId, origin), not bypassed by same-origin pushState URL update, reset on loading
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(true);
+    onTabUpdated(TAB, { url: `${BANK}/step-2` }, { id: TAB, active: true, url: `${BANK}/step-2` });
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/step-2`))).ok).toBe(false);
+    onTabUpdated(TAB, { status: 'loading' }, { id: TAB, active: true, url: `${BANK}/login` });
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(true);
+
+    // Concurrent in-flight passkey requests are serialized / rejected
+    let calls = 0;
+    const origGet = server.createPort;
+    void origGet;
+    const p1 = send(msg, page(`${BANK}/login`));
+    const p2 = send(msg, page(`${BANK}/login`));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    calls = Number(r1.ok) + Number(r2.ok);
+    expect(calls).toBe(1);
+    expect(r1.ok ? r2.ok : r1.ok).toBe(false);
   });
 });

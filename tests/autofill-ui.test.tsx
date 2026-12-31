@@ -582,4 +582,54 @@ describe('ShadowOverlayHost & OverlayApp (autofill-ui)', () => {
     dismissBtn.click();
     expect(callbacks.onDismissPending).toHaveBeenCalledTimes(2);
   });
+
+  it('scrubs edited pending save login, password, and visibility state when pendingSave becomes null', async () => {
+    const first: PendingSavePrompt = {
+      id: 'save-scrub-1',
+      origin: 'https://account.example.test',
+      login: 'alice@example.test',
+      password: 'Secret-Value-1!',
+      isUpdate: false,
+      detectedAt: 5000,
+    };
+
+    act(() => {
+      overlay.renderState(makeState({ pendingSave: first }), callbacks);
+    });
+    const showBtn = [...capturedShadow!.querySelectorAll<HTMLButtonElement>('.kp-save-card button')].find(
+      (b) => b.textContent?.trim() === 'Show',
+    )!;
+    showBtn.click();
+    await vi.waitFor(() =>
+      expect(capturedShadow!.querySelectorAll<HTMLInputElement>('.kp-save-card input')[1]?.type).toBe('text'),
+    );
+
+    // Clear pendingSave to null so useEffect scrubs editLogin, editPassword, and showPw
+    act(() => {
+      overlay.renderState(makeState({ pendingSave: null }), callbacks);
+    });
+
+    // Re-open with a new prompt having the SAME detectedAt and null password
+    const second: PendingSavePrompt = {
+      id: 'save-scrub-2',
+      origin: 'https://other.example.test',
+      login: '',
+      password: null,
+      isUpdate: true,
+      detectedAt: 5000,
+    };
+    act(() => {
+      overlay.renderState(makeState({ pendingSave: second }), callbacks);
+    });
+    const inputs = [...capturedShadow!.querySelectorAll<HTMLInputElement>('.kp-save-card input')];
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]!.value).toBe('');
+    expect(capturedShadow!.textContent).not.toContain('Secret-Value-1!');
+    expect(capturedShadow!.textContent).not.toContain('alice@example.test');
+    const saveBtn = [...capturedShadow!.querySelectorAll<HTMLButtonElement>('.kp-save-card button')].find(
+      (b) => b.textContent?.trim() === 'Update Password',
+    )!;
+    trustedClick(saveBtn);
+    expect(callbacks.onSavePending).toHaveBeenLastCalledWith('', null);
+  });
 });

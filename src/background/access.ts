@@ -60,7 +60,7 @@ export function isAllowedFromContentScript(type: BgRequest['type']): boolean {
  */
 export function senderOrigin(sender: Sender): string {
   const origin = originOf(sender.url);
-  if (!origin || (sender.origin !== undefined && sender.origin !== origin)) {
+  if (!origin || typeof sender.origin !== 'string' || sender.origin !== origin) {
     throw new Error('This page cannot use saved logins');
   }
   return origin;

@@ -171,16 +171,105 @@ it('reports a submitted login as saved only while it is the one that was filled'
 
   username.value = '';
   expect(submit()).toMatchObject({ login: '', alreadySaved: true });
+  // Changing the username on an autofilled password without user password input must not capture
   username.value = 'bob';
+  expect(submit()).toBeUndefined();
+  trusted(password, new Event('input', { bubbles: true, composed: true }));
   expect(submit()).toMatchObject({ login: 'bob', alreadySaved: false });
   username.value = 'alice';
   password.value = 'changed';
+  trusted(password, new Event('input', { bubbles: true, composed: true }));
   expect(submit()).toMatchObject({ password: 'changed', alreadySaved: false });
 
   await fill();
   onMessage({ type: 'STATUS_CHANGED', status: { phase: 'locked' } });
-  expect(submit()).toMatchObject({ alreadySaved: false });
+  expect(submit()).toBeUndefined();
   onMessage({ type: 'STATUS_CHANGED', status: { phase: 'ready' } });
+});
+
+it('captures only user-typed/generated passwords and requires accessible password input on SPA button clicks', async () => {
+  // Programmatically planted password without trusted input must NOT be captured
+  password.value = 'planted-by-page';
+  expect(submit()).toBeUndefined();
+
+  // Trusted input enables capture, and clearing to empty removes eligibility
+  trusted(password, new Event('input', { bubbles: true, composed: true }));
+  expect(submit()).toMatchObject({ password: 'planted-by-page', alreadySaved: false });
+  password.value = '';
+  trusted(password, new Event('input', { bubbles: true, composed: true }));
+  password.value = 'replanted';
+  expect(submit()).toBeUndefined();
+
+  // SPA button click with occluded password input must NOT capture even after trusted typing
+  document.body.innerHTML = `<div id="spa">
+    <input name="username" autocomplete="username">
+    <input name="password" type="password" autocomplete="current-password">
+    <button id="spa-btn" type="button">Sign in</button>
+  </div><div id="cover"></div>`;
+  const [, spaPass] = Array.from(document.querySelectorAll('input')) as [HTMLInputElement, HTMLInputElement];
+  const spaBtn = document.getElementById('spa-btn')!;
+  const cover = document.getElementById('cover')!;
+  await vi.waitFor(() => expect(overlay.state?.fields.some((f) => f.input === spaPass)).toBe(true));
+
+  spaPass.value = 'typed-secret';
+  trusted(spaPass, new Event('input', { bubbles: true, composed: true }));
+  const prevEfp = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+  Object.defineProperty(document, 'elementFromPoint', {
+    configurable: true,
+    value: () => cover,
+  });
+  try {
+    sent.length = 0;
+    trusted(spaBtn, new MouseEvent('click', { bubbles: true, composed: true }));
+    expect(sent.some((m) => m.type === 'CAPTURE_SUBMITTED_LOGIN')).toBe(false);
+  } finally {
+    if (prevEfp) Object.defineProperty(document, 'elementFromPoint', prevEfp);
+    else Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: undefined });
+  }
+});
+
+it('scrubs pending save state on lock and re-fetches verified prompts on PENDING_SAVE_READY', async () => {
+  onMessage({ type: 'STATUS_CHANGED', status: { phase: 'ready' } });
+  sent.length = 0;
+  onMessage({
+    type: 'PENDING_SAVE_READY',
+    pending: { id: 'p1', origin: window.origin, login: 'alice', password: null, isUpdate: false, detectedAt: 10 },
+  });
+  await vi.waitFor(() => expect(sent.some((m) => m.type === 'GET_PENDING_SAVE')).toBe(true));
+
+  // Lock clears pendingSave, savingPending, saveError, and entries
+  onMessage({ type: 'STATUS_CHANGED', status: { phase: 'locked' } });
+  expect(overlay.state).toMatchObject({
+    entries: [],
+    pendingSave: null,
+    savingPending: false,
+    saveError: null,
+  });
+
+  // PENDING_SAVE_READY while locked is ignored
+  sent.length = 0;
+  onMessage({
+    type: 'PENDING_SAVE_READY',
+    pending: { id: 'p2', origin: window.origin, login: 'alice', password: 'leaked', isUpdate: false, detectedAt: 20 },
+  });
+  expect(overlay.state?.pendingSave).toBeNull();
+  expect(sent.some((m) => m.type === 'GET_PENDING_SAVE')).toBe(false);
+
+  // PENDING_SAVE_READY on opaque origin is ignored
+  onMessage({ type: 'STATUS_CHANGED', status: { phase: 'ready' } });
+  const prevOrigin = Object.getOwnPropertyDescriptor(window, 'origin');
+  Object.defineProperty(window, 'origin', { configurable: true, value: 'null' });
+  try {
+    sent.length = 0;
+    onMessage({
+      type: 'PENDING_SAVE_READY',
+      pending: { id: 'p3', origin: 'https://bank.example', login: 'alice', password: null, isUpdate: false, detectedAt: 30 },
+    });
+    expect(sent.some((m) => m.type === 'GET_PENDING_SAVE')).toBe(false);
+  } finally {
+    if (prevOrigin) Object.defineProperty(window, 'origin', prevOrigin);
+    else delete (window as unknown as Record<string, unknown>).origin;
+  }
 });
 
 it('refuses to fill occluded password and TOTP fields and skips GET_TOTP when TOTP field is covered', async () => {

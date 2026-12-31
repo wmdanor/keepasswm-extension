@@ -270,9 +270,13 @@ function setState(
   if (!state.popoverOpen) {
     state.popoverNotice = null;
   }
-  if (state.status?.phase !== 'ready' && state.entries.length > 0) {
-    // Do not keep logins around, or let the keyboard fill them, once the vault is locked
-    state.entries = [];
+  if (state.status?.phase !== 'ready') {
+    // Do not keep logins or pending save prompts around once the vault is locked or unavailable
+    if (state.entries.length > 0) state.entries = [];
+    state.pendingSave = null;
+    state.savingPending = false;
+    state.saveError = null;
+    if (previous.status?.phase === 'ready') statusGeneration++;
   }
 
   const now = Date.now();
@@ -361,12 +365,15 @@ function evaluateDeliberateFill(
 
 /** The login last filled into this page, so that submitting it does not offer to save it again. */
 let filledLogin: Pick<LoginEntry, 'login' | 'password'> | null = null;
+let statusGeneration = 0;
+const userOrGeneratedInputs = new WeakSet<HTMLInputElement>();
 
 function clearSecrets(): void {
   entriesFetchedAt = 0;
   filledLogin = null;
+  statusGeneration++;
   stopPresentationMonitor();
-  setState({ entries: [], pendingSave: null, popoverOpen: false });
+  setState({ entries: [], pendingSave: null, savingPending: false, saveError: null, popoverOpen: false });
 }
 
 function scheduleScan(): void {
@@ -471,7 +478,8 @@ function fillPassword(
   entry: LoginEntry,
   preverified?: Set<HTMLInputElement>,
 ): boolean {
-  if (!fillVisible(input, entry.password, preverified)) return false;
+  if (!input || !fillVisible(input, entry.password, preverified)) return false;
+  userOrGeneratedInputs.delete(input);
   filledLogin = { login: entry.login, password: entry.password };
   return true;
 }
@@ -527,11 +535,15 @@ async function fillEntry(
 }
 
 function captureCredentialsFromGroup(group: DetectedCredentialGroup): void {
-  const password = group.passwordField?.value ?? '';
-  if (!password) return;
+  const passwordField = group.passwordField;
+  const password = passwordField?.value ?? '';
+  if (!passwordField || !password) return;
   const login = group.usernameField?.value?.trim() ?? '';
+  const alreadySaved = isFilledLogin(login, password);
+  if (!alreadySaved && !userOrGeneratedInputs.has(passwordField)) return;
   const formAction = safeFormAction(group.container);
   const submitUrl = formAction || window.location.href;
+  const captureGen = statusGeneration;
 
   void sendBg<PendingSavePrompt | null>({
     type: 'CAPTURE_SUBMITTED_LOGIN',
@@ -539,12 +551,13 @@ function captureCredentialsFromGroup(group: DetectedCredentialGroup): void {
     submitUrl,
     login,
     password,
-    alreadySaved: isFilledLogin(login, password),
+    alreadySaved,
   })
     .then((pending) => {
       // If SPA stays on the same page (no full reload), show the save card after a short beat
       if (pending) {
         setTimeout(() => {
+          if (statusGeneration !== captureGen || state.status?.phase !== 'ready') return;
           setState({ pendingSave: pending, saveError: null });
         }, 700);
       }
@@ -593,9 +606,13 @@ const callbacks: OverlayCallbacks = {
     const group = field.group;
     if (group.passwordField && verified.has(group.passwordField)) {
       fillField(group.passwordField, password);
+      if (group.passwordField.value.length > 0) userOrGeneratedInputs.add(group.passwordField);
     }
     if (group.confirmPasswordField && verified.has(group.confirmPasswordField)) {
       fillField(group.confirmPasswordField, password);
+      if (group.confirmPasswordField.value.length > 0) {
+        userOrGeneratedInputs.add(group.confirmPasswordField);
+      }
     }
   },
 
@@ -720,6 +737,21 @@ window.addEventListener('keydown', onWindowPreActionSample, true);
 document.addEventListener('pointerdown', recordTrustedGesture, true);
 document.addEventListener('mousedown', recordTrustedGesture, true);
 document.addEventListener('keydown', recordTrustedGesture, true);
+
+document.addEventListener(
+  'input',
+  (event) => {
+    if (!event.isTrusted) return;
+    const target = innerTarget(event);
+    if (!(target instanceof HTMLInputElement)) return;
+    if (target.value.length > 0) {
+      userOrGeneratedInputs.add(target);
+    } else {
+      userOrGeneratedInputs.delete(target);
+    }
+  },
+  true,
+);
 
 function hasRecentTrustedGesture(): boolean {
   return Date.now() - lastTrustedGestureAt <= TRUSTED_GESTURE_WINDOW_MS;
@@ -879,7 +911,8 @@ document.addEventListener(
       if (
         (f.kind === 'password' || f.kind === 'new-password') &&
         f.input.value.length > 0 &&
-        safeContains(f.group.container, btn)
+        safeContains(f.group.container, btn) &&
+        isInputAccessibleAtPoint(f.input, overlay.getHostElement())
       ) {
         captureCredentialsFromGroup(f.group);
         break;
@@ -911,17 +944,47 @@ browser.runtime.onMessage.addListener((message: unknown) => {
 
   switch (msg.type) {
     case 'STATUS_CHANGED':
-      if (msg.status.phase !== 'ready') filledLogin = null;
-      setState({ status: msg.status });
-      if (msg.status.phase === 'ready' && state.popoverOpen) {
-        void fetchEntriesAsync(true);
+      if (msg.status.phase !== 'ready') {
+        filledLogin = null;
+        setState({
+          status: msg.status,
+          entries: [],
+          pendingSave: null,
+          savingPending: false,
+          saveError: null,
+        });
+      } else {
+        setState({ status: msg.status });
+        if (state.popoverOpen) {
+          void fetchEntriesAsync(true);
+        }
       }
       break;
     case 'SETTINGS_CHANGED':
       setState({ settings: msg.settings });
       break;
     case 'PENDING_SAVE_READY':
-      setState({ pendingSave: msg.pending, saveError: null });
+      if (window.top !== window || window.origin === 'null') break;
+      if (!msg.pending) {
+        setState({ pendingSave: null, savingPending: false, saveError: null });
+        break;
+      }
+      if (state.status?.phase !== 'ready') break;
+      {
+        const announceGen = statusGeneration;
+        void sendBg<PendingSavePrompt | null>({ type: 'GET_PENDING_SAVE' })
+          .then((pending) => {
+            if (
+              window.origin === 'null' ||
+              statusGeneration !== announceGen ||
+              state.status?.phase !== 'ready'
+            ) {
+              return;
+            }
+            setState({ pendingSave: pending, saveError: null });
+          })
+          .catch(() => {});
+      }
       break;
     case 'CMD_FILL_CREDENTIALS':
       if (window.origin !== msg.expectedOrigin) return Promise.resolve(false);
@@ -964,7 +1027,7 @@ async function initContent(): Promise<void> {
     const [settings, status, pending] = await Promise.all([
       sendBg<ExtensionSettings>({ type: 'GET_SETTINGS' }),
       sendBg<ConnectionStatus>({ type: 'GET_STATUS' }),
-      window.top === window
+      window.top === window && window.origin !== 'null'
         ? sendBg<PendingSavePrompt | null>({ type: 'GET_PENDING_SAVE' })
         : Promise.resolve(null),
     ]);

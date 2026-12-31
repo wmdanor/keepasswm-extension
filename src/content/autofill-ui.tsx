@@ -110,8 +110,17 @@ function OverlayApp({
       setEditLogin(state.pendingSave.login);
       setEditPassword(state.pendingSave.password);
       setShowPw(false);
+    } else {
+      setEditLogin('');
+      setEditPassword(null);
+      setShowPw(false);
     }
-  }, [state.pendingSave?.detectedAt]);
+  }, [
+    state.pendingSave?.id,
+    state.pendingSave?.detectedAt,
+    state.pendingSave?.password,
+    state.pendingSave === null,
+  ]);
 
   const strength = rateEntropy(passwordEntropyBits(generatorOptions));
 

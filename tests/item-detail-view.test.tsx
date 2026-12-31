@@ -154,16 +154,23 @@ describe('ItemDetailView', () => {
     expect(props.onBack).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses to render Open Site or Website link for non-http(s) URLs', async () => {
+  it.each([
+    'javascript:alert(1)',
+    'javascript:80',
+    'mailto:user@example.com',
+    'ssh:host',
+    'ftp://files.example.com',
+  ])('refuses to render Open Site, Website link, or query GET_LOGINS for %s', async (badUrl) => {
+    sendMessageMock.mockClear();
     mountDetail({
       target: {
-        kind: 'login',
-        entry: BASE_ENTRY,
-        url: 'javascript:alert(1)',
+        kind: 'vault',
+        item: { ...VAULT_ITEM, url: badUrl },
       },
     });
 
     await vi.waitFor(() => expect(sendMessageMock).toHaveBeenCalledWith({ type: 'GET_TOTP', uuid: 'entry-uuid-1' }));
+    expect(sendMessageMock.mock.calls.some(([req]) => req.type === 'GET_LOGINS')).toBe(false);
     expect(buttonByText('Open Site')).toBeUndefined();
     expect(fieldButtons('Website')).toHaveLength(0);
   });

@@ -1046,4 +1046,103 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       wrap.remove();
     }
   });
+
+  it('ignores outline-width when outline is disabled in stylesheets and respects clip-path clipping on shadow overlays', () => {
+    const user = document.createElement('input');
+    user.type = 'text';
+    user.autocomplete = 'username';
+    const decoy = document.createElement('div');
+    decoy.style.position = 'fixed';
+    decoy.style.pointerEvents = 'none';
+    decoy.style.boxShadow = '0 0 0 500px rgb(255, 255, 255)';
+    const clipAncestor = document.createElement('div');
+    clipAncestor.style.position = 'relative';
+    clipAncestor.appendChild(decoy);
+    document.body.appendChild(user);
+    document.body.appendChild(clipAncestor);
+    mockRect(user, 180, 36, 100, 100);
+    mockRect(clipAncestor, 20, 20, 10, 10);
+    mockRect(decoy, 10, 10, 10, 10);
+
+    const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+    Object.defineProperty(document, 'elementsFromPoint', {
+      configurable: true,
+      value: () => [user, document.body, document.documentElement],
+    });
+    const origStyleSheets = Object.getOwnPropertyDescriptor(document, 'styleSheets');
+    const origGcs = window.getComputedStyle.bind(window);
+    const noopSheet = {
+      cssRules: [
+        {
+          selectorText: '.outline-off',
+          style: {
+            getPropertyValue: (p: string) =>
+              p === 'outline-style' ? 'none' : p === 'outline-width' ? 'medium' : '',
+          },
+        },
+        {
+          selectorText: '.outline-shorthand-off',
+          style: {
+            getPropertyValue: (p: string) =>
+              p === 'outline' ? '2px none red' : p === 'outline-width' ? '2px' : '',
+          },
+        },
+      ],
+    };
+    Object.defineProperty(document, 'styleSheets', {
+      configurable: true,
+      get: () => [noopSheet],
+    });
+
+    try {
+      // Unclipped giant shadow must block
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+
+      // Clipped on element itself by standard basic shapes must NOT falsely block
+      for (const cp of [
+        'inset(50%)',
+        'rect(0px 10px 0px 10px)',
+        'xywh(0px 0px 0px 100%)',
+        'circle(0px at 50% 50%)',
+        'ellipse(0px 50px)',
+        'polygon(0 0, 0 0, 0 0)',
+        'polygon(0 0, 10px 0, 10px 5px)',
+      ]) {
+        decoy.style.clipPath = cp;
+        expect(isInputAccessibleAtPoint(user), cp).toBe(true);
+      }
+
+      // Clipped on ancestor also unblocks the child's giant shadow
+      decoy.style.clipPath = '';
+      clipAncestor.style.clipPath = 'inset(50%)';
+      expect(isInputAccessibleAtPoint(user)).toBe(true);
+      clipAncestor.style.clipPath = '';
+
+      // Unknown / complex clip-path fails conservatively (still blocks)
+      decoy.style.clipPath = 'url(#unknown-mask)';
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+      decoy.style.clipPath = '';
+
+      // Stylesheet rules disabling outline must not cause unrelated elements to be indexed for outset paint
+      const plain = document.createElement('span');
+      plain.className = 'outline-off outline-shorthand-off';
+      document.body.appendChild(plain);
+      mockRect(plain, 20, 20, 900, 900);
+      const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => origGcs(el, pseudo));
+      try {
+        expect(isInputAccessibleAtPoint(user)).toBe(false);
+        expect(gcsSpy.mock.calls.some(([el]) => el === plain)).toBe(false);
+      } finally {
+        gcsSpy.mockRestore();
+        plain.remove();
+      }
+    } finally {
+      if (origStyleSheets) Object.defineProperty(document, 'styleSheets', origStyleSheets);
+      else delete (document as unknown as Record<string, unknown>).styleSheets;
+      if (prevEfps) Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+      else delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+      user.remove();
+      clipAncestor.remove();
+    }
+  });
 });

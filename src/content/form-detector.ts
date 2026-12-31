@@ -1007,11 +1007,21 @@ function collectStylesheetCandidates(root: Document | ShadowRoot): RootStyleshee
         const os = styleDecl?.getPropertyValue?.('outline-style')?.trim().toLowerCase() ?? '';
         const ow = styleDecl?.getPropertyValue?.('outline-width')?.trim().toLowerCase() ?? '';
         const ol = styleDecl?.getPropertyValue?.('outline')?.trim().toLowerCase() ?? '';
+        const outlineDisabled =
+          os === 'none' || os === 'hidden' || /\b(?:none|hidden)\b/.test(ol);
+        const hasOutlineShorthand =
+          Boolean(ol) &&
+          ol !== 'none' &&
+          ol !== 'initial' &&
+          ol !== 'unset' &&
+          ol !== '0' &&
+          ol !== '0px' &&
+          !/\b(?:none|hidden)\b/.test(ol);
         const hasOutsetPaint =
           (Boolean(bs) && bs !== 'none' && bs !== 'initial' && bs !== 'unset') ||
           (Boolean(os) && os !== 'none' && os !== 'hidden' && os !== 'initial' && os !== 'unset') ||
-          (Boolean(ow) && ow !== '0px' && ow !== '0') ||
-          (Boolean(ol) && ol !== 'none' && ol !== '0' && ol !== '0px');
+          (!outlineDisabled && Boolean(ow) && ow !== '0px' && ow !== '0') ||
+          hasOutlineShorthand;
         if (hasOutsetPaint && effectiveSel) {
           for (const rawSel of splitTopLevelCommas(effectiveSel, true)) {
             if (/::/.test(rawSel) || /:(?:before|after)\b/i.test(rawSel)) continue;
@@ -1255,6 +1265,134 @@ function getEffectiveSubtreeOpacity(
   return effectiveOpacity;
 }
 
+function parseClipLength(raw: string | undefined, basis: number): number | null {
+  if (!raw) return null;
+  const token = raw.trim().toLowerCase();
+  if (token === '0') return 0;
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|%|vw|vh)$/.test(token)) return null;
+  return parseResolvedPx(token, basis);
+}
+
+/**
+ * Conservatively checks whether `(cx, cy)` lies outside a CSS `clip-path` basic shape.
+ * Returns `false` for unrecognized syntax or non-`border-box` geometry boxes so overlays
+ * are never falsely ignored.
+ */
+function isPointClippedByClipPath(
+  rawClipPath: string | undefined,
+  rect: DOMRect,
+  cx: number,
+  cy: number,
+): boolean {
+  if (!rawClipPath) return false;
+  let cp = rawClipPath.trim().toLowerCase();
+  if (!cp || cp === 'none') return false;
+  cp = cp.replace(/^border-box\s+/, '').replace(/\s+border-box$/, '');
+  const match = cp.match(/^([a-z]+)\((.*)\)$/);
+  if (!match) return false;
+  const fn = match[1]!;
+  const body = match[2]!.trim();
+
+  if (fn === 'inset') {
+    const dims = body.replace(/\s+round\s+.*$/, '').trim();
+    const parts = dims.split(/\s+/).filter(Boolean);
+    if (parts.length < 1 || parts.length > 4) return false;
+    const topRaw = parts[0]!;
+    const rightRaw = parts[1] ?? topRaw;
+    const bottomRaw = parts[2] ?? topRaw;
+    const leftRaw = parts[3] ?? rightRaw;
+    const top = parseClipLength(topRaw, rect.height);
+    const right = parseClipLength(rightRaw, rect.width);
+    const bottom = parseClipLength(bottomRaw, rect.height);
+    const left = parseClipLength(leftRaw, rect.width);
+    if (top === null || right === null || bottom === null || left === null) return false;
+    const minX = rect.left + left;
+    const maxX = rect.right - right;
+    const minY = rect.top + top;
+    const maxY = rect.bottom - bottom;
+    return minX >= maxX || minY >= maxY || cx < minX || cx > maxX || cy < minY || cy > maxY;
+  }
+
+  if (fn === 'rect') {
+    const dims = body.replace(/\s+round\s+.*$/, '').trim();
+    const parts = dims.split(/[\s,]+/).filter(Boolean);
+    if (parts.length !== 4) return false;
+    const top = parts[0] === 'auto' ? 0 : parseClipLength(parts[0], rect.height);
+    const right = parts[1] === 'auto' ? rect.width : parseClipLength(parts[1], rect.width);
+    const bottom = parts[2] === 'auto' ? rect.height : parseClipLength(parts[2], rect.height);
+    const left = parts[3] === 'auto' ? 0 : parseClipLength(parts[3], rect.width);
+    if (top === null || right === null || bottom === null || left === null) return false;
+    return (
+      right <= left ||
+      bottom <= top ||
+      cx < rect.left + left ||
+      cx > rect.left + right ||
+      cy < rect.top + top ||
+      cy > rect.top + bottom
+    );
+  }
+
+  if (fn === 'xywh') {
+    const dims = body.replace(/\s+round\s+.*$/, '').trim();
+    const parts = dims.split(/\s+/).filter(Boolean);
+    if (parts.length !== 4) return false;
+    const x = parseClipLength(parts[0], rect.width);
+    const y = parseClipLength(parts[1], rect.height);
+    const w = parseClipLength(parts[2], rect.width);
+    const h = parseClipLength(parts[3], rect.height);
+    if (x === null || y === null || w === null || h === null) return false;
+    return (
+      w <= 0 ||
+      h <= 0 ||
+      cx < rect.left + x ||
+      cx > rect.left + x + w ||
+      cy < rect.top + y ||
+      cy > rect.top + y + h
+    );
+  }
+
+  if (fn === 'circle') {
+    const radiusPart = body.split(/\s+at\s+/)[0]?.trim() ?? '';
+    const r = parseClipLength(radiusPart, Math.hypot(rect.width, rect.height) / Math.SQRT2);
+    return r !== null && r <= 0;
+  }
+
+  if (fn === 'ellipse') {
+    const radiiPart = body.split(/\s+at\s+/)[0]?.trim() ?? '';
+    const parts = radiiPart.split(/\s+/).filter(Boolean);
+    if (parts.length < 1 || parts.length > 2) return false;
+    const rx = parseClipLength(parts[0], rect.width);
+    const ry = parts.length === 2 ? parseClipLength(parts[1], rect.height) : rx;
+    return (rx !== null && rx <= 0) || (ry !== null && ry <= 0);
+  }
+
+  if (fn === 'polygon') {
+    const withoutRule = body.replace(/^(?:nonzero|evenodd)\s*,\s*/, '');
+    const rawPts = withoutRule.split(',').map((s) => s.trim()).filter(Boolean);
+    if (rawPts.length < 3) return rawPts.length > 0;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const pt of rawPts) {
+      const coords = pt.split(/\s+/).filter(Boolean);
+      if (coords.length !== 2) return false;
+      const vx = parseClipLength(coords[0], rect.width);
+      const vy = parseClipLength(coords[1], rect.height);
+      if (vx === null || vy === null) return false;
+      const px = rect.left + vx;
+      const py = rect.top + vy;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    return minX >= maxX || minY >= maxY || cx < minX || cx > maxX || cy < minY || cy > maxY;
+  }
+
+  return false;
+}
+
 function isClippedAwayFromPoint(
   el: Element,
   elStyle: CSSStyleDeclaration,
@@ -1267,6 +1405,16 @@ function isClippedAwayFromPoint(
   hostStyle?: CSSStyleDeclaration,
 ): boolean {
   if (!isPseudo && isSelfInTopLayer(el)) return false;
+
+  if (
+    !isPseudo &&
+    el !== docEl &&
+    el !== docBody &&
+    elStyle.display !== 'contents' &&
+    isPointClippedByClipPath(elStyle.clipPath, safeBoundingClientRect(el), cx, cy)
+  ) {
+    return true;
+  }
 
   let waitingForFixedCB = elStyle.position === 'fixed';
   let waitingForAbsCB = elStyle.position === 'absolute';
@@ -1282,6 +1430,13 @@ function isClippedAwayFromPoint(
       if (isSelfInTopLayer(cur)) return false;
       cur = flatParentElement(cur);
       continue;
+    }
+    if (
+      cur !== docEl &&
+      cur !== docBody &&
+      isPointClippedByClipPath(curStyle.clipPath, safeBoundingClientRect(cur), cx, cy)
+    ) {
+      return true;
     }
     if (waitingForFixedCB) {
       if (createsFixedContainingBlock(curStyle)) {
