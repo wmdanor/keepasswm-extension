@@ -109,6 +109,7 @@ jobs:
           bash -n scripts/install-unsigned.sh
           bash -n scripts/generate-signing-key.sh
           bash -n scripts/sign-release.sh
+          bash -n scripts/sign-preview.sh
           bash -n scripts/preview-pr.sh
 
       - name: Run security audit gate self-test
@@ -294,6 +295,109 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           python3 -c 'import sys, xml.etree.ElementTree as e; e.parse(sys.argv[1])' updates.xml
           ls "keepasswm-chromium-$TAG.crx" "keepasswm-chromium-$TAG.zip" "keepasswm-firefox-$TAG.xpi"
+
+      - name: Check preview signing with a throwaway key
+        run: |
+          set -euo pipefail
+          PREVIEW_KEY_FILE="$RUNNER_TEMP/preview-throwaway.pem"
+          PREVIEW_WORKTREE="$RUNNER_TEMP/preview-test"
+          PREVIEW_OUT="$RUNNER_TEMP/preview-assets"
+          PREVIEW_ERR="$RUNNER_TEMP/preview-error.txt"
+          cleanup() {
+            rm -rf "$PREVIEW_KEY_FILE" "$PREVIEW_OUT" "$PREVIEW_ERR"
+            git worktree remove --force "$PREVIEW_WORKTREE" >/dev/null 2>&1 || rm -rf "$PREVIEW_WORKTREE"
+          }
+          trap cleanup EXIT
+
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$PREVIEW_KEY_FILE" 2>/dev/null
+          CHROMIUM_PREVIEW_SIGNING_KEY="$(cat "$PREVIEW_KEY_FILE")"
+          export CHROMIUM_PREVIEW_SIGNING_KEY
+          BASE_VERSION="$(node -p 'require("./manifest.json").version')"
+
+          if scripts/sign-preview.sh --zip ./keepasswm-chromium.zip --build-number 123 --out "$PREVIEW_OUT" 2>"$PREVIEW_ERR" ||
+            ! grep -q 'does not belong to the public key' "$PREVIEW_ERR"; then
+            cat "$PREVIEW_ERR"
+            echo "::error::Preview signing did not refuse a key that does not match scripts/manifest.mjs"
+            exit 1
+          fi
+
+          PUBLIC_KEY="$(openssl pkey -in "$PREVIEW_KEY_FILE" -pubout -outform DER | base64 -w0)"
+          PREVIEW_ID="$(openssl pkey -in "$PREVIEW_KEY_FILE" -pubout -outform DER | sha256sum | cut -c1-32 | tr '0-9a-f' 'a-p')"
+          git worktree add -q "$PREVIEW_WORKTREE" HEAD
+          python3 -I - "$PREVIEW_WORKTREE/scripts/manifest.mjs" "$PUBLIC_KEY" "$PREVIEW_ID" <<'PY'
+          import re, sys
+          path, pub_key, ext_id = sys.argv[1:4]
+          with open(path, encoding="utf-8") as fh:
+              text = fh.read()
+          new_text, n1 = re.subn(
+              r"(export const CHROMIUM_PREVIEW_KEY =\n\s*)'[^']+';",
+              lambda m: f"{m.group(1)}'{pub_key}';",
+              text,
+              count=1,
+          )
+          new_text, n2 = re.subn(
+              r"(export const CHROMIUM_PREVIEW_EXTENSION_ID = )'[^']+';",
+              lambda m: f"{m.group(1)}'{ext_id}';",
+              new_text,
+              count=1,
+          )
+          if n1 != 1 or n2 != 1:
+              sys.exit(f"Failed to patch preview constants in {path} (n1={n1}, n2={n2})")
+          with open(path, "w", encoding="utf-8") as fh:
+              fh.write(new_text)
+          PY
+
+          rm -rf "$PREVIEW_OUT"
+          "$PREVIEW_WORKTREE/scripts/sign-preview.sh" \
+            --zip ./keepasswm-chromium.zip \
+            --build-number 123 \
+            --out "$PREVIEW_OUT" \
+            --pr 42 \
+            --sha abcdef1
+
+          EXPECTED_VERSION="0.0.0.123"
+          EXPECTED_CRX="keepasswm-chromium-preview-${EXPECTED_VERSION}.crx"
+          test -f "$PREVIEW_OUT/$EXPECTED_CRX"
+          python3 -I - "$PREVIEW_OUT/$EXPECTED_CRX" "$PREVIEW_OUT/updates.xml" "$PREVIEW_ID" "$EXPECTED_VERSION" "$EXPECTED_CRX" "$BASE_VERSION" <<'PY'
+          import json, struct, sys, tempfile, zipfile, xml.etree.ElementTree as ET
+          crx_path, xml_path, expected_id, expected_ver, expected_crx, base_ver = sys.argv[1:7]
+          with open(crx_path, "rb") as fh:
+              data = fh.read()
+          if data[:4] != b"Cr24":
+              sys.exit(f"Expected Cr24 magic header, got {data[:4]!r}")
+          crx_ver, header_len = struct.unpack_from("<II", data, 4)
+          if crx_ver != 3:
+              sys.exit(f"Expected CRX3 format, got version {crx_ver}")
+          with tempfile.TemporaryFile() as tf:
+              tf.write(data[12 + header_len :])
+              tf.seek(0)
+              with zipfile.ZipFile(tf, "r") as zf:
+                  manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+          if manifest.get("version") != expected_ver:
+              sys.exit(f"Unexpected CRX manifest version: {manifest.get('version')!r}")
+          if manifest.get("name") != "KeePassWM Preview" or manifest.get("short_name") != "KeePassWM Preview":
+              sys.exit(f"Unexpected CRX preview names: name={manifest.get('name')!r}, short_name={manifest.get('short_name')!r}")
+          action = manifest.get("action")
+          if isinstance(action, dict) and action.get("default_title") != "KeePassWM Preview":
+              sys.exit(f"Unexpected CRX action.default_title: {action.get('default_title')!r}")
+          expected_vname = f"{base_ver} (PR #42 · abcdef1)"
+          if manifest.get("version_name") != expected_vname:
+              sys.exit(f"Unexpected CRX version_name: {manifest.get('version_name')!r}")
+          ns = "{http://www.google.com/update2/response}"
+          root = ET.parse(xml_path).getroot()
+          app = root.find(f"{ns}app")
+          if app is None or app.attrib.get("appid") != expected_id:
+              sys.exit(f"Unexpected appid in updates.xml: {app.attrib if app is not None else None}")
+          uc = app.find(f"{ns}updatecheck")
+          if uc is None:
+              sys.exit("Missing updatecheck in updates.xml")
+          if uc.attrib.get("version") != expected_ver:
+              sys.exit(f"Unexpected version: {uc.attrib.get('version')!r}")
+          codebase = uc.attrib.get("codebase", "")
+          if not codebase.endswith(f"/releases/download/preview/{expected_crx}"):
+              sys.exit(f"Unexpected codebase: {codebase!r}")
+          print(f"Verified preview signing: {expected_crx} for {expected_id} ({expected_ver}, {expected_vname})")
+          PY
 
       - name: Generate package checksums
         run: sha256sum keepasswm-firefox.xpi keepasswm-chromium.zip > SHA256SUMS.txt

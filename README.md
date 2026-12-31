@@ -137,9 +137,38 @@ npm run build:watch
 Firefox and Chromium share all source code. `npm run build` writes `dist/firefox` and `dist/chromium`, which differ only in the manifest and one small page that clears the clipboard in Chromium. To try your own build there, remove the installed extension, open `chrome://extensions`, turn on **Developer mode** and load `dist/chromium` with **Load unpacked**.
 
 ### Testing Pull Requests
-Every passing same-repo pull request (excluding fork PRs and `dependabot[bot]` PRs) publishes unsigned preview packages (`keepasswm-chromium-pr<N>.zip`, `keepasswm-firefox-pr<N>.xpi`, and `SHA256SUMS.txt`) as a temporary `pr-<N>` prerelease that is deleted automatically when the PR closes or merges. Pull request builds are never signed with the release key, and the Chromium zip keeps the pinned public key so unpacked loads use the regular extension ID.
+Every passing same-repo pull request (excluding fork PRs and `dependabot[bot]` PRs) publishes unsigned preview packages (`keepasswm-chromium-pr<N>.zip`, `keepasswm-firefox-pr<N>.xpi`, and `SHA256SUMS.txt`) as a temporary `pr-<N>` prerelease that is deleted automatically when the PR closes or merges. Pull request builds are never signed with the release key.
 
-To test a PR side-by-side in an isolated **KeePassWM Dev** Brave/Chromium profile without touching your main profile or installed release:
+For open, non-draft same-repo PRs by the maintainer, once both CI and the transparent security audit (`security-audit/transparent-review`) pass, the workflow also signs a side-by-side **KeePassWM Preview** `.crx` (extension ID `niboalddkefeefggmblpkhnkijcfmmoa`) with a separate preview key and publishes it to both `pr-<N>` (`keepasswm-chromium-preview-pr<N>.crx`) and the rolling `preview` prerelease (`updates.xml`). Preview builds use a fixed monotonic channel version (`0.0.0.<build>`) so Chromium always accepts updates across base-version changes, while the real extension version, PR number, and short commit SHA appear in `version_name` (and in `brave://extensions`).
+
+> **Manual dispatch exception:** `workflow_dispatch` on `main` allows the maintainer to sign a PR preview build even before `security-audit/transparent-review` passes. Such builds are explicitly labeled **`UNAUDITED (manual maintainer dispatch)`** in `version_name`, release notes, and the sticky PR comment. Because automated agents share the `wmdanor` GitHub account, consider configuring a required human reviewer on the `preview` GitHub environment if you want stricter separation.
+
+#### Chromium / Brave — Side-by-Side **KeePassWM Preview** (Recommended)
+One-time setup on Linux (Chromium, Brave, Brave Origin, Edge, Vivaldi):
+
+> **Required temporary Desktop workaround (companion KeePassWM Desktop update not yet released):** Current KeePassWM Desktop builds rewrite `io.github.wmdanor.keepasswm.json` with only the stable extension origin on startup and whenever you click **OK** in Browser Integration settings. Until the companion Desktop update ships, follow these steps in order:
+
+1. In KeePassWM Desktop, open **Settings → Browser Integration → Advanced**, uncheck **Update native messaging manifest files at startup**, and click **OK**. *(Trade-off: if you later move the AppImage or `keepassxc-proxy` binary, update the manifest manually or re-run the script below.)*
+2. Run:
+   ```bash
+   bash scripts/install-native-host.sh --browser chromium --preview-extension
+   ```
+   *(If you later click **OK** in KeePassWM Desktop's Browser Integration settings, Desktop rewrites the manifest back to the stable origin only — re-run this command afterwards until the companion Desktop update ships.)*
+3. Restart the browser and pair **KeePassWM Preview** with KeePassWM once. (In Google Chrome, drag `keepasswm-chromium-preview-*.crx` from the PR comment or `preview` release onto `chrome://extensions` with **Developer mode** enabled; it updates itself after that.)
+
+To test any audited PR:
+1. Open `brave://extensions` (or `chrome://extensions`).
+2. Toggle **KeePassWM** off and toggle **KeePassWM Preview** on.
+3. With **Developer mode** enabled, click **Update** to pull the latest signed preview build.
+
+To remove only **KeePassWM Preview** without touching stable **KeePassWM**:
+
+```bash
+bash scripts/install-native-host.sh --browser chromium --uninstall-preview
+```
+
+#### Optional Fallback — Isolated Profile (`preview-pr.sh`)
+To test an unsigned PR build side-by-side in an isolated **KeePassWM Dev** Brave/Chromium profile without touching your main profile or installed release:
 
 ```bash
 ./scripts/preview-pr.sh <PR#>          # Downloads and verifies pr-<N> (fails if no preview exists)
