@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -22,13 +23,26 @@ const PREVIEW_SCRIPT = resolve(REPO_ROOT, 'scripts/preview-pr.sh');
 function runPreview(
   args: string[],
   envOverrides: Record<string, string> = {},
+  scriptPath: string = PREVIEW_SCRIPT,
+  cwd: string = REPO_ROOT,
 ) {
-  return spawnSync('bash', [PREVIEW_SCRIPT, ...args], {
-    cwd: REPO_ROOT,
-    env: { ...process.env, ...envOverrides },
-    encoding: 'utf8',
-    timeout: 60_000,
-  });
+  const tempHome = envOverrides.HOME ? undefined : makeTempRoot('kpwm-preview-home-');
+  try {
+    return spawnSync('bash', [scriptPath, ...args], {
+      cwd,
+      env: {
+        ...process.env,
+        ...(tempHome ? { HOME: tempHome } : {}),
+        ...envOverrides,
+      },
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+  } finally {
+    if (tempHome) {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  }
 }
 
 function makeTempRoot(prefix: string): string {
@@ -398,5 +412,218 @@ open(dst_enc, "wb").write(raw)
     });
     expect(jqRes.status, jqRes.stderr).toBe(0);
     expect(jqRes.stdout.trim()).toBe('feat: add PR preview workflow (fix #12) Injected [31m end');
+  });
+
+  it('exits non-zero on 404 without falling back to local build', () => {
+    const stubBin = join(baseTemp, 'stub-404-bin');
+    mkdirSync(stubBin, { recursive: true });
+    const markerFile = join(baseTemp, 'should-not-build.marker');
+
+    const stubGh = join(stubBin, 'gh');
+    writeFileSync(stubGh, '#!/usr/bin/env bash\nexit 1\n', { mode: 0o755 });
+    const stubCurl = join(stubBin, 'curl');
+    writeFileSync(stubCurl, '#!/usr/bin/env bash\nprintf 404\n', { mode: 0o755 });
+    const stubNpm = join(stubBin, 'npm');
+    writeFileSync(stubNpm, '#!/usr/bin/env bash\ntouch "$TEST_BUILD_MARKER"\nexit 99\n', {
+      mode: 0o755,
+    });
+    const stubGit = join(stubBin, 'git');
+    writeFileSync(stubGit, '#!/usr/bin/env bash\ntouch "$TEST_BUILD_MARKER"\nexit 99\n', {
+      mode: 0o755,
+    });
+    for (const tool of [stubGh, stubCurl, stubNpm, stubGit]) {
+      chmodSync(tool, 0o755);
+    }
+
+    const res = runPreview(['42', '--no-launch'], {
+      PATH: `${stubBin}:${process.env.PATH ?? ''}`,
+      XDG_CACHE_HOME: join(baseTemp, 'no-fallback-cache'),
+      XDG_DATA_HOME: join(baseTemp, 'no-fallback-data'),
+      TEST_BUILD_MARKER: markerFile,
+    });
+    expect(res.status).not.toBe(0);
+    expect(res.stderr).toContain('./scripts/preview-pr.sh 42 --local');
+    expect(res.stderr).toMatch(/build scripts.*permissions/i);
+    expect(existsSync(markerFile)).toBe(false);
+
+    // Also verify gh HTTP 404 ("release not found") does not fall back.
+    writeFileSync(
+      stubGh,
+      '#!/usr/bin/env bash\nif [[ "$1" == "auth" ]]; then exit 0; fi\necho "release not found" >&2\nexit 1\n',
+      { mode: 0o755 },
+    );
+    chmodSync(stubGh, 0o755);
+    const ghRes = runPreview(['42', '--no-launch'], {
+      PATH: `${stubBin}:${process.env.PATH ?? ''}`,
+      XDG_CACHE_HOME: join(baseTemp, 'no-fallback-gh-cache'),
+      XDG_DATA_HOME: join(baseTemp, 'no-fallback-gh-data'),
+      TEST_BUILD_MARKER: markerFile,
+    });
+    expect(ghRes.status).not.toBe(0);
+    expect(ghRes.stderr).toContain('./scripts/preview-pr.sh 42 --local');
+    expect(ghRes.stderr).toMatch(/build scripts.*permissions/i);
+    expect(existsSync(markerFile)).toBe(false);
+  });
+
+  it('removes only its own missing worktree record during --clean without pruning unrelated worktrees', () => {
+    const tempRepo = join(baseTemp, 'wt-repo');
+    const tempScripts = join(tempRepo, 'scripts');
+    mkdirSync(tempScripts, { recursive: true });
+    const tempScript = join(tempScripts, 'preview-pr.sh');
+    copyFileSync(PREVIEW_SCRIPT, tempScript);
+    chmodSync(tempScript, 0o755);
+
+    const initGit = (args: string[]) => {
+      const r = spawnSync('git', ['-C', tempRepo, ...args], { encoding: 'utf8' });
+      expect(r.status, r.stderr).toBe(0);
+      return r.stdout;
+    };
+
+    spawnSync('git', ['init', '-q', tempRepo], { encoding: 'utf8' });
+    initGit(['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'init']);
+
+    const otherWt = join(baseTemp, 'unrelated-missing-wt');
+    const cacheHome = join(baseTemp, 'wt-cache');
+    const managedWt = join(cacheHome, 'keepasswm-extension-preview', 'worktree');
+    mkdirSync(join(cacheHome, 'keepasswm-extension-preview'), { recursive: true });
+
+    initGit(['worktree', 'add', '-q', '--detach', otherWt, 'HEAD']);
+    initGit(['worktree', 'add', '-q', '--detach', managedWt, 'HEAD']);
+
+    // Simulate both worktree directories being missing on disk.
+    rmSync(otherWt, { recursive: true, force: true });
+    rmSync(managedWt, { recursive: true, force: true });
+
+    const res = runPreview(
+      ['--clean'],
+      { XDG_CACHE_HOME: cacheHome, XDG_DATA_HOME: join(baseTemp, 'wt-data') },
+      tempScript,
+      tempRepo,
+    );
+    expect(res.status, res.stderr).toBe(0);
+
+    const wtList = initGit(['worktree', 'list', '--porcelain']);
+    expect(wtList).toContain(otherWt);
+    expect(wtList).not.toContain(managedWt);
+  });
+
+  it('fetches PR head from the KeePassWM repository URL rather than origin', () => {
+    const tempRepo = join(baseTemp, 'fetch-repo');
+    const tempScripts = join(tempRepo, 'scripts');
+    mkdirSync(tempScripts, { recursive: true });
+    const tempScript = join(tempScripts, 'preview-pr.sh');
+    copyFileSync(PREVIEW_SCRIPT, tempScript);
+    chmodSync(tempScript, 0o755);
+
+    const initRes = spawnSync('git', ['init', '-q', tempRepo], { encoding: 'utf8' });
+    expect(initRes.status, initRes.stderr).toBe(0);
+    spawnSync('git', ['-C', tempRepo, 'remote', 'add', 'origin', 'https://github.com/fork-user/fork-repo.git']);
+
+    const realGitRes = spawnSync('which', ['git'], { encoding: 'utf8' });
+    expect(realGitRes.status).toBe(0);
+    const realGit = realGitRes.stdout.trim();
+
+    const stubBin = join(baseTemp, 'stub-fetch-bin');
+    mkdirSync(stubBin, { recursive: true });
+    const fetchLog = join(baseTemp, 'git-fetch-args.log');
+    const stubGit = join(stubBin, 'git');
+    writeFileSync(
+      stubGit,
+      `#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == "fetch" ]]; then
+    printf '%s\\n' "$@" > "$TEST_FETCH_LOG"
+    exit 42
+  fi
+done
+exec "${realGit}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    chmodSync(stubGit, 0o755);
+
+    const res = runPreview(
+      ['42', '--local', '--no-launch'],
+      {
+        PATH: `${stubBin}:${process.env.PATH ?? ''}`,
+        XDG_CACHE_HOME: join(baseTemp, 'fetch-cache'),
+        XDG_DATA_HOME: join(baseTemp, 'fetch-data'),
+        TEST_FETCH_LOG: fetchLog,
+      },
+      tempScript,
+      tempRepo,
+    );
+    expect(res.status).not.toBe(0);
+    const loggedArgs = readFileSync(fetchLog, 'utf8').trim().split('\n');
+    expect(loggedArgs).toContain('https://github.com/wmdanor/keepasswm-extension.git');
+    expect(loggedArgs).toContain('refs/pull/42/head');
+    expect(loggedArgs).not.toContain('origin');
+  });
+
+  it('redirects Darwin profile cleanup to the isolated HOME instead of touching XDG_DATA_HOME', () => {
+    const stubBin = join(baseTemp, 'stub-darwin-bin');
+    mkdirSync(stubBin, { recursive: true });
+    const stubUname = join(stubBin, 'uname');
+    writeFileSync(stubUname, '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
+    chmodSync(stubUname, 0o755);
+
+    const fakeHome = join(baseTemp, 'darwin-home');
+    const fakeXdgData = join(baseTemp, 'darwin-xdg-data');
+    const darwinProfile = join(
+      fakeHome,
+      'Library',
+      'Application Support',
+      'KeePassWM-Extension-Preview',
+      'profile',
+    );
+    const xdgProfile = join(fakeXdgData, 'keepasswm-extension-preview', 'profile');
+    mkdirSync(darwinProfile, { recursive: true });
+    mkdirSync(xdgProfile, { recursive: true });
+
+    const res = runPreview(['--clean-all'], {
+      PATH: `${stubBin}:${process.env.PATH ?? ''}`,
+      HOME: fakeHome,
+      XDG_CACHE_HOME: join(baseTemp, 'darwin-cache'),
+      XDG_DATA_HOME: fakeXdgData,
+    });
+    expect(res.status, res.stderr).toBe(0);
+    expect(existsSync(darwinProfile)).toBe(false);
+    expect(existsSync(xdgProfile)).toBe(true);
+  });
+
+  it('skips dependabot[bot] PRs in pr-preview.yml jq filter', () => {
+    const workflow = readFileSync(resolve(REPO_ROOT, '.github/workflows/pr-preview.yml'), 'utf8');
+    const match = workflow.match(/jq -c --arg sha "\$HEAD_SHA" --arg repo "\$GITHUB_REPOSITORY"\s+\\\n\s+'([^']+)'/);
+    const filter = match?.[1];
+    if (!filter) {
+      throw new Error('Could not extract PR resolution jq filter from pr-preview.yml');
+    }
+
+    const sha = 'a'.repeat(40);
+    const repo = 'wmdanor/keepasswm-extension';
+    const depPr = {
+      number: 99,
+      head: { sha, repo: { full_name: repo } },
+      user: { login: 'dependabot[bot]' },
+    };
+    const humanPr = {
+      number: 100,
+      head: { sha, repo: { full_name: repo } },
+      user: { login: 'wmdanor' },
+    };
+
+    const depRes = spawnSync('jq', ['-c', '--arg', 'sha', sha, '--arg', 'repo', repo, filter], {
+      input: JSON.stringify([depPr]),
+      encoding: 'utf8',
+    });
+    expect(depRes.status, depRes.stderr).toBe(0);
+    expect(depRes.stdout.trim()).toBe('');
+
+    const humanRes = spawnSync('jq', ['-c', '--arg', 'sha', sha, '--arg', 'repo', repo, filter], {
+      input: JSON.stringify([depPr, humanPr]),
+      encoding: 'utf8',
+    });
+    expect(humanRes.status, humanRes.stderr).toBe(0);
+    expect(JSON.parse(humanRes.stdout).number).toBe(100);
   });
 });

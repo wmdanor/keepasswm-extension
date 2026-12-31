@@ -137,16 +137,18 @@ npm run build:watch
 Firefox and Chromium share all source code. `npm run build` writes `dist/firefox` and `dist/chromium`, which differ only in the manifest and one small page that clears the clipboard in Chromium. To try your own build there, remove the installed extension, open `chrome://extensions`, turn on **Developer mode** and load `dist/chromium` with **Load unpacked**.
 
 ### Testing Pull Requests
-Every passing pull request publishes unsigned preview packages (`keepasswm-chromium-pr<N>.zip`, `keepasswm-firefox-pr<N>.xpi`, and `SHA256SUMS.txt`) as a temporary `pr-<N>` prerelease that is deleted automatically when the PR closes or merges. Pull request builds are never signed with the release key, and the Chromium zip keeps the pinned public key so unpacked loads use the regular extension ID.
+Every passing same-repo pull request (excluding fork PRs and `dependabot[bot]` PRs) publishes unsigned preview packages (`keepasswm-chromium-pr<N>.zip`, `keepasswm-firefox-pr<N>.xpi`, and `SHA256SUMS.txt`) as a temporary `pr-<N>` prerelease that is deleted automatically when the PR closes or merges. Pull request builds are never signed with the release key, and the Chromium zip keeps the pinned public key so unpacked loads use the regular extension ID.
 
 To test a PR side-by-side in an isolated **KeePassWM Dev** Brave/Chromium profile without touching your main profile or installed release:
 
 ```bash
-./scripts/preview-pr.sh <PR#>          # Downloads and verifies pr-<N> (falls back to --local)
+./scripts/preview-pr.sh <PR#>          # Downloads and verifies pr-<N> (fails if no preview exists)
 ./scripts/preview-pr.sh <PR#> --local  # Builds refs/pull/<N>/head in a temporary git worktree
 ./scripts/preview-pr.sh --head         # Builds your current local working tree
 ./scripts/preview-pr.sh --clean        # Removes cached preview files (--clean-all removes the dev profile too)
 ```
+
+> **Note:** Fork PRs and `dependabot[bot]` PRs do not publish CI prereleases. Running `--local` runs the PR's build scripts on this computer with your user account's permissions, so review the PR changes before building locally.
 
 For Firefox, download `keepasswm-firefox-pr<N>.xpi` from the PR comment and load it via `about:debugging` → **Load Temporary Add-on**, Developer Edition / Nightly, or `install-unsigned.sh --xpi`.
 

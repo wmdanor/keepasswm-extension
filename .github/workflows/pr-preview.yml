@@ -57,10 +57,10 @@ jobs:
           PR_JSON="$(gh api -X GET "repos/${GITHUB_REPOSITORY}/pulls" \
             -f state=open -f base=main -f "head=${GITHUB_REPOSITORY_OWNER}:${HEAD_BRANCH}" \
             | jq -c --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" \
-              '[.[] | select(.head.sha == $sha and .head.repo.full_name == $repo)] | .[0] // empty')"
+              '[.[] | select(.head.sha == $sha and .head.repo.full_name == $repo and .user.login != "dependabot[bot]")] | .[0] // empty')"
 
           if [ -z "$PR_JSON" ]; then
-            echo "::notice::No open same-repo PR targeting main has HEAD ${HEAD_SHA}; skipping preview publish."
+            echo "::notice::No open non-dependabot same-repo PR targeting main has HEAD ${HEAD_SHA}; skipping preview publish."
             exit 0
           fi
 
@@ -334,8 +334,9 @@ jobs:
           PR_STATE="$(jq -r '.state' <<<"$PR_JSON")"
           LIVE_SHA="$(jq -r '.head.sha' <<<"$PR_JSON")"
           LIVE_REPO="$(jq -r '.head.repo.full_name // empty' <<<"$PR_JSON")"
-          if [ "$PR_STATE" != "open" ] || [ "$LIVE_SHA" != "$HEAD_SHA" ] || [ "$LIVE_REPO" != "$GITHUB_REPOSITORY" ]; then
-            echo "::notice::PR #${PR_NUMBER} changed (state=${PR_STATE}, sha=${LIVE_SHA}); skipping preview publish."
+          PR_AUTHOR="$(jq -r '.user.login // empty' <<<"$PR_JSON")"
+          if [ "$PR_STATE" != "open" ] || [ "$LIVE_SHA" != "$HEAD_SHA" ] || [ "$LIVE_REPO" != "$GITHUB_REPOSITORY" ] || [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
+            echo "::notice::PR #${PR_NUMBER} changed (state=${PR_STATE}, sha=${LIVE_SHA}, author=${PR_AUTHOR}); skipping preview publish."
             exit 0
           fi
 
@@ -430,14 +431,20 @@ jobs:
           set -euo pipefail
           PR_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .state)"
           if [ "$PR_STATE" != "open" ]; then
+            SKIP_TAG_DELETE=0
             if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>/dev/null)"; then
               IS_PRERELEASE="$(jq -r '.prerelease' <<<"$REL_JSON")"
               if [ "$IS_PRERELEASE" = "true" ]; then
                 gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+              else
+                SKIP_TAG_DELETE=1
+                echo "::warning::Refusing to delete non-prerelease ${PR_TAG} or its tag."
               fi
             fi
-            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
+            if [ "$SKIP_TAG_DELETE" -eq 0 ] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
               gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null || true
             fi
-            echo "::notice::PR #${PR_NUMBER} is no longer open (${PR_STATE}); ensured temporary preview ${PR_TAG} is deleted."
+            if [ "$SKIP_TAG_DELETE" -eq 0 ]; then
+              echo "::notice::PR #${PR_NUMBER} is no longer open (${PR_STATE}); ensured temporary preview ${PR_TAG} is deleted."
+            fi
           fi

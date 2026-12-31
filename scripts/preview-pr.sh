@@ -46,12 +46,13 @@ preview and launch it in a dedicated persistent dev profile that never touches
 your main browser profile or installed release extension.
 
 Modes:
-  <PR_NUMBER>            Download pr-<N> preview zip + SHA256SUMS.txt (default;
-                         falls back to --local if no pr-<N> release exists yet)
+  <PR_NUMBER>            Download and verify the pr-<N> prerelease (default;
+                         exits with an error if no pr-<N> release exists)
   <PR_NUMBER> --local    Fetch refs/pull/<N>/head into a temporary git worktree
-                         and build locally (leaves your clone untouched)
+                         and build locally (WARNING: runs the PR's build scripts
+                         on this computer with your user account's permissions)
   <PR_NUMBER> --from-release
-                         Require the pr-<N> prerelease (do not fall back)
+                         Require the pr-<N> prerelease (same as default)
   --head                 Build the current local working tree and stage it
   --archive PATH         Verify and stage a local Chromium preview zip file
 
@@ -163,10 +164,11 @@ ensure_safe_managed_path() {
 
 cleanup_git_worktree() {
   if [[ -d "$REPO_ROOT/.git" || -f "$REPO_ROOT/.git" ]]; then
-    if [[ -e "$WORKTREE_DIR" ]]; then
-      git -C "$REPO_ROOT" worktree remove --force "$WORKTREE_DIR" >/dev/null 2>&1 || true
+    ensure_safe_managed_path "$WORKTREE_DIR" "/keepasswm-extension-preview/worktree"
+    git -C "$REPO_ROOT" worktree remove --force "$WORKTREE_DIR" >/dev/null 2>&1 || true
+    if [[ -e "$WORKTREE_DIR" || -L "$WORKTREE_DIR" ]]; then
+      rm -rf -- "$WORKTREE_DIR"
     fi
-    git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
   fi
 }
 
@@ -720,15 +722,13 @@ build_local_worktree() {
     exit 1
   fi
   cleanup_git_worktree
-  if [[ -e "$WORKTREE_DIR" || -L "$WORKTREE_DIR" ]]; then
-    rm -rf -- "$WORKTREE_DIR"
-  fi
-  echo "==> Fetching refs/pull/${pr}/head into isolated worktree..."
-  git -C "$REPO_ROOT" fetch --no-tags origin "refs/pull/${pr}/head"
+  echo "==> Fetching refs/pull/${pr}/head from https://github.com/${REPO}.git into isolated worktree..."
+  git -C "$REPO_ROOT" fetch --no-tags "https://github.com/${REPO}.git" "refs/pull/${pr}/head"
   local wt_sha
   wt_sha="$(git -C "$REPO_ROOT" rev-parse --verify FETCH_HEAD)"
   git -C "$REPO_ROOT" worktree add --detach "$WORKTREE_DIR" "$wt_sha"
   WORKTREE_CREATED=1
+  echo "==> WARNING: --local runs PR #${pr}'s build scripts on this computer with your user account's permissions."
   echo "==> Building PR #${pr} (${wt_sha:0:7}) in isolated worktree..."
   (
     cd "$WORKTREE_DIR"
@@ -772,12 +772,10 @@ case "$MODE" in
       safe_extract_zip "${WORK_TEMP}/${ZIP_NAME}" "$STAGING_DIR"
       atomic_swap_unpacked "$STAGING_DIR"
     elif [[ "$dl_status" -eq 44 ]]; then
-      if [[ "$MODE" == "release" ]]; then
-        echo "Error: preview prerelease pr-${PR_NUMBER} does not exist yet." >&2
-        exit 1
-      fi
-      echo "==> No preview prerelease pr-${PR_NUMBER} found yet; falling back to --local worktree build."
-      build_local_worktree "$PR_NUMBER"
+      echo "Error: preview prerelease pr-${PR_NUMBER} does not exist (fork PRs and dependabot[bot] PRs do not publish CI previews)." >&2
+      echo "To build from source instead, run: ./scripts/preview-pr.sh ${PR_NUMBER} --local" >&2
+      echo "WARNING: --local runs the PR's build scripts on this computer with your user account's permissions." >&2
+      exit 1
     else
       exit 1
     fi
