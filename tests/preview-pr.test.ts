@@ -2,10 +2,12 @@ import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -275,5 +277,126 @@ with zipfile.ZipFile(dst_mv, "w") as zout:
     });
     expect(mvRes.status).not.toBe(0);
     expect(mvRes.stderr).toMatch(/manifest_version/i);
+  });
+
+  it('rejects archives with case-colliding entries, duplicate JSON keys, or encrypted flag', () => {
+    const caseZip = join(baseTemp, 'case-collision.zip');
+    const dupKeyZip = join(baseTemp, 'dup-json-key.zip');
+    const encZip = join(baseTemp, 'encrypted-flag.zip');
+    buildZipViaPython(
+      `
+import sys, zipfile
+src, dst_case, dst_dup, dst_enc = sys.argv[1:5]
+with zipfile.ZipFile(src, "r") as zin:
+    entries = [(item, zin.read(item.filename)) for item in zin.infolist()]
+with zipfile.ZipFile(dst_case, "w") as zout:
+    for item, data in entries:
+        zout.writestr(item.filename, data)
+    zout.writestr("MANIFEST.JSON", b"{}")
+with zipfile.ZipFile(dst_dup, "w") as zout:
+    for item, data in entries:
+        if item.filename == "manifest.json":
+            text = data.decode("utf-8").strip()
+            data = ('{"manifest_version": 2, ' + text[1:]).encode("utf-8")
+        zout.writestr(item.filename, data)
+with zipfile.ZipFile(dst_enc, "w") as zout:
+    for item, data in entries:
+        zout.writestr(item.filename, data)
+raw = bytearray(open(dst_enc, "rb").read())
+idx = 0
+while True:
+    pos = raw.find(b"PK\\x03\\x04", idx)
+    if pos == -1:
+        break
+    name_len = int.from_bytes(raw[pos + 26 : pos + 28], "little")
+    name = raw[pos + 30 : pos + 30 + name_len]
+    if name == b"manifest.json":
+        flags = int.from_bytes(raw[pos + 6 : pos + 8], "little") | 0x1
+        raw[pos + 6 : pos + 8] = flags.to_bytes(2, "little")
+    idx = pos + 4
+idx = 0
+while True:
+    pos = raw.find(b"PK\\x01\\x02", idx)
+    if pos == -1:
+        break
+    name_len = int.from_bytes(raw[pos + 28 : pos + 30], "little")
+    name = raw[pos + 46 : pos + 46 + name_len]
+    if name == b"manifest.json":
+        flags = int.from_bytes(raw[pos + 8 : pos + 10], "little") | 0x1
+        raw[pos + 8 : pos + 10] = flags.to_bytes(2, "little")
+    idx = pos + 4
+open(dst_enc, "wb").write(raw)
+`,
+      [validZipPath, caseZip, dupKeyZip, encZip],
+    );
+
+    const caseRes = runPreview(['--archive', caseZip, '--no-launch', '--proxy', proxyPath], {
+      XDG_CACHE_HOME: join(baseTemp, 'case-cache'),
+      XDG_DATA_HOME: join(baseTemp, 'case-data'),
+    });
+    expect(caseRes.status).not.toBe(0);
+    expect(caseRes.stderr).toMatch(/case-colliding|duplicate/i);
+
+    const dupRes = runPreview(['--archive', dupKeyZip, '--no-launch', '--proxy', proxyPath], {
+      XDG_CACHE_HOME: join(baseTemp, 'dup-cache'),
+      XDG_DATA_HOME: join(baseTemp, 'dup-data'),
+    });
+    expect(dupRes.status).not.toBe(0);
+    expect(dupRes.stderr).toMatch(/duplicate json key/i);
+
+    const encRes = runPreview(['--archive', encZip, '--no-launch', '--proxy', proxyPath], {
+      XDG_CACHE_HOME: join(baseTemp, 'enc-cache'),
+      XDG_DATA_HOME: join(baseTemp, 'enc-data'),
+    });
+    expect(encRes.status).not.toBe(0);
+    expect(encRes.stderr).toMatch(/encrypted/i);
+  });
+
+  it('refuses symlinked managed directories during --clean and --clean-all', () => {
+    const targetDir = join(baseTemp, 'real-target');
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(join(targetDir, 'keep.txt'), 'safe');
+
+    const symCache = join(baseTemp, 'sym-cache');
+    mkdirSync(symCache, { recursive: true });
+    symlinkSync(targetDir, join(symCache, 'keepasswm-extension-preview'));
+
+    const cleanRes = runPreview(['--clean'], {
+      XDG_CACHE_HOME: symCache,
+      XDG_DATA_HOME: join(baseTemp, 'sym-data-unused'),
+    });
+    expect(cleanRes.status).not.toBe(0);
+    expect(cleanRes.stderr).toMatch(/symlink/i);
+    expect(existsSync(join(targetDir, 'keep.txt'))).toBe(true);
+
+    const okCache = join(baseTemp, 'sym-all-cache');
+    const symData = join(baseTemp, 'sym-all-data');
+    mkdirSync(symData, { recursive: true });
+    symlinkSync(targetDir, join(symData, 'keepasswm-extension-preview'));
+
+    const cleanAllRes = runPreview(['--clean-all'], {
+      XDG_CACHE_HOME: okCache,
+      XDG_DATA_HOME: symData,
+    });
+    expect(cleanAllRes.status).not.toBe(0);
+    expect(cleanAllRes.stderr).toMatch(/symlink/i);
+    expect(existsSync(join(targetDir, 'keep.txt'))).toBe(true);
+  });
+
+  it('sanitizes PR titles in pr-preview.yml jq expression without corrupting ASCII text', () => {
+    const workflow = readFileSync(resolve(REPO_ROOT, '.github/workflows/pr-preview.yml'), 'utf8');
+    const match = workflow.match(/PR_TITLE="\$\((jq -r '[^']+' <<<"\$PR_JSON")\)"/);
+    expect(match?.[1]).toBeTruthy();
+    const filter = workflow.match(/PR_TITLE="\$\(jq -r '([^']+)' <<<"\$PR_JSON"\)"/)?.[1];
+    expect(filter).toBeTruthy();
+
+    const jqRes = spawnSync('jq', ['-r', filter!], {
+      input: JSON.stringify({
+        title: 'feat: add PR preview workflow (fix #12)\nInjected\r\x1b[31m\x01\x7fend',
+      }),
+      encoding: 'utf8',
+    });
+    expect(jqRes.status, jqRes.stderr).toBe(0);
+    expect(jqRes.stdout.trim()).toBe('feat: add PR preview workflow (fix #12) Injected [31m end');
   });
 });

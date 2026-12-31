@@ -18,7 +18,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: pr-preview-${{ github.event.workflow_run.head_branch }}
+  group: pr-preview-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
 
 defaults:
@@ -103,27 +103,33 @@ jobs:
 
           # Validate SHA256SUMS.txt structure strictly before checking digests.
           python3 -I - "${IN_DIR}/SHA256SUMS.txt" <<'PY'
-          import re, sys
+          import os, re, sys
 
+          MAX_SUMS_BYTES = 65536
           path = sys.argv[1]
+          if os.path.getsize(path) > MAX_SUMS_BYTES:
+              sys.exit(f"SHA256SUMS.txt exceeds {MAX_SUMS_BYTES} bytes")
           expected = {"keepasswm-firefox.xpi", "keepasswm-chromium.zip"}
           seen = set()
           line_re = re.compile(r"^([0-9a-fA-F]{64}) [ \*]([^\r\n/\\]+)$")
 
-          with open(path, encoding="utf-8") as fh:
-              for raw in fh:
-                  line = raw.rstrip("\r\n")
-                  if not line:
-                      continue
-                  m = line_re.fullmatch(line)
-                  if not m:
-                      sys.exit(f"Invalid SHA256SUMS.txt entry: {line!r}")
-                  name = m.group(2)
-                  if name in seen:
-                      sys.exit(f"Duplicate SHA256SUMS.txt entry: {name!r}")
-                  if name not in expected:
-                      sys.exit(f"Unexpected SHA256SUMS.txt entry: {name!r}")
-                  seen.add(name)
+          with open(path, "rb") as fh:
+              data = fh.read(MAX_SUMS_BYTES + 1)
+          if len(data) > MAX_SUMS_BYTES:
+              sys.exit(f"SHA256SUMS.txt exceeds {MAX_SUMS_BYTES} bytes")
+
+          for raw in data.decode("utf-8").splitlines():
+              if not raw:
+                  continue
+              m = line_re.fullmatch(raw)
+              if not m:
+                  sys.exit(f"Invalid SHA256SUMS.txt entry: {raw!r}")
+              name = m.group(2)
+              if name in seen:
+                  sys.exit(f"Duplicate SHA256SUMS.txt entry: {name!r}")
+              if name not in expected:
+                  sys.exit(f"Unexpected SHA256SUMS.txt entry: {name!r}")
+              seen.add(name)
 
           if seen != expected:
               sys.exit(f"SHA256SUMS.txt missing entries: {sorted(expected - seen)}")
@@ -133,7 +139,7 @@ jobs:
 
           # Validate both archives without checking out or executing any PR code.
           python3 -I - "${IN_DIR}/keepasswm-chromium.zip" "${IN_DIR}/keepasswm-firefox.xpi" <<'PY'
-          import base64, hashlib, json, os, posixpath, re, stat, sys, zipfile
+          import base64, hashlib, json, os, posixpath, re, stat, sys, unicodedata, zipfile
 
           MAX_FILES = 500
           MAX_BYTES = 25 * 1024 * 1024
@@ -179,6 +185,9 @@ jobs:
                   raise ValueError(f"Normalized archive entry escapes root: {raw_name!r}")
               return norm
 
+          def fold_key(norm):
+              return unicodedata.normalize("NFC", norm).casefold()
+
           def derive_chromium_id(key_b64):
               der = base64.b64decode(key_b64, validate=True)
               digest = hashlib.sha256(der).digest()[:16]
@@ -192,7 +201,7 @@ jobs:
 
               files = {}
               dirs = set()
-              seen_entries = set()
+              seen_folded = set()
               total_bytes = 0
               manifest_bytes = None
 
@@ -209,9 +218,10 @@ jobs:
                           raise ValueError(f"{browser}: symlink or special entry rejected: {info.filename!r}")
                       is_dir = info.is_dir() or (ftype == stat.S_IFDIR)
                       norm = normalize_entry_path(info.filename, is_dir)
-                      if norm in seen_entries:
-                          raise ValueError(f"{browser}: duplicate archive entry: {norm!r}")
-                      seen_entries.add(norm)
+                      folded = fold_key(norm)
+                      if folded in seen_folded:
+                          raise ValueError(f"{browser}: duplicate or case-colliding archive entry: {norm!r}")
+                      seen_folded.add(folded)
 
                       if is_dir:
                           dirs.add(norm)
@@ -291,7 +301,7 @@ jobs:
                   if gecko_id != EXPECTED_FIREFOX_ID:
                       raise ValueError(f"firefox: unexpected gecko ID: {gecko_id!r}")
 
-              print(f"Validated {browser}: {len(files)} files, {total_bytes} bytes, v{manifest.get('version')}")
+              print(f"Validated {browser}: {len(files)} files, {total_bytes} bytes, v{manifest.get('version')!r}")
 
           validate_archive(sys.argv[1], "chromium")
           validate_archive(sys.argv[2], "firefox")
@@ -309,6 +319,7 @@ jobs:
           cat "${OUT_DIR}/SHA256SUMS.txt"
 
       - name: Publish PR preview prerelease and update sticky PR comment
+        id: publish
         if: steps.pr.outputs.number != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -328,7 +339,7 @@ jobs:
             exit 0
           fi
 
-          PR_TITLE="$(jq -r '.title | gsub("[\\u0000-\\u001f\\u007f]+"; " ")' <<<"$PR_JSON")"
+          PR_TITLE="$(jq -r '.title | gsub("[\u0000-\u001f\u007f]+"; " ")' <<<"$PR_JSON")"
           SHORT_SHA="${HEAD_SHA:0:7}"
           CHROMIUM_NAME="keepasswm-chromium-pr${PR_NUMBER}.zip"
           FIREFOX_NAME="keepasswm-firefox-pr${PR_NUMBER}.xpi"
@@ -355,15 +366,20 @@ jobs:
             printf '\n### SHA-256 Checksums\n```text\n%s\n```\n' "$CHECKSUMS"
           } > "$NOTES_FILE"
 
-          if gh release view "$PR_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>/dev/null)"; then
+            IS_PRERELEASE="$(jq -r '.prerelease' <<<"$REL_JSON")"
+            if [ "$IS_PRERELEASE" != "true" ]; then
+              echo "::error::Refusing to overwrite non-prerelease ${PR_TAG}."
+              exit 1
+            fi
             # Move existing tag ref to the newest PR HEAD commit and replace all assets.
             if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
               gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" \
                 -f "sha=${HEAD_SHA}" -F force=true >/dev/null
             fi
-            gh release view "$PR_TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | while IFS= read -r old_name; do
-              if [ -n "$old_name" ]; then
-                gh release delete-asset "$PR_TAG" "$old_name" --yes -R "$GITHUB_REPOSITORY"
+            jq -r '.assets[].id' <<<"$REL_JSON" | while IFS= read -r asset_id; do
+              if [ -n "$asset_id" ]; then
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null
               fi
             done
             gh release upload "$PR_TAG" "$CHROMIUM_ZIP" "$FIREFOX_XPI" "$SUMS_FILE" --clobber -R "$GITHUB_REPOSITORY"
@@ -394,8 +410,8 @@ jobs:
             printf '_This temporary preview prerelease (`%s`) updates on each green CI run and is automatically deleted when the PR is merged or closed._\n' "$PR_TAG"
           } > "$COMMENT_FILE"
 
-          EXISTING_COMMENT_ID="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
-            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- pr-preview-extension -->"))) | .id' | head -n 1 || true)"
+          COMMENTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate)"
+          EXISTING_COMMENT_ID="$(jq -r '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- pr-preview-extension -->"))) | .id' <<<"$COMMENTS_JSON" | head -n 1)"
 
           if [ -n "$EXISTING_COMMENT_ID" ]; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_COMMENT_ID}" \
@@ -404,11 +420,21 @@ jobs:
             gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file "$COMMENT_FILE"
           fi
 
-          # Guard against the race where the PR closed while this workflow was running.
+      - name: Guard against PR close during publish
+        if: always() && steps.pr.outputs.number != '' && (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_TAG: ${{ steps.pr.outputs.tag }}
+        run: |
+          set -euo pipefail
           PR_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .state)"
           if [ "$PR_STATE" != "open" ]; then
-            if gh release view "$PR_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+            if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>/dev/null)"; then
+              IS_PRERELEASE="$(jq -r '.prerelease' <<<"$REL_JSON")"
+              if [ "$IS_PRERELEASE" = "true" ]; then
+                gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+              fi
             fi
             if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
               gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null || true

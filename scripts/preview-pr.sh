@@ -6,8 +6,12 @@ HOST_NAME="io.github.wmdanor.keepasswm"
 CHROMIUM_EXT_ID="mmcienfgemainnfncakgjkfbjjnihbnh"
 EXPECTED_CHROMIUM_KEY="MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlaEsYGXI0gycCKDWkW+AUuyLl9C9Uwd08Tj1Yxwwks0EEYSw+yFI/UHLA8maazrmd1a3gDPCItsoFjjQAYP4oX0nZgzopcWJ/gXPn75KUEx/RoEq2CwHjpk53GDaHtb+l4hHd4yUquduic3FM0vIhe6GFJ6m1wN1zrpL0RwZOtpOUrXEVsu/+rbIJ+iPd1y7u4AHbd2vDEkvJhmWW4c93moL1dDOONrmYCiGGPsjHVe0stGAvbD8RDXUN3xWIChqlgR80zFDyKJ3eB/C9J0TGaD1ULAucLD6uRukG8n3S8QGb3DbjvvtdSVwAyHXNxdTIZXtplM2hZ4D28cJg5cOGQIDAQAB"
 
-SCRIPT_PATH="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
-SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
+if command -v python3 >/dev/null 2>&1; then
+  SCRIPT_PATH="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
+else
+  SCRIPT_PATH="${BASH_SOURCE[0]}"
+fi
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}"
@@ -172,8 +176,12 @@ if [[ "$CLEAN" -eq 1 ]]; then
     exit 1
   fi
   ensure_safe_managed_path "$CACHE_ROOT" "/keepasswm-extension-preview"
+  if [[ -L "$CACHE_ROOT" ]]; then
+    echo "Error: refusing to clean symlinked cache directory: $CACHE_ROOT" >&2
+    exit 1
+  fi
   cleanup_git_worktree
-  if [[ -e "$CACHE_ROOT" || -L "$CACHE_ROOT" ]]; then
+  if [[ -e "$CACHE_ROOT" ]]; then
     rm -rf -- "$CACHE_ROOT"
     echo "Removed preview cache: $CACHE_ROOT"
   else
@@ -181,6 +189,10 @@ if [[ "$CLEAN" -eq 1 ]]; then
   fi
   if [[ "$CLEAN_ALL" -eq 1 ]]; then
     ensure_safe_managed_path "$PROFILE_DIR" "/profile"
+    if [[ -L "$DATA_ROOT" ]]; then
+      echo "Error: refusing to clean inside symlinked data directory: $DATA_ROOT" >&2
+      exit 1
+    fi
     if [[ -e "$PROFILE_DIR" || -L "$PROFILE_DIR" ]]; then
       rm -rf -- "$PROFILE_DIR"
       echo "Removed dev profile: $PROFILE_DIR"
@@ -304,21 +316,28 @@ if os.path.islink(sums_file) or not os.path.isfile(sums_file):
 if os.path.islink(target_path) or not os.path.isfile(target_path):
     sys.exit("Downloaded archive is not a regular file.")
 
+MAX_SUMS_BYTES = 65536
+if os.path.getsize(sums_file) > MAX_SUMS_BYTES:
+    sys.exit(f"Checksum file exceeds {MAX_SUMS_BYTES} bytes.")
+
 line_re = re.compile(r"^([0-9a-fA-F]{64}) [ \*]([^\r\n/\\]+)$")
 expected = None
-with open(sums_file, encoding="utf-8") as fh:
-    for raw in fh:
-        line = raw.rstrip("\r\n")
-        if not line:
-            continue
-        m = line_re.fullmatch(line)
-        if not m:
-            sys.exit(f"Invalid SHA256SUMS.txt line: {line!r}")
-        digest, name = m.group(1), m.group(2)
-        if name == target_name:
-            if expected is not None:
-                sys.exit(f"Duplicate SHA256SUMS.txt entry for {target_name}")
-            expected = digest.lower()
+with open(sums_file, "rb") as fh:
+    raw_sums = fh.read(MAX_SUMS_BYTES + 1)
+if len(raw_sums) > MAX_SUMS_BYTES:
+    sys.exit(f"Checksum file exceeds {MAX_SUMS_BYTES} bytes.")
+
+for line in raw_sums.decode("utf-8").splitlines():
+    if not line:
+        continue
+    m = line_re.fullmatch(line)
+    if not m:
+        sys.exit(f"Invalid SHA256SUMS.txt line: {line!r}")
+    digest, name = m.group(1), m.group(2)
+    if name == target_name:
+        if expected is not None:
+            sys.exit(f"Duplicate SHA256SUMS.txt entry for {target_name}")
+        expected = digest.lower()
 
 if expected is None:
     sys.exit(f"Missing SHA256SUMS.txt entry for {target_name}")
@@ -341,7 +360,7 @@ safe_extract_zip() {
   local zip_path="$1"
   local dest_dir="$2"
   python3 -I - "$zip_path" "$dest_dir" "$EXPECTED_CHROMIUM_KEY" "$CHROMIUM_EXT_ID" <<'PY'
-import base64, hashlib, json, os, pathlib, posixpath, re, stat, sys, zipfile
+import base64, hashlib, json, os, pathlib, posixpath, re, stat, sys, unicodedata, zipfile
 
 zip_path, dest_dir, expected_key, expected_id = sys.argv[1:5]
 MAX_FILES = 500
@@ -377,6 +396,9 @@ def normalize_entry_path(raw_name, is_dir):
     if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
         raise ValueError(f"Normalized archive entry escapes root: {raw_name!r}")
     return norm
+
+def fold_key(norm):
+    return unicodedata.normalize("NFC", norm).casefold()
 
 def derive_chromium_id(key_b64):
     der = base64.b64decode(key_b64, validate=True)
@@ -429,7 +451,7 @@ if os.path.getsize(zip_path) > MAX_BYTES:
 dest_root = pathlib.Path(dest_dir).resolve()
 files_set = set()
 dirs_set = set()
-seen = set()
+seen_folded = set()
 total_bytes = 0
 manifest_bytes = None
 
@@ -447,9 +469,10 @@ try:
                 raise ValueError(f"Symlink or special archive entry rejected: {info.filename!r}")
             is_dir = info.is_dir() or (ftype == stat.S_IFDIR)
             norm = normalize_entry_path(info.filename, is_dir)
-            if norm in seen:
-                raise ValueError(f"Duplicate archive entry: {norm!r}")
-            seen.add(norm)
+            folded = fold_key(norm)
+            if folded in seen_folded:
+                raise ValueError(f"Duplicate or case-colliding archive entry: {norm!r}")
+            seen_folded.add(folded)
             if info.file_size < 0 or info.file_size > MAX_BYTES:
                 raise ValueError(f"Entry exceeds size limit: {norm!r}")
 
@@ -468,7 +491,7 @@ try:
             target.parent.mkdir(parents=True, exist_ok=True)
             chunks = [] if norm == "manifest.json" else None
             entry_bytes = 0
-            with zf.open(info, "r") as src, open(target, "wb") as dst:
+            with zf.open(info, "r") as src, open(target, "xb") as dst:
                 while True:
                     chunk = src.read(CHUNK_SIZE)
                     if not chunk:
@@ -492,7 +515,7 @@ try:
     if manifest_bytes is None:
         raise ValueError("Archive is missing manifest.json")
     manifest = validate_manifest(manifest_bytes, files_set)
-    print(f"Verified and extracted {len(files_set)} files (v{manifest.get('version')}, {total_bytes} bytes).")
+    print(f"Verified and extracted {len(files_set)} files (v{manifest.get('version')!r}, {total_bytes} bytes).")
 except Exception as exc:
     sys.exit(f"Error: invalid extension archive: {exc}")
 PY
@@ -545,12 +568,15 @@ dest_root = pathlib.Path(dest_dir).resolve()
 
 files_set = set()
 total_bytes = 0
-file_count = 0
+entry_count = 0
 
 try:
     for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
         dp = pathlib.Path(dirpath)
         for dname in dirnames:
+            entry_count += 1
+            if entry_count > MAX_FILES:
+                raise ValueError(f"Too many entries in built directory (max {MAX_FILES})")
             child = dp / dname
             if child.is_symlink():
                 raise ValueError(f"Symlink directory rejected: {child}")
@@ -561,9 +587,9 @@ try:
             target.mkdir(parents=True, exist_ok=True)
             os.chmod(target, 0o755)
         for fname in filenames:
-            file_count += 1
-            if file_count > MAX_FILES:
-                raise ValueError(f"Too many files in built directory (max {MAX_FILES})")
+            entry_count += 1
+            if entry_count > MAX_FILES:
+                raise ValueError(f"Too many entries in built directory (max {MAX_FILES})")
             child = dp / fname
             st = os.lstat(child)
             if not stat.S_ISREG(st.st_mode):
@@ -622,7 +648,7 @@ try:
         raise ValueError("manifest.json key does not match pinned KeePassWM public key")
     if derive_chromium_id(key) != expected_id:
         raise ValueError("Derived Chromium extension ID mismatch")
-    print(f"Staged {len(files_set)} files (v{manifest.get('version')}, {total_bytes} bytes).")
+    print(f"Staged {len(files_set)} files (v{manifest.get('version')!r}, {total_bytes} bytes).")
 except Exception as exc:
     sys.exit(f"Error: invalid built extension: {exc}")
 PY
@@ -658,16 +684,21 @@ download_release_preview() {
 
   echo "==> Downloading ${zip_name} and ${sums_name} from release ${tag}..."
   local base_url="https://github.com/${REPO}/releases/download/${tag}"
-  local fname code
+  local fname max_bytes code
   for fname in "$sums_name" "$zip_name"; do
+    if [[ "$fname" == "$sums_name" ]]; then
+      max_bytes=65536
+    else
+      max_bytes=26214400
+    fi
     code="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
-      --connect-timeout 15 --max-time 120 -sSL \
+      --connect-timeout 15 --max-time 120 --max-filesize "$max_bytes" -sSL \
       -o "${dl_dir}/${fname}" -w '%{http_code}' \
       "${base_url}/${fname}")" || {
       echo "Error: failed to download ${base_url}/${fname}." >&2
       return 1
     }
-    if [[ "$code" == "404" ]]; then
+    if [[ "$code" == "404" && "$fname" == "$sums_name" ]]; then
       return 44
     fi
     if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
@@ -769,6 +800,10 @@ case "$MODE" in
 esac
 
 # Create isolated persistent dev browser profile (0700).
+if [[ -L "$PROFILE_DIR/NativeMessagingHosts" ]]; then
+  echo "Error: refusing to use symlinked NativeMessagingHosts directory: $PROFILE_DIR/NativeMessagingHosts" >&2
+  exit 1
+fi
 mkdir -p "$PROFILE_DIR/NativeMessagingHosts"
 chmod 700 "$DATA_ROOT" "$PROFILE_DIR"
 
@@ -871,7 +906,7 @@ if [[ -n "$BROWSER_BIN" ]]; then
       RESOLVED_BROWSER="$BROWSER_BIN"
     fi
   else
-    RESOLVED_BROWSER="$(command -v "$BROWSER_BIN" 2>/dev/null || true)"
+    RESOLVED_BROWSER="$(command -v -- "$BROWSER_BIN" 2>/dev/null || true)"
   fi
   if [[ -z "$RESOLVED_BROWSER" ]]; then
     echo "Error: browser executable not found or not executable: $BROWSER_BIN" >&2

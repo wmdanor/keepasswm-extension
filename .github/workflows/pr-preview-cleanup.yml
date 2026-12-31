@@ -52,6 +52,9 @@ jobs:
           set -euo pipefail
           ERR_FILE="$(mktemp)"
           trap 'rm -f "$ERR_FILE"' EXIT
+          clean_err() {
+            jq -Rrs 'gsub("[\u0000-\u001f\u007f]+"; " ") | .[0:500]' < "$ERR_FILE"
+          }
 
           REL_TAGS="$(
             gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
@@ -81,7 +84,7 @@ jobs:
                 echo "::notice::No pull request found for ${PR_TAG}; skipping."
                 continue
               fi
-              echo "::error::Failed to query PR #${PR_NUMBER}: $(cat "$ERR_FILE")"
+              echo "::error::Failed to query PR #${PR_NUMBER}: $(clean_err)"
               exit 1
             fi
 
@@ -108,7 +111,7 @@ jobs:
             elif grep -q "(HTTP 404)" "$ERR_FILE"; then
               echo "No temporary PR preview release found for ${PR_TAG}."
             else
-              echo "::error::Failed to inspect release ${PR_TAG}: $(cat "$ERR_FILE")"
+              echo "::error::Failed to inspect release ${PR_TAG}: $(clean_err)"
               exit 1
             fi
 
@@ -116,7 +119,7 @@ jobs:
               gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null
               echo "Deleted lingering tag ${PR_TAG}."
             elif ! grep -q "(HTTP 404)" "$ERR_FILE"; then
-              echo "::error::Failed to inspect tag ${PR_TAG}: $(cat "$ERR_FILE")"
+              echo "::error::Failed to inspect tag ${PR_TAG}: $(clean_err)"
               exit 1
             fi
           done <<<"$CANDIDATE_TAGS"
