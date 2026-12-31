@@ -1,25 +1,29 @@
 name: "PR Preview Release"
 
-# Publishes checksummed unsigned preview extension packages built by "CI" as a
-# temporary GitHub prerelease tagged `pr-<N>` so contributors can test open PRs:
-#   ./scripts/preview-pr.sh <N>
+# Publishes checksummed preview extension packages built by "CI" as a temporary
+# GitHub prerelease tagged `pr-<N>`, and signs the side-by-side `KeePassWM Preview`
+# `.crx` + rolling `preview` prerelease (`updates.xml`) once `security-audit/transparent-review`
+# passes (or on explicit `workflow_dispatch` by the maintainer on `main`).
 #
 # Security boundary:
 #   - `ci.yml` runs untrusted PR builds with strictly `permissions: contents: read`.
 #   - `workflow_run` always executes this workflow definition from the default branch
-#     (`main`), never checks out PR code, never reads CHROMIUM_SIGNING_KEY or the
-#     `release` environment, and only publishes same-repo open PRs matching the exact
-#     latest PR head SHA.
+#     (`main`), never checks out PR code, never runs anything from the downloaded artifact,
+#     and only signs same-repo open non-draft PRs by `wmdanor`.
+#   - Only `sign-preview-crx` can read `CHROMIUM_PREVIEW_SIGNING_KEY`, through the
+#     `preview` environment restricted to `main` (separate from the `release` key).
 on:
   workflow_run:
-    workflows: ["CI"]
+    workflows: ["CI", "Transparent Security Audit Gate"]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Open PR number targeting main to sign KeePassWM Preview .crx for'
+        required: true
+        type: string
 
 permissions: {}
-
-concurrency:
-  group: pr-preview-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
-  cancel-in-progress: false
 
 defaults:
   run:
@@ -30,10 +34,14 @@ jobs:
     name: Publish PR Preview Extension Packages
     if: >-
       github.repository == 'wmdanor/keepasswm-extension' &&
+      github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.path == '.github/workflows/ci.yml' &&
       github.event.workflow_run.head_repository.full_name == github.repository
+    concurrency:
+      group: pr-preview-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -344,46 +352,85 @@ jobs:
           SHORT_SHA="${HEAD_SHA:0:7}"
           CHROMIUM_NAME="keepasswm-chromium-pr${PR_NUMBER}.zip"
           FIREFOX_NAME="keepasswm-firefox-pr${PR_NUMBER}.xpi"
+          CRX_NAME="keepasswm-chromium-preview-pr${PR_NUMBER}.crx"
           CHROMIUM_ZIP="${OUT_DIR}/${CHROMIUM_NAME}"
           FIREFOX_XPI="${OUT_DIR}/${FIREFOX_NAME}"
           SUMS_FILE="${OUT_DIR}/SHA256SUMS.txt"
-          CHECKSUMS="$(cat "$SUMS_FILE")"
 
           CHROMIUM_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${CHROMIUM_NAME}"
           FIREFOX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${FIREFOX_NAME}"
+          CRX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${CRX_NAME}"
           SUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/SHA256SUMS.txt"
+          SIGNED_MARKER="<!-- signed-preview-sha:${HEAD_SHA} -->"
 
           NOTES_FILE="$(mktemp)"
           COMMENT_FILE="$(mktemp)"
-          trap 'rm -f "$NOTES_FILE" "$COMMENT_FILE"' EXIT
+          ERR_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE" "$COMMENT_FILE" "$ERR_FILE"' EXIT
 
-          {
-            printf 'Temporary unsigned preview extension packages for PR #%s (automatically deleted when this PR is merged or closed).\n\n' "$PR_NUMBER"
-            printf 'PR builds are never signed with the release key. The Chromium `.zip` keeps the pinned public key so unpacked loads use extension ID `mmcienfgemainnfncakgjkfbjjnihbnh`.\n\n'
-            printf '**PR Title:** %s\n' "$PR_TITLE"
-            printf '**Commit:** `%s`\n' "$HEAD_SHA"
-            printf '\n### Quick Brave / Chromium Preview\n```bash\n./scripts/preview-pr.sh %s\n```\n' "$PR_NUMBER"
-            printf '\n### Firefox\nDownload `%s` and load it via `about:debugging` → Load Temporary Add-on, Developer Edition / Nightly, or `install-unsigned.sh --xpi %s`.\n' "$FIREFOX_NAME" "$FIREFOX_NAME"
-            printf '\n### SHA-256 Checksums\n```text\n%s\n```\n' "$CHECKSUMS"
-          } > "$NOTES_FILE"
-
-          if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>/dev/null)"; then
+          KEEP_SIGNED_CRX=0
+          REL_EXISTS=0
+          REL_JSON=""
+          if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>"$ERR_FILE")"; then
+            REL_EXISTS=1
             IS_PRERELEASE="$(jq -r '.prerelease' <<<"$REL_JSON")"
             if [ "$IS_PRERELEASE" != "true" ]; then
               echo "::error::Refusing to overwrite non-prerelease ${PR_TAG}."
               exit 1
             fi
-            # Move existing tag ref to the newest PR HEAD commit and replace all assets.
+            HAS_MARKER="$(jq -r --arg m "$SIGNED_MARKER" '(.body // "") | contains($m)' <<<"$REL_JSON")"
+            HAS_CRX="$(jq -r --arg n "$CRX_NAME" '[.assets[].name] | index($n) != null' <<<"$REL_JSON")"
+            if [ "$HAS_MARKER" = "true" ] && [ "$HAS_CRX" = "true" ]; then
+              KEEP_SIGNED_CRX=1
+              gh release download "$PR_TAG" -p "$CRX_NAME" -D "$OUT_DIR" -R "$GITHUB_REPOSITORY" --clobber
+              (
+                cd "$OUT_DIR"
+                sha256sum "$FIREFOX_NAME" "$CHROMIUM_NAME" "$CRX_NAME" > SHA256SUMS.txt
+              )
+            fi
+          elif ! grep -q "(HTTP 404)" "$ERR_FILE"; then
+            echo "::error::Failed to inspect release ${PR_TAG}: $(cat "$ERR_FILE")"
+            exit 1
+          fi
+
+          CHECKSUMS="$(cat "$SUMS_FILE")"
+
+          {
+            if [ "$KEEP_SIGNED_CRX" -eq 1 ]; then
+              printf '%s\n' "$SIGNED_MARKER"
+            fi
+            printf 'Temporary preview extension packages for PR #%s (automatically deleted when this PR is merged or closed).\n\n' "$PR_NUMBER"
+            if [ "$KEEP_SIGNED_CRX" -eq 1 ]; then
+              printf 'A signed **KeePassWM Preview** `.crx` (`%s`) is attached for commit `%s`.\n\n' "$CRX_NAME" "$HEAD_SHA"
+            else
+              printf 'Signed **KeePassWM Preview** `.crx` is awaiting `security-audit/transparent-review`. The Chromium `.zip` keeps the pinned stable public key for isolated unpacked loads.\n\n'
+            fi
+            printf '**PR Title:** %s\n' "$PR_TITLE"
+            printf '**Commit:** `%s`\n' "$HEAD_SHA"
+            printf '\n### Optional Fallback — Isolated Brave / Chromium Profile\n```bash\n./scripts/preview-pr.sh %s\n```\n' "$PR_NUMBER"
+            printf '\n### Firefox\nDownload `%s` and load it via `about:debugging` → Load Temporary Add-on, Developer Edition / Nightly, or `install-unsigned.sh --xpi %s`.\n' "$FIREFOX_NAME" "$FIREFOX_NAME"
+            printf '\n### SHA-256 Checksums\n```text\n%s\n```\n' "$CHECKSUMS"
+          } > "$NOTES_FILE"
+
+          UPLOAD_ASSETS=("$CHROMIUM_ZIP" "$FIREFOX_XPI" "$SUMS_FILE")
+          if [ "$KEEP_SIGNED_CRX" -eq 1 ]; then
+            UPLOAD_ASSETS+=("${OUT_DIR}/${CRX_NAME}")
+          fi
+
+          if [ "$REL_EXISTS" -eq 1 ]; then
+            # Move existing tag ref to the newest PR HEAD commit and replace assets (keeping signed .crx if same SHA).
             if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
               gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" \
                 -f "sha=${HEAD_SHA}" -F force=true >/dev/null
             fi
-            jq -r '.assets[].id' <<<"$REL_JSON" | while IFS= read -r asset_id; do
-              if [ -n "$asset_id" ]; then
-                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null
-              fi
-            done
-            gh release upload "$PR_TAG" "$CHROMIUM_ZIP" "$FIREFOX_XPI" "$SUMS_FILE" --clobber -R "$GITHUB_REPOSITORY"
+            gh release upload "$PR_TAG" "${UPLOAD_ASSETS[@]}" --clobber -R "$GITHUB_REPOSITORY"
+            jq -r --arg keep_crx "$CRX_NAME" --argjson keep "$KEEP_SIGNED_CRX" --arg z "$CHROMIUM_NAME" --arg x "$FIREFOX_NAME" \
+              '.assets[] | select(.name != $z and .name != $x and .name != "SHA256SUMS.txt" and ($keep == 0 or .name != $keep_crx)) | .id' <<<"$REL_JSON" \
+              | while IFS= read -r asset_id; do
+                  if [ -n "$asset_id" ]; then
+                    gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null
+                  fi
+                done
             gh release edit "$PR_TAG" -R "$GITHUB_REPOSITORY" \
               --prerelease \
               --latest=false \
@@ -391,7 +438,7 @@ jobs:
               --title "PR #${PR_NUMBER} Preview (${SHORT_SHA})" \
               --notes-file "$NOTES_FILE"
           else
-            gh release create "$PR_TAG" "$CHROMIUM_ZIP" "$FIREFOX_XPI" "$SUMS_FILE" -R "$GITHUB_REPOSITORY" \
+            gh release create "$PR_TAG" "${UPLOAD_ASSETS[@]}" -R "$GITHUB_REPOSITORY" \
               --prerelease \
               --latest=false \
               --target "$HEAD_SHA" \
@@ -399,20 +446,33 @@ jobs:
               --notes-file "$NOTES_FILE"
           fi
 
+          COMMENTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate | jq -s 'add // []')"
+          EXISTING_COMMENT="$(jq -c '[.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- pr-preview-extension -->")))] | .[0] // empty' <<<"$COMMENTS_JSON")"
+          EXISTING_COMMENT_ID="$(jq -r '.id // empty' <<<"$EXISTING_COMMENT")"
+          EXISTING_HAS_SIGNED="$(jq -r --arg m "$SIGNED_MARKER" '(.body // "") | contains($m)' <<<"$EXISTING_COMMENT")"
+
+          if [ -n "$EXISTING_COMMENT_ID" ] && [ "$EXISTING_HAS_SIGNED" = "true" ]; then
+            echo "::notice::Sticky PR comment already carries signed preview marker for ${HEAD_SHA}; preserving it."
+            exit 0
+          fi
+
           {
             printf '<!-- pr-preview-extension -->\n'
             printf '## PR Preview Extension Packages (`%s`)\n' "$PR_TAG"
-            printf 'Built from commit `%s` (unsigned preview; release signing key is never used on PRs):\n\n' "$HEAD_SHA"
-            printf '```bash\n./scripts/preview-pr.sh %s\n```\n\n' "$PR_NUMBER"
+            printf 'Built from commit `%s`:\n\n' "$HEAD_SHA"
+            if [ "$KEEP_SIGNED_CRX" -eq 1 ]; then
+              printf '%s\n' "$SIGNED_MARKER"
+              printf -- '- **Signed KeePassWM Preview (`.crx`, PR snapshot):** [`%s`](%s)\n' "$CRX_NAME" "$CRX_URL"
+            else
+              printf '**Signed KeePassWM Preview `.crx`:** _Awaiting `security-audit/transparent-review` before signing._\n\n'
+            fi
             printf -- '- **Chromium / Brave (unpacked `.zip`):** [`%s`](%s)\n' "$CHROMIUM_NAME" "$CHROMIUM_URL"
             printf -- '- **Firefox (`.xpi`):** [`%s`](%s)\n' "$FIREFOX_NAME" "$FIREFOX_URL"
             printf -- '- **Checksums:** [`SHA256SUMS.txt`](%s)\n\n' "$SUMS_URL"
+            printf 'Optional isolated-profile fallback:\n```bash\n./scripts/preview-pr.sh %s\n```\n\n' "$PR_NUMBER"
             printf '<details>\n<summary>SHA-256 Checksums</summary>\n\n```text\n%s\n```\n</details>\n\n' "$CHECKSUMS"
             printf '_This temporary preview prerelease (`%s`) updates on each green CI run and is automatically deleted when the PR is merged or closed._\n' "$PR_TAG"
           } > "$COMMENT_FILE"
-
-          COMMENTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate)"
-          EXISTING_COMMENT_ID="$(jq -r '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- pr-preview-extension -->"))) | .id' <<<"$COMMENTS_JSON" | head -n 1)"
 
           if [ -n "$EXISTING_COMMENT_ID" ]; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_COMMENT_ID}" \
@@ -429,6 +489,774 @@ jobs:
           PR_TAG: ${{ steps.pr.outputs.tag }}
         run: |
           set -euo pipefail
+          if [[ ! "$PR_TAG" =~ ^pr-[1-9][0-9]*$ ]]; then
+            echo "::error::Refusing to clean up unexpected tag: ${PR_TAG}"
+            exit 1
+          fi
+          PR_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .state)"
+          if [ "$PR_STATE" != "open" ]; then
+            SKIP_TAG_DELETE=0
+            if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>/dev/null)"; then
+              IS_PRERELEASE="$(jq -r '.prerelease' <<<"$REL_JSON")"
+              if [ "$IS_PRERELEASE" = "true" ]; then
+                gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+              else
+                SKIP_TAG_DELETE=1
+                echo "::warning::Refusing to delete non-prerelease ${PR_TAG} or its tag."
+              fi
+            fi
+            if [ "$SKIP_TAG_DELETE" -eq 0 ] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null || true
+            fi
+            if [ "$SKIP_TAG_DELETE" -eq 0 ]; then
+              echo "::notice::PR #${PR_NUMBER} is no longer open (${PR_STATE}); ensured temporary preview ${PR_TAG} is deleted."
+            fi
+          fi
+
+  sign-preview-crx:
+    name: Sign & Publish KeePassWM Preview CRX
+    needs: publish-pr-preview
+    if: >-
+      !cancelled() &&
+      (needs.publish-pr-preview.result == 'success' || needs.publish-pr-preview.result == 'skipped') &&
+      github.repository == 'wmdanor/keepasswm-extension' &&
+      github.repository_owner == 'wmdanor' &&
+      (
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          (
+            (
+              github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+              github.event.workflow_run.event == 'pull_request'
+            ) ||
+            github.event.workflow_run.path == '.github/workflows/security-audit-gate.yml'
+          ) &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          github.event.workflow_run.actor.login == 'wmdanor' &&
+          github.event.workflow_run.triggering_actor.login == 'wmdanor'
+        ) || (
+          github.event_name == 'workflow_dispatch' &&
+          github.actor == 'wmdanor' &&
+          github.ref == 'refs/heads/main'
+        )
+      )
+    concurrency:
+      group: preview-crx-rolling
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: preview
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout trusted signing scripts from main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Resolve target PR and matching green CI run
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_PATH: ${{ github.event.workflow_run.path }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          ERR_FILE="$(mktemp)"
+          trap 'rm -f "$ERR_FILE"' EXIT
+
+          is_already_signed() {
+            local pr_num="$1"
+            local sha="$2"
+            local rel_json
+            if ! rel_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/pr-${pr_num}" 2>"$ERR_FILE")"; then
+              if grep -q "(HTTP 404)" "$ERR_FILE"; then
+                return 1
+              fi
+              echo "::error::Failed to inspect release pr-${pr_num}: $(cat "$ERR_FILE")"
+              exit 1
+            fi
+            local marker="<!-- signed-preview-sha:${sha} -->"
+            [[ "$(jq -r --arg m "$marker" '(.body // "") | contains($m)' <<<"$rel_json")" == "true" ]]
+          }
+
+          find_green_ci_run() {
+            local sha="$1"
+            gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
+              -f head_sha="$sha" -f status=completed \
+              | jq -c --arg repo "$GITHUB_REPOSITORY" \
+                '[.workflow_runs[] | select(.conclusion == "success" and .event == "pull_request" and .path == ".github/workflows/ci.yml" and .head_repository.full_name == $repo and .actor.login == "wmdanor" and .triggering_actor.login == "wmdanor")] | .[0] // empty'
+          }
+
+          PR_NUMBER=""
+          PR_HEAD_SHA=""
+          CI_RUN_ID=""
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [[ ! "$DISPATCH_PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Invalid PR number input: ${DISPATCH_PR_NUMBER}"
+              exit 1
+            fi
+            PR_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${DISPATCH_PR_NUMBER}" \
+              | jq -c --arg repo "$GITHUB_REPOSITORY" \
+                'select(.state == "open" and .draft == false and .base.ref == "main" and .head.repo.full_name == $repo and .user.login == "wmdanor") // empty')"
+            if [ -z "$PR_JSON" ]; then
+              echo "::error::PR #${DISPATCH_PR_NUMBER} is not an open non-draft same-repo PR targeting main by wmdanor."
+              exit 1
+            fi
+            PR_NUMBER="$(jq -r '.number' <<<"$PR_JSON")"
+            PR_HEAD_SHA="$(jq -r '.head.sha' <<<"$PR_JSON")"
+            CI_RUN_JSON="$(find_green_ci_run "$PR_HEAD_SHA")"
+            if [ -z "$CI_RUN_JSON" ]; then
+              echo "::error::No successful CI run found for PR #${PR_NUMBER} at ${PR_HEAD_SHA}."
+              exit 1
+            fi
+            CI_RUN_ID="$(jq -r '.id' <<<"$CI_RUN_JSON")"
+          elif [ "$RUN_PATH" = ".github/workflows/ci.yml" ]; then
+            if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Invalid HEAD SHA: ${HEAD_SHA}"
+              exit 1
+            fi
+            PR_JSON="$(gh api -X GET "repos/${GITHUB_REPOSITORY}/pulls" \
+              -f state=open -f base=main -f "head=${GITHUB_REPOSITORY_OWNER}:${HEAD_BRANCH}" \
+              | jq -c --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" \
+                '[.[] | select(.draft == false and .head.sha == $sha and .head.repo.full_name == $repo and .user.login == "wmdanor")] | .[0] // empty')"
+            if [ -z "$PR_JSON" ]; then
+              echo "::notice::No open non-draft same-repo PR by wmdanor has HEAD ${HEAD_SHA}; skipping preview signing."
+              exit 0
+            fi
+            PR_NUMBER="$(jq -r '.number' <<<"$PR_JSON")"
+            PR_HEAD_SHA="$HEAD_SHA"
+            AUDIT_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${PR_HEAD_SHA}/status" \
+              | jq -r '[.statuses[] | select(.context == "security-audit/transparent-review")] | .[0].state // "missing"')"
+            if [ "$AUDIT_STATE" != "success" ]; then
+              echo "::notice::PR #${PR_NUMBER} (${PR_HEAD_SHA}) security-audit/transparent-review is ${AUDIT_STATE}; awaiting audit pass."
+              exit 0
+            fi
+            if is_already_signed "$PR_NUMBER" "$PR_HEAD_SHA"; then
+              echo "::notice::PR #${PR_NUMBER} (${PR_HEAD_SHA}) is already signed; skipping."
+              exit 0
+            fi
+            CI_RUN_ID="$RUN_ID"
+          elif [ "$RUN_PATH" = ".github/workflows/security-audit-gate.yml" ]; then
+            CANDIDATES="$(gh api --paginate -X GET "repos/${GITHUB_REPOSITORY}/pulls" \
+              -f state=open -f base=main -f sort=updated -f direction=desc \
+              | jq -s -c --arg repo "$GITHUB_REPOSITORY" \
+                'add // [] | .[] | select(.draft == false and .head.repo.full_name == $repo and .user.login == "wmdanor")')"
+            while IFS= read -r CAND; do
+              [ -n "$CAND" ] || continue
+              CAND_NUM="$(jq -r '.number' <<<"$CAND")"
+              CAND_SHA="$(jq -r '.head.sha' <<<"$CAND")"
+              if [[ ! "$CAND_NUM" =~ ^[1-9][0-9]*$ || ! "$CAND_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+                continue
+              fi
+              AUDIT_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CAND_SHA}/status" \
+                | jq -r '[.statuses[] | select(.context == "security-audit/transparent-review")] | .[0].state // "missing"')"
+              if [ "$AUDIT_STATE" != "success" ]; then
+                continue
+              fi
+              if is_already_signed "$CAND_NUM" "$CAND_SHA"; then
+                continue
+              fi
+              CI_RUN_JSON="$(find_green_ci_run "$CAND_SHA")"
+              if [ -z "$CI_RUN_JSON" ]; then
+                continue
+              fi
+              PR_NUMBER="$CAND_NUM"
+              PR_HEAD_SHA="$CAND_SHA"
+              CI_RUN_ID="$(jq -r '.id' <<<"$CI_RUN_JSON")"
+              break
+            done <<<"$CANDIDATES"
+            if [ -z "$PR_NUMBER" ]; then
+              echo "::notice::No audited unsigned open non-draft same-repo PR with green CI found; skipping."
+              exit 0
+            fi
+          fi
+
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ || ! "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ || ! "$CI_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid resolved target values (pr=${PR_NUMBER}, sha=${PR_HEAD_SHA}, ci_run=${CI_RUN_ID})."
+            exit 1
+          fi
+
+          {
+            echo "pr_number=${PR_NUMBER}"
+            echo "pr_tag=pr-${PR_NUMBER}"
+            echo "head_sha=${PR_HEAD_SHA}"
+            echo "ci_run_id=${CI_RUN_ID}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download extension build artifact from matching CI run
+        if: steps.target.outputs.pr_number != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: keepasswm-extension
+          path: ${{ runner.temp }}/sign-in
+          run-id: ${{ steps.target.outputs.ci_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify checksums and archives strictly
+        if: steps.target.outputs.pr_number != ''
+        env:
+          IN_DIR: ${{ runner.temp }}/sign-in
+        run: |
+          set -euo pipefail
+          for f in keepasswm-chromium.zip keepasswm-firefox.xpi SHA256SUMS.txt; do
+            if [ ! -f "${IN_DIR}/${f}" ] || [ -L "${IN_DIR}/${f}" ]; then
+              echo "::error::Missing or invalid artifact file: ${f}"
+              exit 1
+            fi
+          done
+
+          python3 -I - "${IN_DIR}/SHA256SUMS.txt" <<'PY'
+          import os, re, sys
+
+          MAX_SUMS_BYTES = 65536
+          path = sys.argv[1]
+          if os.path.getsize(path) > MAX_SUMS_BYTES:
+              sys.exit(f"SHA256SUMS.txt exceeds {MAX_SUMS_BYTES} bytes")
+          expected = {"keepasswm-firefox.xpi", "keepasswm-chromium.zip"}
+          seen = set()
+          line_re = re.compile(r"^([0-9a-fA-F]{64}) [ \*]([^\r\n/\\]+)$")
+
+          with open(path, "rb") as fh:
+              data = fh.read(MAX_SUMS_BYTES + 1)
+          if len(data) > MAX_SUMS_BYTES:
+              sys.exit(f"SHA256SUMS.txt exceeds {MAX_SUMS_BYTES} bytes")
+
+          for raw in data.decode("utf-8").splitlines():
+              if not raw:
+                  continue
+              m = line_re.fullmatch(raw)
+              if not m:
+                  sys.exit(f"Invalid SHA256SUMS.txt entry: {raw!r}")
+              name = m.group(2)
+              if name in seen or name not in expected:
+                  sys.exit(f"Unexpected or duplicate SHA256SUMS.txt entry: {name!r}")
+              seen.add(name)
+
+          if seen != expected:
+              sys.exit(f"SHA256SUMS.txt missing entries: {sorted(expected - seen)}")
+          PY
+
+          (cd "$IN_DIR" && sha256sum -c --strict SHA256SUMS.txt)
+
+          python3 -I - "${IN_DIR}/keepasswm-chromium.zip" "${IN_DIR}/keepasswm-firefox.xpi" <<'PY'
+          import base64, hashlib, json, os, posixpath, re, stat, sys, unicodedata, zipfile
+
+          MAX_FILES = 500
+          MAX_BYTES = 25 * 1024 * 1024
+          MAX_MANIFEST_BYTES = 1 * 1024 * 1024
+          CHUNK_SIZE = 65536
+
+          EXPECTED_CHROMIUM_KEY = (
+              "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlaEsYGXI0gycCKDWkW+AUuyLl9C9Uwd08Tj1"
+              "Yxwwks0EEYSw+yFI/UHLA8maazrmd1a3gDPCItsoFjjQAYP4oX0nZgzopcWJ/gXPn75KUEx/RoEq2CwH"
+              "jpk53GDaHtb+l4hHd4yUquduic3FM0vIhe6GFJ6m1wN1zrpL0RwZOtpOUrXEVsu/+rbIJ+iPd1y7u4AH"
+              "bd2vDEkvJhmWW4c93moL1dDOONrmYCiGGPsjHVe0stGAvbD8RDXUN3xWIChqlgR80zFDyKJ3eB/C9J0T"
+              "GaD1ULAucLD6uRukG8n3S8QGb3DbjvvtdSVwAyHXNxdTIZXtplM2hZ4D28cJg5cOGQIDAQAB"
+          )
+          EXPECTED_CHROMIUM_ID = "mmcienfgemainnfncakgjkfbjjnihbnh"
+          EXPECTED_FIREFOX_ID = "keepasswm@wmdanor.dev"
+          DRIVE_RE = re.compile(r"^[A-Za-z]:")
+          BASE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+          MIN_CHROME_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
+
+          def no_dup_pairs_hook(pairs):
+              obj = {}
+              for k, v in pairs:
+                  if k in obj:
+                      raise ValueError(f"Duplicate JSON key: {k!r}")
+                  obj[k] = v
+              return obj
+
+          def reject_constant(val):
+              raise ValueError(f"Invalid JSON constant: {val!r}")
+
+          def normalize_entry_path(raw_name, is_dir):
+              if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+                  raise ValueError(f"Unsafe archive entry name: {raw_name!r}")
+              if raw_name.startswith("/") or DRIVE_RE.match(raw_name):
+                  raise ValueError(f"Absolute archive entry path: {raw_name!r}")
+              stripped = raw_name[:-1] if is_dir and raw_name.endswith("/") else raw_name
+              if not stripped:
+                  raise ValueError(f"Empty archive entry name: {raw_name!r}")
+              parts = stripped.split("/")
+              for part in parts:
+                  if part in ("", ".", ".."):
+                      raise ValueError(f"Invalid path segment in archive entry: {raw_name!r}")
+              norm = posixpath.normpath("/".join(parts))
+              if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+                  raise ValueError(f"Normalized archive entry escapes root: {raw_name!r}")
+              return norm
+
+          def fold_key(norm):
+              return unicodedata.normalize("NFC", norm).casefold()
+
+          def derive_chromium_id(key_b64):
+              der = base64.b64decode(key_b64, validate=True)
+              digest = hashlib.sha256(der).digest()[:16]
+              return "".join(chr(97 + (b >> 4)) + chr(97 + (b & 15)) for b in digest)
+
+          def validate_archive(archive_path, browser):
+              if os.path.islink(archive_path) or not os.path.isfile(archive_path):
+                  raise ValueError(f"{browser}: archive is not a regular file")
+              if os.path.getsize(archive_path) > MAX_BYTES:
+                  raise ValueError(f"{browser}: compressed archive exceeds {MAX_BYTES} bytes")
+
+              files = set()
+              dirs = set()
+              seen_folded = set()
+              parent_dirs_folded = set()
+              file_folded = set()
+              total_bytes = 0
+              manifest_bytes = None
+
+              with zipfile.ZipFile(archive_path, "r") as zf:
+                  infos = zf.infolist()
+                  if len(infos) > MAX_FILES:
+                      raise ValueError(f"{browser}: archive has {len(infos)} entries (max {MAX_FILES})")
+                  for info in infos:
+                      if info.flag_bits & 0x1:
+                          raise ValueError(f"{browser}: encrypted archive entry rejected: {info.filename!r}")
+                      mode = (info.external_attr >> 16) & 0xFFFF
+                      ftype = stat.S_IFMT(mode)
+                      if ftype != 0 and ftype not in (stat.S_IFREG, stat.S_IFDIR):
+                          raise ValueError(f"{browser}: symlink or special entry rejected: {info.filename!r}")
+                      is_dir = info.is_dir() or (ftype == stat.S_IFDIR)
+                      norm = normalize_entry_path(info.filename, is_dir)
+                      folded = fold_key(norm)
+                      if folded in seen_folded:
+                          raise ValueError(f"{browser}: duplicate or case-colliding archive entry: {norm!r}")
+                      seen_folded.add(folded)
+
+                      if info.file_size < 0 or info.file_size > MAX_BYTES:
+                          raise ValueError(f"{browser}: entry exceeds size limit: {norm!r}")
+
+                      parts = norm.split("/")
+                      for i in range(1, len(parts)):
+                          parent_dirs_folded.add(fold_key("/".join(parts[:i])))
+
+                      if is_dir:
+                          dirs.add(norm)
+                          parent_dirs_folded.add(folded)
+                          continue
+
+                      files.add(norm)
+                      file_folded.add(folded)
+                      chunks = [] if norm == "manifest.json" else None
+                      entry_bytes = 0
+                      with zf.open(info, "r") as stream:
+                          while True:
+                              chunk = stream.read(CHUNK_SIZE)
+                              if not chunk:
+                                  break
+                              entry_bytes += len(chunk)
+                              total_bytes += len(chunk)
+                              if total_bytes > MAX_BYTES or entry_bytes > MAX_BYTES:
+                                  raise ValueError(f"{browser}: decompressed payload exceeds {MAX_BYTES} bytes")
+                              if chunks is not None:
+                                  if entry_bytes > MAX_MANIFEST_BYTES:
+                                      raise ValueError(f"{browser}: manifest.json exceeds {MAX_MANIFEST_BYTES} bytes")
+                                  chunks.append(chunk)
+                      if chunks is not None:
+                          manifest_bytes = b"".join(chunks)
+
+              if files & dirs or file_folded & parent_dirs_folded:
+                  raise ValueError(f"{browser}: path collision between file and directory entries")
+              if manifest_bytes is None:
+                  raise ValueError(f"{browser}: missing manifest.json")
+
+              manifest = json.loads(
+                  manifest_bytes.decode("utf-8"),
+                  object_pairs_hook=no_dup_pairs_hook,
+                  parse_constant=reject_constant,
+              )
+              if not isinstance(manifest, dict):
+                  raise ValueError(f"{browser}: manifest.json root must be an object")
+              mv = manifest.get("manifest_version")
+              if type(mv) is not int or mv != 3:
+                  raise ValueError(f"{browser}: expected manifest_version 3, got {mv!r}")
+              version = manifest.get("version")
+              if not isinstance(version, str) or not BASE_VERSION_RE.fullmatch(version):
+                  raise ValueError(f"{browser}: invalid base version: {version!r}")
+
+              icons = manifest.get("icons")
+              if not isinstance(icons, dict) or not icons:
+                  raise ValueError(f"{browser}: manifest.json icons must be a non-empty object")
+              icon_paths = []
+              for size, icon_path in icons.items():
+                  if not isinstance(icon_path, str):
+                      raise ValueError(f"{browser}: invalid icon path for size {size!r}")
+                  icon_paths.append(normalize_entry_path(icon_path, False))
+
+              required = [
+                  "background.js",
+                  "content.js",
+                  "passkeys-page.js",
+                  "popup/index.html",
+                  "options/index.html",
+                  *icon_paths,
+              ]
+              if browser == "chromium":
+                  required.append("offscreen/index.html")
+                  min_chrome = manifest.get("minimum_chrome_version")
+                  if not isinstance(min_chrome, str) or not MIN_CHROME_VERSION_RE.fullmatch(min_chrome):
+                      raise ValueError(f"chromium: invalid minimum_chrome_version: {min_chrome!r}")
+                  key = manifest.get("key")
+                  if not isinstance(key, str) or key != EXPECTED_CHROMIUM_KEY:
+                      raise ValueError("chromium: manifest.json key does not match pinned release key")
+                  if derive_chromium_id(key) != EXPECTED_CHROMIUM_ID:
+                      raise ValueError("chromium: derived extension ID mismatch")
+              else:
+                  bss = manifest.get("browser_specific_settings")
+                  gecko = bss.get("gecko") if isinstance(bss, dict) else None
+                  gecko_id = gecko.get("id") if isinstance(gecko, dict) else None
+                  if gecko_id != EXPECTED_FIREFOX_ID:
+                      raise ValueError(f"firefox: unexpected gecko ID: {gecko_id!r}")
+
+              missing = [req for req in required if req not in files]
+              if missing:
+                  raise ValueError(f"{browser}: missing required entries: {missing}")
+
+              print(f"Validated {browser}: {len(files)} files, {total_bytes} bytes, v{version!r}")
+
+          validate_archive(sys.argv[1], "chromium")
+          validate_archive(sys.argv[2], "firefox")
+          PY
+
+      - name: Compute monotonic preview build number and sign CRX
+        id: sign
+        if: steps.target.outputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHROMIUM_PREVIEW_SIGNING_KEY: ${{ secrets.CHROMIUM_PREVIEW_SIGNING_KEY }}
+          PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.target.outputs.head_sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+          IN_DIR: ${{ runner.temp }}/sign-in
+          SIGN_OUT: ${{ runner.temp }}/sign-out
+          META_DIR: ${{ runner.temp }}/preview-meta
+        run: |
+          set -euo pipefail
+          mkdir -p "$SIGN_OUT" "$META_DIR"
+          ERR_FILE="$(mktemp)"
+          trap 'rm -f "$ERR_FILE"' EXIT
+
+          PREV_BUILD=0
+          if REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/preview" 2>"$ERR_FILE")"; then
+            IS_PRERELEASE="$(jq -r '.prerelease' <<<"$REL_JSON")"
+            if [ "$IS_PRERELEASE" != "true" ]; then
+              echo "::error::Refusing to overwrite non-prerelease 'preview' release."
+              exit 1
+            fi
+            HAS_UPDATES="$(jq -r '[.assets[].name] | index("updates.xml") != null' <<<"$REL_JSON")"
+            if [ "$HAS_UPDATES" = "true" ]; then
+              gh release download preview -p updates.xml -D "$META_DIR" -R "$GITHUB_REPOSITORY" --clobber
+              PREV_BUILD="$(python3 -I - "${META_DIR}/updates.xml" <<'PY'
+          import os, re, sys, xml.etree.ElementTree as ET
+
+          path = sys.argv[1]
+          if os.path.getsize(path) > 65536:
+              sys.exit("Existing preview updates.xml exceeds 65536 bytes")
+          with open(path, encoding="utf-8") as fh:
+              raw = fh.read()
+          if "<!DOCTYPE" in raw.upper() or "<!ENTITY" in raw.upper():
+              sys.exit("Existing preview updates.xml contains forbidden DTD declaration")
+          root = ET.fromstring(raw)
+          ns = "{http://www.google.com/update2/response}"
+          uc = root.find(f"{ns}app/{ns}updatecheck")
+          if uc is None:
+              sys.exit("Existing preview updates.xml missing updatecheck")
+          ver = uc.attrib.get("version", "")
+          m = re.fullmatch(r"\d+\.\d+\.\d+\.(\d+)", ver)
+          if not m:
+              sys.exit(f"Existing preview updates.xml has unexpected version: {ver!r}")
+          print(int(m.group(1)))
+          PY
+          )"
+            fi
+          elif ! grep -q "(HTTP 404)" "$ERR_FILE"; then
+            echo "::error::Failed to inspect rolling 'preview' release: $(cat "$ERR_FILE")"
+            exit 1
+          fi
+
+          NEXT_BUILD=$(( PREV_BUILD + 1 ))
+          if (( RUN_NUMBER > NEXT_BUILD )); then
+            BUILD_NUM="$RUN_NUMBER"
+          else
+            BUILD_NUM="$NEXT_BUILD"
+          fi
+          if (( BUILD_NUM < 1 || BUILD_NUM > 65535 )); then
+            echo "::error::Preview build number ${BUILD_NUM} is out of valid Chromium range (1..65535)."
+            exit 1
+          fi
+
+          SHORT_SHA="${HEAD_SHA:0:7}"
+          scripts/sign-preview.sh \
+            --zip "${IN_DIR}/keepasswm-chromium.zip" \
+            --build-number "$BUILD_NUM" \
+            --out "$SIGN_OUT" \
+            --pr "$PR_NUMBER" \
+            --sha "$SHORT_SHA"
+
+          PREVIEW_VERSION="$(python3 -I - "${SIGN_OUT}/updates.xml" "$BUILD_NUM" <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+
+          xml_path, expected_build = sys.argv[1:3]
+          ns = "{http://www.google.com/update2/response}"
+          root = ET.parse(xml_path).getroot()
+          app = root.find(f"{ns}app")
+          expected_id = "niboalddkefeefggmblpkhnkijcfmmoa"
+          if app is None or app.attrib.get("appid") != expected_id:
+              sys.exit(f"Unexpected appid in signed updates.xml")
+          uc = app.find(f"{ns}updatecheck")
+          if uc is None:
+              sys.exit("Missing updatecheck in signed updates.xml")
+          ver = uc.attrib.get("version", "")
+          if not re.fullmatch(rf"\d+\.\d+\.\d+\.{re.escape(expected_build)}", ver):
+              sys.exit(f"Unexpected signed preview version: {ver!r}")
+          expected_crx = f"keepasswm-chromium-preview-{ver}.crx"
+          codebase = uc.attrib.get("codebase", "")
+          if not codebase.endswith(f"/releases/download/preview/{expected_crx}"):
+              sys.exit(f"Unexpected signed codebase URL: {codebase!r}")
+          print(ver)
+          PY
+          )"
+
+          PREVIEW_CRX_NAME="keepasswm-chromium-preview-${PREVIEW_VERSION}.crx"
+          if [ ! -f "${SIGN_OUT}/${PREVIEW_CRX_NAME}" ]; then
+            echo "::error::Missing signed preview CRX: ${PREVIEW_CRX_NAME}"
+            exit 1
+          fi
+          (
+            cd "$SIGN_OUT"
+            sha256sum "$PREVIEW_CRX_NAME" updates.xml > SHA256SUMS.txt
+          )
+
+          {
+            echo "preview_version=${PREVIEW_VERSION}"
+            echo "preview_crx_name=${PREVIEW_CRX_NAME}"
+            echo "build_num=${BUILD_NUM}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish rolling preview release, attach PR CRX, and update sticky comment
+        id: publish_signed
+        if: steps.target.outputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+          PR_TAG: ${{ steps.target.outputs.pr_tag }}
+          HEAD_SHA: ${{ steps.target.outputs.head_sha }}
+          PREVIEW_VERSION: ${{ steps.sign.outputs.preview_version }}
+          PREVIEW_CRX_NAME: ${{ steps.sign.outputs.preview_crx_name }}
+          IN_DIR: ${{ runner.temp }}/sign-in
+          SIGN_OUT: ${{ runner.temp }}/sign-out
+          PR_OUT: ${{ runner.temp }}/sign-pr-out
+        run: |
+          set -euo pipefail
+          mkdir -p "$PR_OUT"
+
+          # Re-verify PR is still open, non-draft, same-repo, by wmdanor, at the exact SHA.
+          PR_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          PR_STATE="$(jq -r '.state' <<<"$PR_JSON")"
+          PR_DRAFT="$(jq -r '.draft' <<<"$PR_JSON")"
+          LIVE_SHA="$(jq -r '.head.sha' <<<"$PR_JSON")"
+          LIVE_REPO="$(jq -r '.head.repo.full_name // empty' <<<"$PR_JSON")"
+          PR_AUTHOR="$(jq -r '.user.login // empty' <<<"$PR_JSON")"
+          if [ "$PR_STATE" != "open" ] || [ "$PR_DRAFT" != "false" ] || [ "$LIVE_SHA" != "$HEAD_SHA" ] || [ "$LIVE_REPO" != "$GITHUB_REPOSITORY" ] || [ "$PR_AUTHOR" != "wmdanor" ]; then
+            echo "::notice::PR #${PR_NUMBER} changed (state=${PR_STATE}, draft=${PR_DRAFT}, sha=${LIVE_SHA}, author=${PR_AUTHOR}); skipping signed preview publish."
+            exit 0
+          fi
+
+          PR_TITLE="$(jq -r '.title | gsub("[\u0000-\u001f\u007f]+"; " ")' <<<"$PR_JSON")"
+          SHORT_SHA="${HEAD_SHA:0:7}"
+          SIGNED_MARKER="<!-- signed-preview-sha:${HEAD_SHA} -->"
+
+          PREVIEW_NOTES="$(mktemp)"
+          PR_NOTES="$(mktemp)"
+          COMMENT_FILE="$(mktemp)"
+          ERR_FILE="$(mktemp)"
+          trap 'rm -f "$PREVIEW_NOTES" "$PR_NOTES" "$COMMENT_FILE" "$ERR_FILE"' EXIT
+
+          PREVIEW_CRX="${SIGN_OUT}/${PREVIEW_CRX_NAME}"
+          UPDATES_XML="${SIGN_OUT}/updates.xml"
+          PREVIEW_SUMS="${SIGN_OUT}/SHA256SUMS.txt"
+          PREVIEW_CHECKSUMS="$(cat "$PREVIEW_SUMS")"
+
+          {
+            printf 'Rolling signed **KeePassWM Preview** prerelease for Chromium-based browsers (`niboalddkefeefggmblpkhnkijcfmmoa`).\n\n'
+            printf '**Current build:** `v%s` from PR #%s — %s (`%s`)\n\n' "$PREVIEW_VERSION" "$PR_NUMBER" "$PR_TITLE" "$HEAD_SHA"
+            printf '### One-Time Setup (Linux Chromium / Brave / Edge / Vivaldi)\n```bash\nbash scripts/install-native-host.sh --browser chromium --preview-extension\n```\n'
+            printf 'Pair **KeePassWM Preview** with KeePassWM once. For Google Chrome, drag `%s` onto `chrome://extensions` with Developer mode on.\n\n' "$PREVIEW_CRX_NAME"
+            printf '### Updating\nOpen `brave://extensions` (or `chrome://extensions`), toggle **KeePassWM** off, toggle **KeePassWM Preview** on, and click **Update**.\n\n'
+            printf '### SHA-256 Checksums\n```text\n%s\n```\n' "$PREVIEW_CHECKSUMS"
+          } > "$PREVIEW_NOTES"
+
+          # 1. Publish rolling `preview` prerelease (never deleted by PR cleanup).
+          if PREVIEW_REL="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/preview" 2>"$ERR_FILE")"; then
+            IS_PRERELEASE="$(jq -r '.prerelease' <<<"$PREVIEW_REL")"
+            if [ "$IS_PRERELEASE" != "true" ]; then
+              echo "::error::Refusing to overwrite non-prerelease 'preview' release."
+              exit 1
+            fi
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/preview" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/preview" \
+                -f "sha=${GITHUB_SHA}" -F force=true >/dev/null
+            fi
+            gh release upload preview "$PREVIEW_CRX" "$UPDATES_XML" "$PREVIEW_SUMS" --clobber -R "$GITHUB_REPOSITORY"
+            jq -r --arg crx "$PREVIEW_CRX_NAME" \
+              '.assets[] | select(.name != $crx and .name != "updates.xml" and .name != "SHA256SUMS.txt") | .id' <<<"$PREVIEW_REL" \
+              | while IFS= read -r asset_id; do
+                  if [ -n "$asset_id" ]; then
+                    gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null
+                  fi
+                done
+            gh release edit preview -R "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --latest=false \
+              --target main \
+              --title "KeePassWM Preview (PR #${PR_NUMBER} · ${SHORT_SHA})" \
+              --notes-file "$PREVIEW_NOTES"
+          elif grep -q "(HTTP 404)" "$ERR_FILE"; then
+            gh release create preview "$PREVIEW_CRX" "$UPDATES_XML" "$PREVIEW_SUMS" -R "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --latest=false \
+              --target main \
+              --title "KeePassWM Preview (PR #${PR_NUMBER} · ${SHORT_SHA})" \
+              --notes-file "$PREVIEW_NOTES"
+          else
+            echo "::error::Failed to inspect rolling 'preview' release: $(cat "$ERR_FILE")"
+            exit 1
+          fi
+
+          # 2. Attach snapshot preview CRX to `pr-<N>` alongside `.zip` and `.xpi`.
+          CHROMIUM_NAME="keepasswm-chromium-pr${PR_NUMBER}.zip"
+          FIREFOX_NAME="keepasswm-firefox-pr${PR_NUMBER}.xpi"
+          PR_CRX_NAME="keepasswm-chromium-preview-pr${PR_NUMBER}.crx"
+          cp "${IN_DIR}/keepasswm-chromium.zip" "${PR_OUT}/${CHROMIUM_NAME}"
+          cp "${IN_DIR}/keepasswm-firefox.xpi" "${PR_OUT}/${FIREFOX_NAME}"
+          cp "$PREVIEW_CRX" "${PR_OUT}/${PR_CRX_NAME}"
+          (
+            cd "$PR_OUT"
+            sha256sum "$FIREFOX_NAME" "$CHROMIUM_NAME" "$PR_CRX_NAME" > SHA256SUMS.txt
+          )
+          PR_CHECKSUMS="$(cat "${PR_OUT}/SHA256SUMS.txt")"
+
+          {
+            printf '%s\n' "$SIGNED_MARKER"
+            printf 'Preview extension packages for PR #%s (automatically deleted when this PR is merged or closed).\n\n' "$PR_NUMBER"
+            printf 'Signed **KeePassWM Preview** `v%s` (`%s`, ID `niboalddkefeefggmblpkhnkijcfmmoa`) is ready.\n\n' "$PREVIEW_VERSION" "$PR_CRX_NAME"
+            printf '**PR Title:** %s\n' "$PR_TITLE"
+            printf '**Commit:** `%s`\n' "$HEAD_SHA"
+            printf '\n### 1-Click Update (Already Set Up)\n1. Open `brave://extensions` (or `chrome://extensions`).\n2. Toggle **KeePassWM** off and toggle **KeePassWM Preview** on.\n3. With Developer mode on, click **Update**.\n'
+            printf '\n### One-Time Setup\n```bash\nbash scripts/install-native-host.sh --browser chromium --preview-extension\n```\n'
+            printf '\n### Optional Fallback — Isolated Profile\n```bash\n./scripts/preview-pr.sh %s\n```\n' "$PR_NUMBER"
+            printf '\n### Firefox\nDownload `%s` and load it via `about:debugging` → Load Temporary Add-on, Developer Edition / Nightly, or `install-unsigned.sh --xpi %s`.\n' "$FIREFOX_NAME" "$FIREFOX_NAME"
+            printf '\n### SHA-256 Checksums\n```text\n%s\n```\n' "$PR_CHECKSUMS"
+          } > "$PR_NOTES"
+
+          if PR_REL="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PR_TAG}" 2>"$ERR_FILE")"; then
+            IS_PRERELEASE="$(jq -r '.prerelease' <<<"$PR_REL")"
+            if [ "$IS_PRERELEASE" != "true" ]; then
+              echo "::error::Refusing to overwrite non-prerelease ${PR_TAG}."
+              exit 1
+            fi
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" \
+                -f "sha=${HEAD_SHA}" -F force=true >/dev/null
+            fi
+            gh release upload "$PR_TAG" "${PR_OUT}/${CHROMIUM_NAME}" "${PR_OUT}/${FIREFOX_NAME}" "${PR_OUT}/${PR_CRX_NAME}" "${PR_OUT}/SHA256SUMS.txt" --clobber -R "$GITHUB_REPOSITORY"
+            jq -r --arg z "$CHROMIUM_NAME" --arg x "$FIREFOX_NAME" --arg c "$PR_CRX_NAME" \
+              '.assets[] | select(.name != $z and .name != $x and .name != $c and .name != "SHA256SUMS.txt") | .id' <<<"$PR_REL" \
+              | while IFS= read -r asset_id; do
+                  if [ -n "$asset_id" ]; then
+                    gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null
+                  fi
+                done
+            gh release edit "$PR_TAG" -R "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --latest=false \
+              --target "$HEAD_SHA" \
+              --title "PR #${PR_NUMBER} Preview (${SHORT_SHA})" \
+              --notes-file "$PR_NOTES"
+          elif grep -q "(HTTP 404)" "$ERR_FILE"; then
+            gh release create "$PR_TAG" "${PR_OUT}/${CHROMIUM_NAME}" "${PR_OUT}/${FIREFOX_NAME}" "${PR_OUT}/${PR_CRX_NAME}" "${PR_OUT}/SHA256SUMS.txt" -R "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --latest=false \
+              --target "$HEAD_SHA" \
+              --title "PR #${PR_NUMBER} Preview (${SHORT_SHA})" \
+              --notes-file "$PR_NOTES"
+          else
+            echo "::error::Failed to inspect release ${PR_TAG}: $(cat "$ERR_FILE")"
+            exit 1
+          fi
+
+          # 3. Update sticky PR comment with signed preview links and marker.
+          ROLLING_CRX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/preview/${PREVIEW_CRX_NAME}"
+          UPDATES_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/preview/updates.xml"
+          PR_CRX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${PR_CRX_NAME}"
+          CHROMIUM_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${CHROMIUM_NAME}"
+          FIREFOX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${FIREFOX_NAME}"
+          SUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/SHA256SUMS.txt"
+
+          {
+            printf '<!-- pr-preview-extension -->\n'
+            printf '%s\n' "$SIGNED_MARKER"
+            printf '## PR Preview Extension Packages (`%s`)\n' "$PR_TAG"
+            printf 'Signed **KeePassWM Preview** `v%s` is ready for commit `%s`:\n\n' "$PREVIEW_VERSION" "$HEAD_SHA"
+            printf '### 1-Click Update (Already Set Up)\n'
+            printf '1. Open `brave://extensions` (or `chrome://extensions`).\n'
+            printf '2. Toggle **KeePassWM** off and toggle **KeePassWM Preview** on.\n'
+            printf '3. With **Developer mode** enabled, click **Update** to pull `v%s`.\n\n' "$PREVIEW_VERSION"
+            printf '### One-Time Setup (Linux Chromium / Brave / Edge / Vivaldi)\n'
+            printf '```bash\nbash scripts/install-native-host.sh --browser chromium --preview-extension\n```\n'
+            printf 'Pair **KeePassWM Preview** with KeePassWM once. For Google Chrome, drag the `.crx` below onto `chrome://extensions` with **Developer mode** enabled.\n\n'
+            printf -- '- **Signed KeePassWM Preview (`.crx`, rolling `preview`):** [`%s`](%s) · [`updates.xml`](%s)\n' "$PREVIEW_CRX_NAME" "$ROLLING_CRX_URL" "$UPDATES_URL"
+            printf -- '- **Signed KeePassWM Preview (`.crx`, PR snapshot):** [`%s`](%s)\n' "$PR_CRX_NAME" "$PR_CRX_URL"
+            printf -- '- **Chromium / Brave (unpacked `.zip`):** [`%s`](%s)\n' "$CHROMIUM_NAME" "$CHROMIUM_URL"
+            printf -- '- **Firefox (`.xpi`):** [`%s`](%s)\n' "$FIREFOX_NAME" "$FIREFOX_URL"
+            printf -- '- **Checksums:** [`SHA256SUMS.txt`](%s)\n\n' "$SUMS_URL"
+            printf 'Optional isolated-profile fallback:\n```bash\n./scripts/preview-pr.sh %s\n```\n\n' "$PR_NUMBER"
+            printf '<details>\n<summary>SHA-256 Checksums</summary>\n\n```text\n%s\n```\n</details>\n\n' "$PR_CHECKSUMS"
+            printf '_This temporary preview prerelease (`%s`) updates on each green CI run and is automatically deleted when the PR is merged or closed._\n' "$PR_TAG"
+          } > "$COMMENT_FILE"
+
+          COMMENTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate | jq -s 'add // []')"
+          EXISTING_COMMENT_ID="$(jq -r '[.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- pr-preview-extension -->")))] | .[0].id // empty' <<<"$COMMENTS_JSON")"
+
+          if [ -n "$EXISTING_COMMENT_ID" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_COMMENT_ID}" \
+              -F "body=@${COMMENT_FILE}" >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file "$COMMENT_FILE"
+          fi
+
+      - name: Guard against PR close during signed publish
+        if: always() && steps.target.outputs.pr_number != '' && (steps.publish_signed.outcome == 'success' || steps.publish_signed.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+          PR_TAG: ${{ steps.target.outputs.pr_tag }}
+        run: |
+          set -euo pipefail
+          # Only clean up temporary `pr-<N>`; NEVER touch or delete the rolling `preview` prerelease.
+          if [[ ! "$PR_TAG" =~ ^pr-[1-9][0-9]*$ ]]; then
+            echo "::error::Refusing to clean up unexpected tag: ${PR_TAG}"
+            exit 1
+          fi
           PR_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .state)"
           if [ "$PR_STATE" != "open" ]; then
             SKIP_TAG_DELETE=0

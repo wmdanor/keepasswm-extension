@@ -35,6 +35,11 @@ const TARGETS = {
 };
 
 export const CHROMIUM_EXTENSION_ID = 'mmcienfgemainnfncakgjkfbjjnihbnh';
+export const CHROMIUM_PREVIEW_KEY =
+  'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvMHlWy/rEJagsnwH2DrQU/VJW0N7cYpm6Nf2f2zoxr8HzHXn5dZ7euBC7T6ZqtDfo/0ydWlxk8htx5z/EEWUxq+ehouTpumgrKXlgfzZqHYDf/EUbmv+VPE+MO49ccSr0Lf9bzyztcEL5OYKJlnfSte194GTPO0yq+i43C5P72vHIo7jQEJrX/CzrCsHdyiTYL7zfK7Q8Eq/SlyIp4IbF9FiC7gMh4snketUZqYoiihjitEyca55qmxwixv41f+3HlOq2ziP7B9MshtpHXeeHnpTidh63vwemM9mtM28Kk6io5uDguQTQxEDOtEb95GNb4Un8JRq9vVri7rPjfpmhwIDAQAB';
+export const CHROMIUM_PREVIEW_EXTENSION_ID = 'niboalddkefeefggmblpkhnkijcfmmoa';
+export const PREVIEW_EXTENSION_NAME = 'KeePassWM Preview';
+export const PREVIEW_UPDATE_URL = `${REPOSITORY_URL}/releases/download/preview/updates.xml`;
 export const TARGET_NAMES = Object.keys(TARGETS);
 
 export function createManifest(target) {
