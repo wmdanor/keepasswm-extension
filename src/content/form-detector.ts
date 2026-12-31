@@ -1269,95 +1269,46 @@ function getEffectiveSubtreeOpacity(
   return effectiveOpacity;
 }
 
-function hasTransformOrZoom(style: CSSStyleDeclaration): boolean {
-  const transform = (style.transform || '').trim().toLowerCase();
-  if (transform && transform !== 'none') return true;
-  for (const prop of ['rotate', 'scale', 'translate', 'perspective']) {
-    const val = (style.getPropertyValue?.(prop) || '').trim().toLowerCase();
-    if (val && val !== 'none') return true;
-  }
-  const zoom = (style.getPropertyValue?.('zoom') || '').trim().toLowerCase();
-  if (zoom && zoom !== '1' && zoom !== 'normal' && zoom !== '100%') return true;
-  return false;
-}
-
-function hasAnyTransformOrZoom(start: Element, startStyle: CSSStyleDeclaration): boolean {
-  const visited = new Set<Element>();
-  let cur: Element | null = start;
-  while (cur && !visited.has(cur)) {
-    visited.add(cur);
-    const cs = cur === start ? startStyle : window.getComputedStyle(cur);
-    if (hasTransformOrZoom(cs)) return true;
-    cur = flatParentElement(cur);
-  }
-  return false;
+function parseLengthOrPercentToken(
+  raw: string | undefined,
+): { value: number; unit: string } | null {
+  if (!raw) return null;
+  const m = raw.trim().toLowerCase().match(/^([+-]?(?:\d+\.?\d*|\.\d+))(px|%|vw|vh)?$/);
+  if (!m) return null;
+  const value = Number.parseFloat(m[1]!);
+  if (!Number.isFinite(value)) return null;
+  const unit = m[2] ?? '';
+  if (!unit && value !== 0) return null;
+  return { value, unit: value === 0 ? '0' : unit };
 }
 
 function isZeroPercentOrLength(raw: string | undefined): boolean {
-  if (!raw) return false;
-  return /^0+(?:\.0+)?(?:px|%|vw|vh)?$/.test(raw.trim().toLowerCase());
+  const parsed = parseLengthOrPercentToken(raw);
+  return parsed !== null && parsed.value === 0;
 }
 
-function parsePercentValue(raw: string | undefined): number | null {
-  if (!raw) return null;
-  const m = raw.trim().toLowerCase().match(/^([+-]?(?:\d+\.?\d*|\.\d+))%$/);
-  if (!m) return null;
-  const val = Number.parseFloat(m[1]!);
-  return Number.isFinite(val) ? val : null;
+function isNonNegativeLengthOrPercent(raw: string | undefined): boolean {
+  const parsed = parseLengthOrPercentToken(raw);
+  return parsed !== null && parsed.value >= 0;
 }
 
-function isTransformInvariantZeroAreaClipPath(fn: string, body: string): boolean {
-  if (fn === 'circle') {
-    const radiusPart = body.split(/\s+at\s+/)[0]?.trim() ?? '';
-    return isZeroPercentOrLength(radiusPart);
-  }
-  if (fn === 'ellipse') {
-    const radiiPart = body.split(/\s+at\s+/)[0]?.trim() ?? '';
-    const parts = radiiPart.split(/\s+/).filter(Boolean);
-    if (parts.length < 1 || parts.length > 2) return false;
-    return isZeroPercentOrLength(parts[0]) || (parts.length === 2 && isZeroPercentOrLength(parts[1]));
-  }
-  if (fn === 'inset') {
-    const dims = body.replace(/\s+round\s+.*$/, '').trim();
-    const parts = dims.split(/\s+/).filter(Boolean);
-    if (parts.length < 1 || parts.length > 4) return false;
-    const top = parsePercentValue(parts[0]);
-    const right = parsePercentValue(parts[1] ?? parts[0]);
-    const bottom = parsePercentValue(parts[2] ?? parts[0]);
-    const left = parsePercentValue(parts[3] ?? parts[1] ?? parts[0]);
-    return (
-      (top !== null && bottom !== null && top + bottom >= 100) ||
-      (left !== null && right !== null && left + right >= 100)
-    );
-  }
-  if (fn === 'xywh') {
-    const dims = body.replace(/\s+round\s+.*$/, '').trim();
-    const parts = dims.split(/\s+/).filter(Boolean);
-    return parts.length === 4 && (isZeroPercentOrLength(parts[2]) || isZeroPercentOrLength(parts[3]));
-  }
-  return false;
-}
-
-function parseClipLength(raw: string | undefined, basis: number): number | null {
-  if (!raw) return null;
-  const token = raw.trim().toLowerCase();
-  if (token === '0') return 0;
-  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|%|vw|vh)$/.test(token)) return null;
-  return parseResolvedPx(token, basis);
+function tokensOrderedGte(
+  a: { value: number; unit: string },
+  b: { value: number; unit: string },
+): boolean {
+  if (a.unit === '0' && b.unit === '0') return true;
+  if (a.unit === '0') return b.value < 0;
+  if (b.unit === '0') return a.value > 0;
+  return a.unit === b.unit && a.value >= b.value;
 }
 
 /**
- * Conservatively checks whether `(cx, cy)` lies outside a CSS `clip-path` basic shape.
- * Returns `false` for unrecognized syntax, non-`border-box` geometry boxes, or non-invariant
- * shapes under CSS transforms/zoom so unclipped overlays are never falsely ignored.
+ * Conservatively checks whether a CSS `clip-path` basic shape has zero area in every
+ * coordinate system (independent of element rects, SVG `viewBox`, `offset-path`, transforms,
+ * or zoom). Returns `false` for non-zero-area shapes, `url(...)`, non-`border-box` geometry
+ * boxes, or unrecognized syntax so overlays are never falsely ignored.
  */
-function isPointClippedByClipPath(
-  el: Element,
-  elStyle: CSSStyleDeclaration,
-  cx: number,
-  cy: number,
-): boolean {
-  const rawClipPath = elStyle.clipPath;
+function isZeroAreaClipPath(rawClipPath: string | undefined): boolean {
   if (!rawClipPath) return false;
   let cp = rawClipPath.trim().toLowerCase();
   if (!cp || cp === 'none') return false;
@@ -1367,107 +1318,75 @@ function isPointClippedByClipPath(
   const fn = match[1]!;
   const body = match[2]!.trim();
 
-  if (hasAnyTransformOrZoom(el, elStyle)) {
-    return isTransformInvariantZeroAreaClipPath(fn, body);
+  if (fn === 'circle') {
+    const atParts = body.split(/\s+at\s+/);
+    if (atParts.length > 2 || (atParts.length === 2 && !atParts[1]?.trim())) return false;
+    return isZeroPercentOrLength(atParts[0]);
   }
-
-  const rect = safeBoundingClientRect(el);
-
+  if (fn === 'ellipse') {
+    const atParts = body.split(/\s+at\s+/);
+    if (atParts.length > 2 || (atParts.length === 2 && !atParts[1]?.trim())) return false;
+    const parts = (atParts[0]?.trim() ?? '').split(/\s+/).filter(Boolean);
+    if (parts.length !== 2) return false;
+    const isValidRadius = (t: string) =>
+      isNonNegativeLengthOrPercent(t) || t === 'closest-side' || t === 'farthest-side';
+    if (!isValidRadius(parts[0]!) || !isValidRadius(parts[1]!)) return false;
+    return isZeroPercentOrLength(parts[0]) || isZeroPercentOrLength(parts[1]);
+  }
   if (fn === 'inset') {
     const dims = body.replace(/\s+round\s+.*$/, '').trim();
     const parts = dims.split(/\s+/).filter(Boolean);
     if (parts.length < 1 || parts.length > 4) return false;
-    const topRaw = parts[0]!;
-    const rightRaw = parts[1] ?? topRaw;
-    const bottomRaw = parts[2] ?? topRaw;
-    const leftRaw = parts[3] ?? rightRaw;
-    const top = parseClipLength(topRaw, rect.height);
-    const right = parseClipLength(rightRaw, rect.width);
-    const bottom = parseClipLength(bottomRaw, rect.height);
-    const left = parseClipLength(leftRaw, rect.width);
-    if (top === null || right === null || bottom === null || left === null) return false;
-    const minX = rect.left + left;
-    const maxX = rect.right - right;
-    const minY = rect.top + top;
-    const maxY = rect.bottom - bottom;
-    return minX >= maxX || minY >= maxY || cx < minX || cx > maxX || cy < minY || cy > maxY;
+    const parsed = parts.map(parseLengthOrPercentToken);
+    if (parsed.some((p) => p === null)) return false;
+    const top = parsed[0]!;
+    const right = parsed[1] ?? top;
+    const bottom = parsed[2] ?? top;
+    const left = parsed[3] ?? right;
+    const axisSumGe100 = (a: { value: number; unit: string }, b: { value: number; unit: string }) =>
+      (a.unit === '%' || a.unit === '0') && (b.unit === '%' || b.unit === '0') && a.value + b.value >= 100;
+    return axisSumGe100(top, bottom) || axisSumGe100(left, right);
   }
-
-  if (fn === 'rect') {
-    const dims = body.replace(/\s+round\s+.*$/, '').trim();
-    const parts = dims.split(/[\s,]+/).filter(Boolean);
-    if (parts.length !== 4) return false;
-    const top = parts[0] === 'auto' ? 0 : parseClipLength(parts[0], rect.height);
-    const right = parts[1] === 'auto' ? rect.width : parseClipLength(parts[1], rect.width);
-    const bottom = parts[2] === 'auto' ? rect.height : parseClipLength(parts[2], rect.height);
-    const left = parts[3] === 'auto' ? 0 : parseClipLength(parts[3], rect.width);
-    if (top === null || right === null || bottom === null || left === null) return false;
-    return (
-      right <= left ||
-      bottom <= top ||
-      cx < rect.left + left ||
-      cx > rect.left + right ||
-      cy < rect.top + top ||
-      cy > rect.top + bottom
-    );
-  }
-
   if (fn === 'xywh') {
     const dims = body.replace(/\s+round\s+.*$/, '').trim();
     const parts = dims.split(/\s+/).filter(Boolean);
     if (parts.length !== 4) return false;
-    const x = parseClipLength(parts[0], rect.width);
-    const y = parseClipLength(parts[1], rect.height);
-    const w = parseClipLength(parts[2], rect.width);
-    const h = parseClipLength(parts[3], rect.height);
-    if (x === null || y === null || w === null || h === null) return false;
-    return (
-      w <= 0 ||
-      h <= 0 ||
-      cx < rect.left + x ||
-      cx > rect.left + x + w ||
-      cy < rect.top + y ||
-      cy > rect.top + y + h
-    );
+    if (!parseLengthOrPercentToken(parts[0]) || !parseLengthOrPercentToken(parts[1])) return false;
+    if (!isNonNegativeLengthOrPercent(parts[2]) || !isNonNegativeLengthOrPercent(parts[3])) return false;
+    return isZeroPercentOrLength(parts[2]) || isZeroPercentOrLength(parts[3]);
   }
-
-  if (fn === 'circle') {
-    const radiusPart = body.split(/\s+at\s+/)[0]?.trim() ?? '';
-    const r = parseClipLength(radiusPart, Math.hypot(rect.width, rect.height) / Math.SQRT2);
-    return r !== null && r <= 0;
+  if (fn === 'rect') {
+    const dims = body.replace(/\s+round\s+.*$/, '').trim();
+    const parts = dims.split(/\s+/).filter(Boolean);
+    if (parts.length !== 4) return false;
+    const top = parts[0] === 'auto' ? { value: 0, unit: '0' } : parseLengthOrPercentToken(parts[0]);
+    const right = parts[1] === 'auto' ? { value: 100, unit: '%' } : parseLengthOrPercentToken(parts[1]);
+    const bottom = parts[2] === 'auto' ? { value: 100, unit: '%' } : parseLengthOrPercentToken(parts[2]);
+    const left = parts[3] === 'auto' ? { value: 0, unit: '0' } : parseLengthOrPercentToken(parts[3]);
+    if (!top || !right || !bottom || !left) return false;
+    return tokensOrderedGte(top, bottom) || tokensOrderedGte(left, right);
   }
-
-  if (fn === 'ellipse') {
-    const radiiPart = body.split(/\s+at\s+/)[0]?.trim() ?? '';
-    const parts = radiiPart.split(/\s+/).filter(Boolean);
-    if (parts.length < 1 || parts.length > 2) return false;
-    const rx = parseClipLength(parts[0], rect.width);
-    const ry = parts.length === 2 ? parseClipLength(parts[1], rect.height) : rx;
-    return (rx !== null && rx <= 0) || (ry !== null && ry <= 0);
-  }
-
   if (fn === 'polygon') {
     const withoutRule = body.replace(/^(?:nonzero|evenodd)\s*,\s*/, '');
     const rawPts = withoutRule.split(',').map((s) => s.trim()).filter(Boolean);
     if (rawPts.length === 0) return false;
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
+    const xs: { value: number; unit: string }[] = [];
+    const ys: { value: number; unit: string }[] = [];
     for (const pt of rawPts) {
       const coords = pt.split(/\s+/).filter(Boolean);
       if (coords.length !== 2) return false;
-      const vx = parseClipLength(coords[0], rect.width);
-      const vy = parseClipLength(coords[1], rect.height);
-      if (vx === null || vy === null) return false;
-      const px = rect.left + vx;
-      const py = rect.top + vy;
-      if (px < minX) minX = px;
-      if (px > maxX) maxX = px;
-      if (py < minY) minY = py;
-      if (py > maxY) maxY = py;
+      const vx = parseLengthOrPercentToken(coords[0]);
+      const vy = parseLengthOrPercentToken(coords[1]);
+      if (!vx || !vy) return false;
+      xs.push(vx);
+      ys.push(vy);
     }
-    return rawPts.length < 3 || minX >= maxX || minY >= maxY || cx < minX || cx > maxX || cy < minY || cy > maxY;
+    if (rawPts.length < 3) return true;
+    const allEqual = (vals: { value: number; unit: string }[]) => {
+      const first = vals[0]!;
+      return vals.every((v) => v.unit === first.unit && v.value === first.value);
+    };
+    return allEqual(xs) || allEqual(ys);
   }
 
   return false;
@@ -1491,7 +1410,7 @@ function isClippedAwayFromPoint(
     el !== docEl &&
     el !== docBody &&
     elStyle.display !== 'contents' &&
-    isPointClippedByClipPath(el, elStyle, cx, cy)
+    isZeroAreaClipPath(elStyle.clipPath)
   ) {
     return true;
   }
@@ -1514,7 +1433,7 @@ function isClippedAwayFromPoint(
     if (
       cur !== docEl &&
       cur !== docBody &&
-      isPointClippedByClipPath(cur, curStyle, cx, cy)
+      isZeroAreaClipPath(curStyle.clipPath)
     ) {
       return true;
     }

@@ -51,7 +51,19 @@ const unpromptedPasskeyGets = new Map<number, Set<string>>();
 const captureTimestamps = new Map<number, Map<string, number[]>>();
 const tabCloseGenerations = new Map<number, number>();
 let lockGeneration = 0;
-let passkeyInFlight = false;
+let lastStatusPhase: ConnectionStatus['phase'] = 'disconnected';
+const passkeyInFlightTabs = new Map<number, symbol>();
+
+function clearLockedState(): void {
+  lockGeneration++;
+  pendingSaves.clear();
+  tabMatchCounts.clear();
+  releasedEntries.clear();
+  unpromptedPasskeyGets.clear();
+  passkeyInFlightTabs.clear();
+  captureTimestamps.clear();
+  void clearCopiedSecret();
+}
 
 // The browser stops this script when it is idle, and an event can restart it before the settings are back
 const settingsLoaded = loadSettings().then((settings) => {
@@ -72,13 +84,7 @@ const client = new KeePassNativeClient({
     void handleStatusChanged(status);
   },
   onDatabaseLocked: () => {
-    lockGeneration++;
-    pendingSaves.clear();
-    tabMatchCounts.clear();
-    releasedEntries.clear();
-    unpromptedPasskeyGets.clear();
-    captureTimestamps.clear();
-    void clearCopiedSecret();
+    clearLockedState();
   },
   onDatabaseUnlocked: () => {
     void refreshActiveTabBadge();
@@ -108,6 +114,11 @@ function broadcast(event: BroadcastEvent): void {
 }
 
 async function handleStatusChanged(status: ConnectionStatus): Promise<void> {
+  const prevPhase = lastStatusPhase;
+  lastStatusPhase = status.phase;
+  if (status.phase === 'locked' && prevPhase !== 'locked') {
+    clearLockedState();
+  }
   broadcast({ type: 'STATUS_CHANGED', status });
   await refreshActiveTabBadge(status);
 }
@@ -163,7 +174,12 @@ async function handleCaptureSubmittedLogin(
   req: Extract<BgRequest, { type: 'CAPTURE_SUBMITTED_LOGIN' }>,
 ): Promise<PendingSaveCredential | null> {
   const tabId = sender.tab?.id;
-  if (tabId === undefined || sender.tab?.active !== true || !currentSettings.showSavePrompt) {
+  if (
+    tabId === undefined ||
+    sender.tab?.active !== true ||
+    !currentSettings.showSavePrompt ||
+    client.getStatus().phase === 'locked'
+  ) {
     return null;
   }
   if (!req.password) return null;
@@ -218,7 +234,11 @@ async function handleCaptureSubmittedLogin(
   }
 
   // Drop capture if the vault locked or tab closed while checking existing logins
-  if (lockGeneration !== startLockGen || (tabCloseGenerations.get(tabId) ?? 0) !== startTabGen) {
+  if (
+    lockGeneration !== startLockGen ||
+    client.getStatus().phase === 'locked' ||
+    (tabCloseGenerations.get(tabId) ?? 0) !== startTabGen
+  ) {
     return null;
   }
 
@@ -509,10 +529,11 @@ async function handleRequest(
           return { ok: false, error: 'Passkey registration needs a user action' };
         }
         const publicKey = sanitizePublicKeyOptions(req.publicKey);
-        if (passkeyInFlight) {
+        if (passkeyInFlightTabs.has(tabId)) {
           return { ok: false, error: 'Another passkey request is already in progress' };
         }
-        passkeyInFlight = true;
+        const token = Symbol();
+        passkeyInFlightTabs.set(tabId, token);
         try {
           await assertSameOriginWithAncestors(sender);
           if (req.type === 'PASSKEYS_GET' && req.userActivated !== true) {
@@ -529,7 +550,9 @@ async function handleRequest(
               : await client.passkeysGet(publicKey, origin, req.userActivated === true);
           return { ok: true, data: response };
         } finally {
-          passkeyInFlight = false;
+          if (passkeyInFlightTabs.get(tabId) === token) {
+            passkeyInFlightTabs.delete(tabId);
+          }
         }
       }
 
@@ -573,9 +596,7 @@ browser.tabs.onActivated.addListener(() => {
 });
 
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === 'loading') {
-    unpromptedPasskeyGets.delete(tabId);
-  } else if (changeInfo.url !== undefined) {
+  if (changeInfo.url !== undefined) {
     const newOrigin = originOf(changeInfo.url);
     const used = unpromptedPasskeyGets.get(tabId);
     if (used) {
@@ -612,12 +633,20 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
 });
 
+browser.webNavigation.onCommitted.addListener((details) => {
+  if (details.frameId === 0) {
+    unpromptedPasskeyGets.delete(details.tabId);
+    passkeyInFlightTabs.delete(details.tabId);
+  }
+});
+
 browser.tabs.onRemoved.addListener((tabId) => {
   tabCloseGenerations.set(tabId, (tabCloseGenerations.get(tabId) ?? 0) + 1);
   pendingSaves.delete(tabId);
   tabMatchCounts.delete(tabId);
   releasedEntries.delete(tabId);
   unpromptedPasskeyGets.delete(tabId);
+  passkeyInFlightTabs.delete(tabId);
   captureTimestamps.delete(tabId);
 });
 

@@ -24,6 +24,7 @@ let frames: FakeFrame[] = [];
 let onMessage: (msg: unknown, sender: unknown) => Promise<BgResponse> | undefined;
 let onTabUpdated: (tabId: number, changeInfo: { status?: string; url?: string }, tab: { id: number; active: boolean; url: string }) => void;
 let onTabRemoved: (tabId: number) => void;
+let onCommitted: (details: { tabId: number; frameId: number; url?: string }) => void;
 
 const event = () => ({ addListener: vi.fn() });
 
@@ -58,6 +59,7 @@ function fakeBrowser() {
       getAllFrames: async () => frames,
       getFrame: async ({ frameId }: { frameId: number }) =>
         frames.find((f) => f.frameId === frameId) ?? null,
+      onCommitted: { addListener: (cb: typeof onCommitted) => (onCommitted = cb) },
     },
     windows: { WINDOW_ID_NONE: -1, onFocusChanged: event() },
     commands: { onCommand: event() },
@@ -95,6 +97,8 @@ describe('background request handling', () => {
 
   beforeEach(() => {
     server.received.length = 0;
+    server.silent.clear();
+    delete server.replies['get-databasehash'];
     server.logins = [{ uuid: 'u1', name: 'Bank', login: 'alice', password: 'secret' }];
     sendToTab.mockReset().mockResolvedValue(false);
     sessionStore.clear();
@@ -108,6 +112,7 @@ describe('background request handling', () => {
       { frameId: 5, parentFrameId: 3, url: `${BANK}/nested` },
     ];
     onTabRemoved(TAB);
+    onTabRemoved(TAB + 1);
   });
 
   it.each([
@@ -347,18 +352,123 @@ describe('background request handling', () => {
     expect((await send({ type: 'PASSKEYS_GET', publicKey: cyclic, userActivated: true }, page(`${BANK}/login`))).ok).toBe(false);
     expect(server.received).toHaveLength(0);
 
-    // Unprompted GET allowed once per (tabId, origin), not bypassed by same-origin pushState URL update, reset on loading
+    // Unprompted GET allowed once per (tabId, origin), not bypassed by pushState/hashchange
+    // (Chromium emits `{ status: 'loading', url }`) or subframe commits; reset only on frame 0 commit.
     expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(true);
     onTabUpdated(TAB, { url: `${BANK}/step-2` }, { id: TAB, active: true, url: `${BANK}/step-2` });
     expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/step-2`))).ok).toBe(false);
-    onTabUpdated(TAB, { status: 'loading' }, { id: TAB, active: true, url: `${BANK}/login` });
+    onTabUpdated(TAB, { status: 'loading', url: `${BANK}/step-3` }, { id: TAB, active: true, url: `${BANK}/step-3` });
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/step-3`))).ok).toBe(false);
+    onTabUpdated(TAB, { status: 'loading' }, { id: TAB, active: true, url: `${BANK}/step-3` });
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/step-3`))).ok).toBe(false);
+    onCommitted({ tabId: TAB, frameId: 3, url: `${BANK}/embedded-login` });
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/step-3`))).ok).toBe(false);
+    onCommitted({ tabId: TAB, frameId: 0, url: `${BANK}/login` });
     expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(true);
 
-    // Concurrent in-flight passkey requests are serialized / rejected
+    // Concurrent in-flight passkey requests on the same tab are rejected
     const p1 = send(msg, page(`${BANK}/login`));
     const p2 = send(msg, page(`${BANK}/login`));
     const [r1, r2] = await Promise.all([p1, p2]);
     expect(Number(r1.ok) + Number(r2.ok)).toBe(1);
     expect(r1.ok ? r2.ok : r1.ok).toBe(false);
+  });
+
+  it('scopes passkey in-flight tracking per tab and releases on navigation or close without clobbering newer requests', async () => {
+    server.silent.add('passkeys-get');
+    const msg: BgRequest = { type: 'PASSKEYS_GET', publicKey: {}, userActivated: true };
+    const tab2Sender = { id: EXT_ID, url: `${BANK}/login`, origin: BANK, frameId: 0, tab: { id: TAB + 1, active: true } };
+
+    // Start unanswered request on TAB; same tab rejects a second request
+    const pTab1 = send(msg, page(`${BANK}/login`));
+    await vi.waitFor(() => expect(server.received.filter((m) => m.action === 'passkeys-get')).toHaveLength(1));
+    expect(await send(msg, page(`${BANK}/login`))).toMatchObject({
+      ok: false,
+      error: 'Another passkey request is already in progress',
+    });
+
+    // Another active tab can still issue a passkey request while TAB waits (queued in native-client)
+    const pTab2 = send(msg, tab2Sender);
+    // Give the handler a tick to enter passkeyInFlightTabs
+    await Promise.resolve();
+    expect(await send(msg, tab2Sender)).toMatchObject({
+      ok: false,
+      error: 'Another passkey request is already in progress',
+    });
+
+    // Frame-0 commit on TAB releases TAB's lock so a replacement request can start; TAB+1 stays locked
+    onCommitted({ tabId: TAB, frameId: 0, url: `${BANK}/after-nav` });
+    const pTab1New = send(msg, page(`${BANK}/after-nav`));
+    await Promise.resolve();
+    expect(await send(msg, tab2Sender)).toMatchObject({
+      ok: false,
+      error: 'Another passkey request is already in progress',
+    });
+
+    // Closing TAB+1 releases its lock independently
+    onTabRemoved(TAB + 1);
+    const pTab2New = send(msg, tab2Sender);
+
+    // Let queued requests complete via normal replies once the silent head request is answered
+    server.silent.clear();
+    server.replies['passkeys-get'] = { response: { id: 'cred' } };
+    server.answerSilent('passkeys-get', { response: { id: 'cred-1' } });
+    await expect(pTab1).resolves.toEqual({ ok: true, data: { id: 'cred-1' } });
+    await expect(pTab2).resolves.toEqual({ ok: true, data: { id: 'cred' } });
+    await expect(pTab1New).resolves.toEqual({ ok: true, data: { id: 'cred' } });
+    await expect(pTab2New).resolves.toEqual({ ok: true, data: { id: 'cred' } });
+
+    // Confirm stale finally did not leave either tab locked after completion
+    expect((await send(msg, page(`${BANK}/after-nav`))).ok).toBe(true);
+    expect((await send(msg, tab2Sender)).ok).toBe(true);
+  });
+
+  it('runs lock cleanup when performWake transitions to locked and drops captures while locked', async () => {
+    await send({ type: 'SECRET_COPIED', value: 'pw-wake-clear' }, popup);
+    expect(sessionStore.size).toBe(1);
+    await send(
+      {
+        type: 'CAPTURE_SUBMITTED_LOGIN',
+        url: `${BANK}/login`,
+        submitUrl: `${BANK}/login`,
+        login: 'alice',
+        password: 'new-password',
+      },
+      page(`${BANK}/login`),
+    );
+    server.replies['passkeys-get'] = { response: { id: 'cred' } };
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(true);
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(false);
+
+    clearAlarm.mockClear();
+    server.replies['get-databasehash'] = { hash: '' };
+    const wakeRes = await send<{ phase: string }>({ type: 'WAKE' }, popup);
+    expect(wakeRes).toMatchObject({ ok: true, data: { phase: 'locked' } });
+
+    await vi.waitFor(() => expect(clearAlarm).toHaveBeenCalled());
+    expect(sessionStore.size).toBe(0);
+    expect(await send({ type: 'GET_PENDING_SAVE' }, page(`${BANK}/login`))).toEqual({ ok: true, data: null });
+
+    // Captures arriving while already locked must return null immediately without storing credentials
+    const lockedCapture = await send(
+      {
+        type: 'CAPTURE_SUBMITTED_LOGIN',
+        url: `${BANK}/login`,
+        submitUrl: `${BANK}/login`,
+        login: 'alice',
+        password: 'while-locked-password',
+      },
+      page(`${BANK}/login`),
+    );
+    expect(lockedCapture).toEqual({ ok: true, data: null });
+    expect(await send({ type: 'GET_PENDING_SAVE' }, page(`${BANK}/login`))).toEqual({ ok: true, data: null });
+
+    // Restore unlocked state so subsequent tests start ready
+    delete server.replies['get-databasehash'];
+    expect(await send<{ phase: string }>({ type: 'WAKE' }, popup)).toMatchObject({
+      ok: true,
+      data: { phase: 'ready' },
+    });
+    expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(true);
   });
 });

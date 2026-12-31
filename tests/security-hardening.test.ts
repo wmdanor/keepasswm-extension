@@ -1098,7 +1098,7 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       // Unclipped giant shadow must block
       expect(isInputAccessibleAtPoint(user)).toBe(false);
 
-      // Clipped on element itself by standard basic shapes must NOT falsely block
+      // Strictly zero-area clip-path shapes on the element itself must NOT falsely block
       for (const cp of [
         'inset(50%)',
         'rect(0px 10px 0px 10px)',
@@ -1106,7 +1106,8 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
         'circle(0px at 50% 50%)',
         'ellipse(0px 50px)',
         'polygon(0 0, 0 0, 0 0)',
-        'polygon(0 0, 10px 0, 10px 5px)',
+        'polygon(50% 0, 50% 100%, 50% 50%)',
+        'polygon(0 10px, 100% 10px, 50% 10px)',
       ]) {
         decoy.style.clipPath = cp;
         expect(isInputAccessibleAtPoint(user), cp).toBe(true);
@@ -1118,23 +1119,69 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       expect(isInputAccessibleAtPoint(user)).toBe(true);
       clipAncestor.style.clipPath = '';
 
-      // Unknown / complex clip-path fails conservatively (still blocks)
-      decoy.style.clipPath = 'url(#unknown-mask)';
-      expect(isInputAccessibleAtPoint(user)).toBe(false);
-      // Malformed 1-2 token polygon fails conservatively (still blocks)
-      decoy.style.clipPath = 'polygon(invalid, syntax)';
-      expect(isInputAccessibleAtPoint(user)).toBe(false);
+      // Unknown, malformed, or non-zero-area clip-paths fail conservatively (still block)
+      for (const cp of [
+        'url(#unknown-mask)',
+        'polygon(invalid, syntax)',
+        'polygon(0 0, 10px 0, 10px 5px)',
+        'inset(0px 10px 0px 0px)',
+        'rect(0px, 10px, 0px, 10px)',
+        'ellipse(0px invalid)',
+        'ellipse(0px)',
+        'xywh(0px 0px 0px -10px)',
+      ]) {
+        decoy.style.clipPath = cp;
+        expect(isInputAccessibleAtPoint(user), cp).toBe(false);
+      }
 
-      // Transformed or zoomed elements do not rely on post-transform rect for non-invariant clip-path
+      // Rotated offset-path box with non-zero-area clip-path stays blocked; zero-area unblocks
+      decoy.style.setProperty('offset-path', 'path("M 0 0 L 200 200")');
       decoy.style.clipPath = 'polygon(0 0, 10px 0, 10px 5px)';
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+      decoy.style.clipPath = 'inset(50%)';
       expect(isInputAccessibleAtPoint(user)).toBe(true);
+      decoy.style.removeProperty('offset-path');
+
+      // Transformed element stays blocked on non-zero-area clip-path; zero-area still unblocks
+      decoy.style.clipPath = 'polygon(0 0, 10px 0, 10px 5px)';
       decoy.style.transform = 'scale(100)';
       expect(isInputAccessibleAtPoint(user)).toBe(false);
-      // Strictly transform-invariant zero-area clip-path still unblocks
       decoy.style.clipPath = 'inset(50%)';
       expect(isInputAccessibleAtPoint(user)).toBe(true);
       decoy.style.transform = '';
       decoy.style.clipPath = '';
+
+      // SVG cover under a scaled viewBox and SVG shape inside a clipped <g> must stay blocked
+      // for non-zero-area clip-paths, while zero-area clip-path still unblocks.
+      const svgCover = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svgCover.setAttribute('viewBox', '0 0 10 10');
+      svgCover.style.position = 'fixed';
+      svgCover.style.pointerEvents = 'none';
+      const svgGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      const svgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      svgRect.setAttribute('width', '10');
+      svgRect.setAttribute('height', '10');
+      svgRect.setAttribute('fill', 'rgb(255, 255, 255)');
+      svgGroup.appendChild(svgRect);
+      svgCover.appendChild(svgGroup);
+      document.body.appendChild(svgCover);
+      mockRect(svgCover, 400, 200, 50, 50);
+      mockRect(svgGroup, 400, 200, 50, 50);
+      mockRect(svgRect, 400, 200, 50, 50);
+      try {
+        // Temporarily disable decoy shadow so only SVG occlusion is evaluated
+        decoy.style.boxShadow = 'none';
+        svgRect.style.clipPath = 'polygon(0 0, 10px 0, 10px 5px)';
+        expect(isInputAccessibleAtPoint(user)).toBe(false);
+        svgRect.style.clipPath = '';
+        svgGroup.style.clipPath = 'inset(0px 10px 0px 0px)';
+        expect(isInputAccessibleAtPoint(user)).toBe(false);
+        svgGroup.style.clipPath = 'inset(50%)';
+        expect(isInputAccessibleAtPoint(user)).toBe(true);
+      } finally {
+        svgCover.remove();
+        decoy.style.boxShadow = '0 0 0 500px rgb(255, 255, 255)';
+      }
 
       // Stylesheet rules disabling outline must not cause unrelated elements to be indexed,
       // while var(...) references containing none/hidden as hyphenated segments MUST still be indexed.
