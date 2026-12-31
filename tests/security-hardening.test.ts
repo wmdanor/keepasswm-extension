@@ -771,4 +771,106 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       pass.remove();
     }
   });
+
+  it('allows decorative background layers behind positioned forms, soft blurred field shadows, and zero-scale pseudos while blocking foreground covers', () => {
+    // 1. Positioned outer wrapper with decorative pointer-events:none background layer before positioned <main>
+    const outer = document.createElement('div');
+    outer.style.position = 'relative';
+    const bgLayer = document.createElement('div');
+    bgLayer.style.position = 'absolute';
+    bgLayer.style.backgroundColor = 'rgb(238, 238, 255)';
+    bgLayer.style.pointerEvents = 'none';
+    const bgImg = document.createElement('img');
+    bgImg.style.pointerEvents = 'none';
+    bgLayer.appendChild(bgImg);
+
+    const main = document.createElement('main');
+    main.style.position = 'relative';
+    const user = document.createElement('input');
+    user.type = 'text';
+    user.style.boxShadow = '0px 7px 29px rgba(100, 100, 111, 0.2)';
+    const pass = document.createElement('input');
+    pass.type = 'password';
+    pass.style.boxShadow = '0px 7px 29px rgba(100, 100, 111, 0.2)';
+    main.appendChild(user);
+    main.appendChild(pass);
+
+    outer.appendChild(bgLayer);
+    outer.appendChild(main);
+    document.body.appendChild(outer);
+
+    mockRect(outer, 400, 260, 50, 50);
+    mockRect(bgLayer, 400, 260, 50, 50);
+    mockRect(bgImg, 400, 260, 50, 50);
+    mockRect(main, 320, 200, 80, 80);
+    mockRect(user, 220, 36, 100, 100);
+    mockRect(pass, 220, 36, 100, 144); // 8px gap between fields
+
+    const prevEfps = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+    Object.defineProperty(document, 'elementsFromPoint', {
+      configurable: true,
+      value: (_x: number, y: number) => [y < 140 ? user : pass, main, outer, document.body],
+    });
+
+    try {
+      const ok = checkInputsAccessible([user, pass]);
+      expect(ok.has(user)).toBe(true);
+      expect(ok.has(pass)).toBe(true);
+
+      // Focus glow shadow with 10px gap also keeps both fields accessible
+      user.style.boxShadow = '0px 0px 25px rgba(0, 123, 255, 0.5)';
+      mockRect(pass, 220, 36, 100, 146);
+      const okFocus = checkInputsAccessible([user, pass]);
+      expect(okFocus.has(user)).toBe(true);
+      expect(okFocus.has(pass)).toBe(true);
+
+      // Zero-scale pseudo-element (e.g. animated hover underline at scaleX(0)) does not block
+      const origGcs = window.getComputedStyle.bind(window);
+      const scaleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        if (el === main && pseudo === '::after') {
+          return {
+            content: '""',
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+            pointerEvents: 'none',
+            position: 'absolute',
+            top: '0px',
+            left: '0px',
+            right: '0px',
+            bottom: '0px',
+            width: '320px',
+            height: '200px',
+            backgroundColor: 'rgb(255, 255, 255)',
+            backgroundImage: 'none',
+            boxShadow: 'none',
+            outlineStyle: 'none',
+            outlineWidth: '0px',
+            transform: 'matrix(0, 0, 0, 1, 0, 0)',
+            getPropertyValue: () => '',
+          } as unknown as CSSStyleDeclaration;
+        }
+        return origGcs(el, pseudo);
+      });
+      try {
+        expect(isInputAccessibleAtPoint(user)).toBe(true);
+      } finally {
+        scaleSpy.mockRestore();
+      }
+
+      // A foreground pointer-events:none cover placed AFTER <main> inside the same wrapper MUST block
+      const fgCover = document.createElement('div');
+      fgCover.style.position = 'absolute';
+      fgCover.style.backgroundColor = 'rgb(255, 255, 255)';
+      fgCover.style.pointerEvents = 'none';
+      outer.appendChild(fgCover);
+      mockRect(fgCover, 400, 260, 50, 50);
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+      fgCover.remove();
+    } finally {
+      if (prevEfps) Object.defineProperty(document, 'elementsFromPoint', prevEfps);
+      else delete (document as unknown as Record<string, unknown>).elementsFromPoint;
+      outer.remove();
+    }
+  });
 });

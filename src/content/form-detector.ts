@@ -733,12 +733,16 @@ function getBoxShadowAlphaAtPoint(
 
   let alpha = 0;
   for (const layer of layers) {
+    // Near the outer edge of a CSS blur halo, Gaussian alpha drops to near zero;
+    // count only the dense inner quarter of the blur radius beyond spread, and halve
+    // alpha outside the solid spread core so soft field shadows do not block neighbors.
+    const blurReach = layer.blur * 0.25;
     if (layer.inset) {
       if (!insideBox) continue;
-      const innerLeft = rect.left + layer.offsetX + layer.spread + layer.blur;
-      const innerRight = rect.right + layer.offsetX - layer.spread - layer.blur;
-      const innerTop = rect.top + layer.offsetY + layer.spread + layer.blur;
-      const innerBottom = rect.bottom + layer.offsetY - layer.spread - layer.blur;
+      const innerLeft = rect.left + layer.offsetX + layer.spread + blurReach;
+      const innerRight = rect.right + layer.offsetX - layer.spread - blurReach;
+      const innerTop = rect.top + layer.offsetY + layer.spread + blurReach;
+      const innerBottom = rect.bottom + layer.offsetY - layer.spread - blurReach;
       if (
         innerLeft < innerRight &&
         innerTop < innerBottom &&
@@ -749,17 +753,34 @@ function getBoxShadowAlphaAtPoint(
       ) {
         continue;
       }
-      alpha = combineAlpha(alpha, layer.alpha);
+      const inSolidCore =
+        layer.blur === 0 ||
+        cx <= rect.left + layer.offsetX + layer.spread ||
+        cx >= rect.right + layer.offsetX - layer.spread ||
+        cy <= rect.top + layer.offsetY + layer.spread ||
+        cy >= rect.bottom + layer.offsetY - layer.spread;
+      alpha = combineAlpha(alpha, inSolidCore ? layer.alpha : layer.alpha * 0.5);
     } else {
       // Outset shadows are clipped out of the element's own border box.
       if (insideBox) continue;
-      const grow = layer.spread + layer.blur;
+      const grow = layer.spread + blurReach;
       const sLeft = rect.left + layer.offsetX - grow;
       const sRight = rect.right + layer.offsetX + grow;
       const sTop = rect.top + layer.offsetY - grow;
       const sBottom = rect.bottom + layer.offsetY + grow;
       if (sLeft < sRight && sTop < sBottom && cx >= sLeft && cx <= sRight && cy >= sTop && cy <= sBottom) {
-        alpha = combineAlpha(alpha, layer.alpha);
+        const coreLeft = rect.left + layer.offsetX - layer.spread;
+        const coreRight = rect.right + layer.offsetX + layer.spread;
+        const coreTop = rect.top + layer.offsetY - layer.spread;
+        const coreBottom = rect.bottom + layer.offsetY + layer.spread;
+        const inSolidCore =
+          layer.blur === 0 ||
+          (layer.spread > 0 &&
+            cx >= coreLeft &&
+            cx <= coreRight &&
+            cy >= coreTop &&
+            cy <= coreBottom);
+        alpha = combineAlpha(alpha, inSolidCore ? layer.alpha : layer.alpha * 0.5);
       }
     }
     if (alpha >= 1) return 1;
@@ -850,17 +871,64 @@ function getBoxPaintAlphaAtPoint(
   return alpha;
 }
 
-// ---- Pseudo-Element Discovery & Simple Box Geometry ----
+// ---- Stylesheet Candidate Discovery & Simple Pseudo Geometry ----
 
-interface RootPseudoHosts {
+interface RootStylesheetCandidates {
   beforeHosts: Set<Element>;
   afterHosts: Set<Element>;
+  outsetHosts: Set<Element>;
   fallbackScan: boolean;
 }
 
-function collectPseudoHosts(root: Document | ShadowRoot): RootPseudoHosts {
+function isZeroScaleTransform(style: CSSStyleDeclaration): boolean {
+  const scaleProp = style.getPropertyValue('scale').trim().toLowerCase();
+  if (scaleProp && scaleProp !== 'none') {
+    for (const tok of scaleProp.split(/\s+/)) {
+      const val = Number.parseFloat(tok);
+      if (Number.isFinite(val) && val === 0) return true;
+    }
+  }
+  const t = (style.transform || '').trim().toLowerCase();
+  if (!t || t === 'none') return false;
+  const m2d = t.match(/^matrix\(([^)]+)\)$/);
+  if (m2d) {
+    const n = m2d[1]!.split(',').map((s) => Number.parseFloat(s.trim()));
+    if (n.length === 6 && n.every(Number.isFinite)) {
+      return (n[0] === 0 && n[1] === 0) || (n[2] === 0 && n[3] === 0);
+    }
+  }
+  const m3d = t.match(/^matrix3d\(([^)]+)\)$/);
+  if (m3d) {
+    const n = m3d[1]!.split(',').map((s) => Number.parseFloat(s.trim()));
+    if (n.length === 16 && n.every(Number.isFinite)) {
+      return (
+        (n[0] === 0 && n[1] === 0 && n[2] === 0) ||
+        (n[4] === 0 && n[5] === 0 && n[6] === 0)
+      );
+    }
+  }
+  return /\bscale(?:[xy]|3d)?\(\s*(?:0+(?:\.0+)?%?)\s*(?:[,)]|$)|\bscale(?:3d)?\([^,)]+,\s*(?:0+(?:\.0+)?%?)\s*[,)]/i.test(
+    t,
+  );
+}
+
+function resolveNestedSelector(parentSel: string, childSel: string): string {
+  if (!parentSel) return childSel;
+  const parentParts = splitTopLevelCommas(parentSel, true);
+  const childParts = splitTopLevelCommas(childSel, true);
+  const combined: string[] = [];
+  for (const p of parentParts) {
+    for (const c of childParts) {
+      combined.push(c.includes('&') ? c.replace(/&/g, p) : `${p} ${c}`);
+    }
+  }
+  return combined.join(', ');
+}
+
+function collectStylesheetCandidates(root: Document | ShadowRoot): RootStylesheetCandidates {
   const beforeHosts = new Set<Element>();
   const afterHosts = new Set<Element>();
+  const outsetHosts = new Set<Element>();
   let fallbackScan = false;
 
   const sheets: CSSStyleSheet[] = [];
@@ -885,33 +953,78 @@ function collectPseudoHosts(root: Document | ShadowRoot): RootPseudoHosts {
     pushSheetList(GET_SHADOW_ADOPTED_STYLESHEETS, root.adoptedStyleSheets);
   }
 
-  const walkRules = (rules: CSSRuleList): void => {
+  const visitedSheets = new Set<CSSStyleSheet>();
+
+  const walkRules = (rules: CSSRuleList, parentSel = ''): void => {
     for (let i = 0; i < rules.length; i++) {
       const rule = rules[i];
       if (!rule) continue;
-      if ('selectorText' in rule && 'style' in rule) {
-        const styleRule = rule as CSSStyleRule;
-        const selText = styleRule.selectorText || '';
-        if (!/:(?:before|after)\b/i.test(selText)) continue;
-        const contentVal = styleRule.style?.getPropertyValue?.('content')?.trim().toLowerCase() ?? '';
-        if (contentVal === 'none' || contentVal === 'normal') continue;
-        for (const rawSel of splitTopLevelCommas(selText, true)) {
-          const m = rawSel.match(/^(.*?)::?(before|after)$/i);
-          if (!m) {
-            if (/:(?:before|after)\b/i.test(rawSel)) fallbackScan = true;
-            continue;
+      if ('styleSheet' in rule) {
+        try {
+          const imported = (rule as CSSImportRule).styleSheet;
+          if (imported && !visitedSheets.has(imported)) {
+            visitedSheets.add(imported);
+            walkRules(imported.cssRules, '');
           }
-          const hostSel = (m[1] || '*').trim() || '*';
-          const bucket = m[2]!.toLowerCase() === 'before' ? beforeHosts : afterHosts;
+        } catch {
+          fallbackScan = true;
+        }
+      } else if ('selectorText' in rule && 'style' in rule) {
+        const styleRule = rule as CSSStyleRule;
+        const effectiveSel = resolveNestedSelector(parentSel, styleRule.selectorText || '');
+        const styleDecl = styleRule.style;
+
+        if (/:(?:before|after)\b/i.test(effectiveSel)) {
+          const contentVal = styleDecl?.getPropertyValue?.('content')?.trim().toLowerCase() ?? '';
+          if (contentVal !== 'none' && contentVal !== 'normal') {
+            for (const rawSel of splitTopLevelCommas(effectiveSel, true)) {
+              const m = rawSel.match(/^(.*?)::?(before|after)$/i);
+              if (!m) {
+                if (/:(?:before|after)\b/i.test(rawSel)) fallbackScan = true;
+                continue;
+              }
+              const hostSel = (m[1] || '*').trim() || '*';
+              const bucket = m[2]!.toLowerCase() === 'before' ? beforeHosts : afterHosts;
+              try {
+                for (const el of safeQuerySelectorAll(root, hostSel)) bucket.add(el);
+              } catch {
+                fallbackScan = true;
+              }
+            }
+          }
+        }
+
+        const bs = styleDecl?.getPropertyValue?.('box-shadow')?.trim().toLowerCase() ?? '';
+        const os = styleDecl?.getPropertyValue?.('outline-style')?.trim().toLowerCase() ?? '';
+        const ow = styleDecl?.getPropertyValue?.('outline-width')?.trim().toLowerCase() ?? '';
+        const ol = styleDecl?.getPropertyValue?.('outline')?.trim().toLowerCase() ?? '';
+        const hasOutsetPaint =
+          (Boolean(bs) && bs !== 'none' && bs !== 'initial' && bs !== 'unset') ||
+          (Boolean(os) && os !== 'none' && os !== 'hidden' && os !== 'initial' && os !== 'unset') ||
+          (Boolean(ow) && ow !== '0px' && ow !== '0') ||
+          (Boolean(ol) && ol !== 'none' && ol !== '0' && ol !== '0px');
+        if (hasOutsetPaint && effectiveSel) {
+          for (const rawSel of splitTopLevelCommas(effectiveSel, true)) {
+            if (/::/.test(rawSel) || /:(?:before|after)\b/i.test(rawSel)) continue;
+            try {
+              for (const el of safeQuerySelectorAll(root, rawSel)) outsetHosts.add(el);
+            } catch {
+              // Ignore non-queryable pseudo selectors
+            }
+          }
+        }
+
+        if ('cssRules' in styleRule) {
           try {
-            for (const el of safeQuerySelectorAll(root, hostSel)) bucket.add(el);
+            const nested = (styleRule as unknown as { cssRules?: CSSRuleList }).cssRules;
+            if (nested && nested.length > 0) walkRules(nested, effectiveSel);
           } catch {
             fallbackScan = true;
           }
         }
       } else if ('cssRules' in rule) {
         try {
-          walkRules((rule as CSSGroupingRule).cssRules);
+          walkRules((rule as CSSGroupingRule).cssRules, parentSel);
         } catch {
           fallbackScan = true;
         }
@@ -920,13 +1033,15 @@ function collectPseudoHosts(root: Document | ShadowRoot): RootPseudoHosts {
   };
 
   for (const sheet of sheets) {
+    if (visitedSheets.has(sheet)) continue;
+    visitedSheets.add(sheet);
     try {
       walkRules(sheet.cssRules);
     } catch {
       fallbackScan = true;
     }
   }
-  return { beforeHosts, afterHosts, fallbackScan };
+  return { beforeHosts, afterHosts, outsetHosts, fallbackScan };
 }
 
 function createsFixedContainingBlock(style: CSSStyleDeclaration): boolean {
@@ -1344,6 +1459,15 @@ function compareLayerOrder(
   return !targetLayer && isFollowing;
 }
 
+function lowestCommonFlatAncestor(a: Element, b: Element): Element | null {
+  const aChain = flatAncestorChain(a);
+  const bChain = flatAncestorChain(b);
+  let i = 0;
+  const maxLen = Math.min(aChain.length, bChain.length);
+  while (i < maxLen && isSameElement(aChain[i]!, bChain[i]!)) i++;
+  return i > 0 ? aChain[i - 1]! : null;
+}
+
 function paintsAboveInSharedContext(
   targetChain: StackingNode[],
   cover: Element,
@@ -1356,8 +1480,11 @@ function paintsAboveInSharedContext(
     shared++;
   }
   const sharedEl = targetChain[shared]!.el;
-  const tNode = liftToPositionedLayer(targetChain[Math.min(shared + 1, targetChain.length - 1)]!, sharedEl);
-  const cNode = liftToPositionedLayer(coverChain[Math.min(shared + 1, coverChain.length - 1)]!, sharedEl);
+  const tSub = targetChain[Math.min(shared + 1, targetChain.length - 1)]!;
+  const cSub = coverChain[Math.min(shared + 1, coverChain.length - 1)]!;
+  const lca = lowestCommonFlatAncestor(tSub.el, cSub.el);
+  const tNode = liftToPositionedLayer(tSub, sharedEl, lca);
+  const cNode = liftToPositionedLayer(cSub, sharedEl, lca);
   return compareLayerOrder(cNode, tNode, isCoverFollowingInTree(tNode.el, cNode.el), false);
 }
 
@@ -1401,19 +1528,16 @@ function pseudoPaintsAboveTarget(
     shared++;
   }
   const sharedEl = targetChain[shared]!.el;
-  const tNode = liftToPositionedLayer(
-    targetChain[Math.min(shared + 1, targetChain.length - 1)]!,
-    sharedEl,
-    hostIsAncestor ? host : null,
-  );
+  const tSub = targetChain[Math.min(shared + 1, targetChain.length - 1)]!;
   const cIdx = Math.min(shared + 1, pseudoChain.length - 1);
+  const cSub = pseudoChain[cIdx]!;
+  const lca = hostIsAncestor ? host : lowestCommonFlatAncestor(tSub.el, cSub.el);
+  const tNode = liftToPositionedLayer(tSub, sharedEl, lca);
   let cIsPseudoLeaf = cIdx === pseudoChain.length - 1;
-  let cNode = cIsPseudoLeaf
-    ? pseudoChain[cIdx]!
-    : liftToPositionedLayer(pseudoChain[cIdx]!, sharedEl);
+  let cNode = cIsPseudoLeaf ? cSub : liftToPositionedLayer(cSub, sharedEl, lca);
 
   if (cIsPseudoLeaf && !hostIsAncestor && !createsStackingLayer(host, pseudoStyle, true)) {
-    const liftedHost = liftToPositionedLayer({ el: host, style: hostStyle }, sharedEl);
+    const liftedHost = liftToPositionedLayer({ el: host, style: hostStyle }, sharedEl, lca);
     if (createsStackingLayer(liftedHost.el, liftedHost.style)) {
       cNode = liftedHost;
       cIsPseudoLeaf = false;
@@ -1656,7 +1780,7 @@ function scanNonHitTestedCovers(
   };
 
   for (const searchRoot of roots) {
-    const { beforeHosts, afterHosts, fallbackScan } = collectPseudoHosts(searchRoot);
+    const { beforeHosts, afterHosts, outsetHosts, fallbackScan } = collectStylesheetCandidates(searchRoot);
     let fallbackZeroPseudoBudget = 200;
 
     const stack: Element[] = [];
@@ -1688,6 +1812,10 @@ function scanNonHitTestedCovers(
         rect.bottom >= minY - 4 && rect.top <= maxY + 4;
       const isTinyOrZeroBox = rect.width <= 4 || rect.height <= 4;
       const isSvgShape = SVG_SHAPE_TAGS.has(tag);
+      const rawInlineStyle = safeGetAttribute(el, 'style');
+      const checkOutset =
+        outsetHosts.has(el) ||
+        (rawInlineStyle !== null && /box-shadow|outline/i.test(rawInlineStyle));
 
       let checkBefore = overlapsTargets || beforeHosts.has(el);
       let checkAfter = overlapsTargets || afterHosts.has(el);
@@ -1697,7 +1825,7 @@ function scanNonHitTestedCovers(
         checkAfter = true;
       }
 
-      if (!overlapsTargets && !isTinyOrZeroBox && !isSvgShape && !checkBefore && !checkAfter) {
+      if (!overlapsTargets && !isTinyOrZeroBox && !isSvgShape && !checkOutset && !checkBefore && !checkAfter) {
         continue;
       }
 
@@ -1712,7 +1840,7 @@ function scanNonHitTestedCovers(
 
       // 1. Check element's own box paint
       if (
-        (overlapsTargets || isTinyOrZeroBox || isSvgShape) &&
+        (overlapsTargets || isTinyOrZeroBox || isSvgShape || checkOutset) &&
         elStyle.display !== 'contents' &&
         elStyle.visibility !== 'hidden' &&
         elStyle.visibility !== 'collapse'
@@ -1771,6 +1899,7 @@ function scanNonHitTestedCovers(
           const content = (ps?.content || '').trim();
           if (!content || content === 'none' || content === 'normal') continue;
           if (ps.display === 'none' || ps.visibility === 'hidden' || ps.visibility === 'collapse') continue;
+          if (isZeroScaleTransform(ps)) continue;
           const psOpacity = elOpacity * parseOpacity(ps.opacity);
           if (psOpacity <= 0 || !hasAnyStylePaint(ps, 2)) continue;
 

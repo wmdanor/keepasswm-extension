@@ -327,22 +327,53 @@ const PAGES: Record<string, string> = {
         transform-style: preserve-3d;
         background: #ffffff;
       }
+      .page-shell {
+        position: relative;
+        padding: 16px;
+        border-radius: 10px;
+      }
+      .decor-bg {
+        position: absolute;
+        inset: 0;
+        background: #eef2ff;
+        pointer-events: none;
+        border-radius: 10px;
+      }
+      .page-shell main {
+        position: relative;
+      }
+      .page-shell main::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: #2563eb;
+        pointer-events: none;
+        transform: scale(0);
+      }
+      #styled-form input {
+        box-shadow: 0 7px 29px rgba(100, 100, 111, 0.2);
+      }
     </style>
     <h1>Styled Sign In</h1>
-    <form id="styled-form" method="POST" action="/dashboard">
-      <div class="tw-outline-wrap">
-        <label class="placeholder-wrap mui-field">
-          <span class="fake-ph">Username</span>
-          <input id="styled-user" name="username" type="text" autocomplete="username" />
-        </label>
-        <div class="focus-tint" aria-hidden="true"></div>
-      </div>
-      <div class="tw-outline-outset floating-wrap mui-field">
-        <label for="styled-pass"><mat-label>Password</mat-label></label>
-        <input id="styled-pass" name="password" type="password" autocomplete="current-password" />
-      </div>
-      <button id="styled-submit" type="submit">Sign In</button>
-    </form>
+    <div class="page-shell">
+      <div class="decor-bg" aria-hidden="true"></div>
+      <main>
+        <form id="styled-form" method="POST" action="/dashboard">
+          <div class="tw-outline-wrap">
+            <label class="placeholder-wrap mui-field">
+              <span class="fake-ph">Username</span>
+              <input id="styled-user" name="username" type="text" autocomplete="username" />
+            </label>
+            <div class="focus-tint" aria-hidden="true"></div>
+          </div>
+          <div class="tw-outline-outset floating-wrap mui-field">
+            <label for="styled-pass"><mat-label>Password</mat-label></label>
+            <input id="styled-pass" name="password" type="password" autocomplete="current-password" />
+          </div>
+          <button id="styled-submit" type="submit">Sign In</button>
+        </form>
+      </main>
+    </div>
     <div class="card-3d" aria-hidden="true"><p>3D card</p></div>
     <div class="flip-3d" aria-hidden="true"><p>3D flip carousel</p></div>
     <i class="rotated-chevron" aria-hidden="true"></i>
