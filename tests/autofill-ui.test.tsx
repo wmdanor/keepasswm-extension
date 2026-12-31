@@ -401,6 +401,21 @@ describe('ShadowOverlayHost & OverlayApp (autofill-ui)', () => {
     expect(callbacks.onSelectEntry).not.toHaveBeenCalled();
     trustedClick(items[0]!);
     expect(callbacks.onSelectEntry).toHaveBeenCalledWith(SAMPLE_ENTRIES[0], field);
+
+    // Popover notice explains when inline autofill is paused (e.g. inside a page modal dialog)
+    overlay.renderState(
+      makeState({
+        fields: [field],
+        activeField: field,
+        popoverOpen: true,
+        entries: SAMPLE_ENTRIES,
+        popoverNotice: 'Use the KeePassWM toolbar button instead.',
+      }),
+      callbacks,
+    );
+    expect(capturedShadow!.querySelector('.kp-pop-notice')?.textContent).toContain(
+      'Use the KeePassWM toolbar button instead.',
+    );
   });
 
   it('flips popover above the input when near the bottom of the viewport', () => {

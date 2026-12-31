@@ -33,6 +33,7 @@ export interface OverlayState {
   pendingSave: PendingSavePrompt | null;
   savingPending: boolean;
   saveError: string | null;
+  popoverNotice?: string | null;
   activeIndex: number;
 }
 
@@ -199,6 +200,12 @@ function OverlayApp({
               ✕
             </button>
           </div>
+
+          {state.popoverNotice && (
+            <div class="kp-pop-notice" role="status">
+              {state.popoverNotice}
+            </div>
+          )}
 
           {phase === 'locked' && (
             <div class="kp-cta-row">

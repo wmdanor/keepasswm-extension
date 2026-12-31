@@ -224,7 +224,29 @@ const PAGES: Record<string, string> = {
   '/styled-login': htmlPage(
     'Styled Login Fixture',
     `<style>
-      .placeholder-wrap { position: relative; display: block; }
+      body { perspective: 1000px; }
+      .tw-outline-wrap {
+        position: relative;
+        display: block;
+        border-radius: 6px;
+        outline: 2px solid #2563eb;
+        outline-offset: -2px;
+      }
+      .tw-outline-outset {
+        position: relative;
+        display: block;
+        border-radius: 8px;
+        outline: 2px solid #64748b;
+        outline-offset: 2px;
+        margin-top: 8px;
+      }
+      .focus-tint {
+        position: absolute;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.08);
+        pointer-events: none;
+        border-radius: 6px;
+      }
       .placeholder-wrap .fake-ph {
         position: absolute;
         left: 8px;
@@ -235,7 +257,6 @@ const PAGES: Record<string, string> = {
         color: #64748b;
         pointer-events: none;
       }
-      .floating-wrap { position: relative; margin-top: 8px; }
       .floating-wrap label {
         position: absolute;
         inset: 0;
@@ -285,19 +306,45 @@ const PAGES: Record<string, string> = {
         border-right: 2px solid #334155;
         border-bottom: 2px solid #334155;
       }
+      .card-3d {
+        position: fixed;
+        top: 32px;
+        left: 620px;
+        width: 200px;
+        height: 110px;
+        transform: rotateX(1deg);
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+        background: #ffffff;
+        padding: 12px;
+      }
+      .flip-3d {
+        position: fixed;
+        top: 180px;
+        left: 620px;
+        width: 200px;
+        height: 110px;
+        transform: rotateY(180deg);
+        transform-style: preserve-3d;
+        background: #ffffff;
+      }
     </style>
     <h1>Styled Sign In</h1>
     <form id="styled-form" method="POST" action="/dashboard">
-      <label class="placeholder-wrap mui-field">
-        <span class="fake-ph">Username</span>
-        <input id="styled-user" name="username" type="text" autocomplete="username" />
-      </label>
-      <div class="floating-wrap mui-field">
+      <div class="tw-outline-wrap">
+        <label class="placeholder-wrap mui-field">
+          <span class="fake-ph">Username</span>
+          <input id="styled-user" name="username" type="text" autocomplete="username" />
+        </label>
+        <div class="focus-tint" aria-hidden="true"></div>
+      </div>
+      <div class="tw-outline-outset floating-wrap mui-field">
         <label for="styled-pass"><mat-label>Password</mat-label></label>
         <input id="styled-pass" name="password" type="password" autocomplete="current-password" />
       </div>
       <button id="styled-submit" type="submit">Sign In</button>
     </form>
+    <div class="card-3d" aria-hidden="true"><p>3D card</p></div>
+    <div class="flip-3d" aria-hidden="true"><p>3D flip carousel</p></div>
     <i class="rotated-chevron" aria-hidden="true"></i>
     <span class="rotated-diamond" aria-hidden="true"></span>
     <script>

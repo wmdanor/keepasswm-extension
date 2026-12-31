@@ -406,6 +406,17 @@ input {
   font-size: 12px;
 }
 
+.kp-pop-notice {
+  margin: 0 10px 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--kp-border);
+  background: var(--kp-bg-elevated);
+  color: var(--kp-text-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
 .kp-save-actions {
   display: flex;
   align-items: center;

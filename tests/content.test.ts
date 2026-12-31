@@ -241,14 +241,17 @@ it('guards Unlock, Reconnect, and Associate CTAs against hasty clicks before MIN
   overlay.callbacks!.onClosePopover();
 });
 
-it('requires continuous overlay presentation across the reaction window before filling', async () => {
+it('requires continuous overlay presentation across the reaction window before filling and shows a notice while paused', async () => {
   try {
     await openPopover(username);
-    // Interrupting presentation resets the reaction window even after presentation resumes
+    expect(overlay.state?.popoverNotice ?? null).toBeNull();
+    // Interrupting presentation shows the user-facing pause notice and resets the reaction window
     overlay.presented = false;
     await vi.advanceTimersByTimeAsync(100);
+    expect(overlay.state?.popoverNotice).toContain('toolbar button');
     overlay.presented = true;
     await vi.advanceTimersByTimeAsync(100);
+    expect(overlay.state?.popoverNotice ?? null).toBeNull();
 
     overlay.callbacks!.onSelectEntry(entry, overlay.state!.activeField!);
     expect(username.value).toBe('');

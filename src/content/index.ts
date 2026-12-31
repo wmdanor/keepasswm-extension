@@ -45,6 +45,7 @@ let state: OverlayState = {
   pendingSave: null,
   savingPending: false,
   saveError: null,
+  popoverNotice: null,
   activeIndex: 0,
 };
 
@@ -58,13 +59,17 @@ let lastPopoverAnchor: { top: number; left: number; width: number } | null = nul
 /** How long the overlay and target fields must stay continuously visible before an action counts. */
 const MIN_REACTION_MS = 350;
 const PRESENTATION_SAMPLE_MS = 50;
-const MAX_OVERLAY_SAMPLE_GAP_MS = 180;
-const MAX_INPUT_SAMPLE_GAP_MS = 300;
+const MIN_INPUT_SAMPLE_MS = 100;
+const MAX_OVERLAY_PACE_MS = 120;
+const MAX_INPUT_PACE_MS = 250;
+const POPOVER_BLOCKED_NOTICE =
+  'Inline autofill is paused while a page dialog or overlay is open. Use the KeePassWM toolbar button instead.';
 
 let popoverChangedAt = 0;
 let saveCardShownAt = 0;
 let lastOverlaySampleAt = 0;
 let lastOverlayPresented = false;
+let lastOverlayScanDurationMs = 0;
 let lastInputSampleAt = 0;
 let lastInputScanDurationMs = 0;
 let lastPointerDownSampleAt = 0;
@@ -72,6 +77,28 @@ let inputVisibleSince = new WeakMap<HTMLInputElement, number>();
 let lastAccessibleInputs = new Set<HTMLInputElement>();
 let lastSampledEvent: Event | null = null;
 let monitorTimer: ReturnType<typeof setTimeout> | null = null;
+
+function getOverlayPaceMs(): number {
+  return Math.max(
+    PRESENTATION_SAMPLE_MS,
+    Math.min(MAX_OVERLAY_PACE_MS, Math.ceil(lastOverlayScanDurationMs * 4)),
+  );
+}
+
+function getInputPaceMs(): number {
+  return Math.max(
+    MIN_INPUT_SAMPLE_MS,
+    Math.min(MAX_INPUT_PACE_MS, Math.ceil(lastInputScanDurationMs * 6)),
+  );
+}
+
+function syncPopoverNotice(notice: string | null): void {
+  const next = state.popoverOpen ? notice : null;
+  if (state.popoverNotice !== next) {
+    state = { ...state, popoverNotice: next };
+    overlay.renderState(state, callbacks);
+  }
+}
 
 function collectGroupInputs(
   group: DetectedCredentialGroup | null,
@@ -98,6 +125,7 @@ function stopPresentationMonitor(): void {
   }
   lastOverlaySampleAt = 0;
   lastOverlayPresented = false;
+  lastOverlayScanDurationMs = 0;
   lastInputSampleAt = 0;
   lastInputScanDurationMs = 0;
   lastPointerDownSampleAt = 0;
@@ -148,21 +176,28 @@ function sampleOverlayPresentation(
     return false;
   }
   try {
-    if (lastOverlaySampleAt > 0 && now - lastOverlaySampleAt > MAX_OVERLAY_SAMPLE_GAP_MS) {
+    const maxOverlayGapMs = Math.max(180, getOverlayPaceMs() + 150);
+    if (lastOverlaySampleAt > 0 && now - lastOverlaySampleAt > maxOverlayGapMs) {
       popoverChangedAt = now;
       saveCardShownAt = now;
       inputVisibleSince = new WeakMap();
     }
 
+    const tOverlay = performance.now();
     const presented = overlay.isPresentedToUser();
+    lastOverlayScanDurationMs = performance.now() - tOverlay;
     const sampleTs = Date.now();
     if (!presented) {
       resetPresentationFailure(sampleTs);
+      syncPopoverNotice(POPOVER_BLOCKED_NOTICE);
       return false;
     }
 
+    syncPopoverNotice(null);
+
     if (checkInputs && state.popoverOpen && state.activeField) {
-      if (lastInputSampleAt > 0 && now - lastInputSampleAt > MAX_INPUT_SAMPLE_GAP_MS) {
+      const maxInputGapMs = Math.max(300, getInputPaceMs() + 200);
+      if (lastInputSampleAt > 0 && now - lastInputSampleAt > maxInputGapMs) {
         inputVisibleSince = new WeakMap();
       }
       const inputs = collectGroupInputs(state.activeField.group, state.activeField.input);
@@ -170,10 +205,6 @@ function sampleOverlayPresentation(
       const accessible = checkInputsAccessible(inputs, overlay.getHostElement());
       lastInputScanDurationMs = performance.now() - t0;
       recordInputAccessibilitySample(inputs, accessible, Date.now(), state.activeField.input);
-      if (!overlay.isPresentedToUser()) {
-        resetPresentationFailure(Date.now());
-        return false;
-      }
     }
 
     lastOverlaySampleAt = Date.now();
@@ -197,20 +228,17 @@ function ensurePresentationMonitor(): void {
     if (!state.popoverOpen && !state.pendingSave) return;
     try {
       const now = Date.now();
-      const inputPaceMs = Math.max(
-        PRESENTATION_SAMPLE_MS,
-        Math.min(150, Math.ceil(lastInputScanDurationMs * 2)),
-      );
+      const inputPaceMs = getInputPaceMs();
       const shouldCheckInputs =
         state.popoverOpen && (lastInputSampleAt === 0 || now - lastInputSampleAt >= inputPaceMs);
       sampleOverlayPresentation(now, shouldCheckInputs);
     } finally {
       if (state.popoverOpen || state.pendingSave) {
-        monitorTimer = setTimeout(tick, PRESENTATION_SAMPLE_MS);
+        monitorTimer = setTimeout(tick, getOverlayPaceMs());
       }
     }
   };
-  monitorTimer = setTimeout(tick, PRESENTATION_SAMPLE_MS);
+  monitorTimer = setTimeout(tick, getOverlayPaceMs());
 }
 
 function renderOverlay(): void {
@@ -239,6 +267,9 @@ function setState(
 ): void {
   const previous = state;
   state = { ...state, ...patch };
+  if (!state.popoverOpen) {
+    state.popoverNotice = null;
+  }
   if (state.status?.phase !== 'ready' && state.entries.length > 0) {
     // Do not keep logins around, or let the keyboard fill them, once the vault is locked
     state.entries = [];
@@ -668,7 +699,13 @@ function onWindowPreActionSample(event: Event): void {
     const now = Date.now();
     const skipDupMousedownScan =
       event.type === 'mousedown' && now - lastPointerDownSampleAt < 16;
-    sampleOverlayPresentation(now, state.popoverOpen && !skipDupMousedownScan, event);
+    const isNonFillKey =
+      event.type === 'keydown' && (event as KeyboardEvent).key !== 'Enter';
+    sampleOverlayPresentation(
+      now,
+      state.popoverOpen && !skipDupMousedownScan && !isNonFillKey,
+      event,
+    );
     if (event.type === 'pointerdown') {
       lastPointerDownSampleAt = Date.now();
     }

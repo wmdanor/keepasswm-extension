@@ -289,7 +289,7 @@ for (const target of selectedTargets()) {
       }, { label: 'Shadow DOM login autofill' });
     });
 
-    it('autofills styled forms with overlay placeholders, MUI pseudo underlines, and distant rotated icons, while blocking opaque covers', async () => {
+    it('autofills styled forms with rounded outlines, 3D CSS, subtle focus tints, overlay placeholders, MUI underlines, and rotated icons, while blocking opaque covers', async () => {
       const page = await session.newPage(`${fixtures.localhostUrl}/styled-login`);
       activePage = page;
       await waitForOverlayHost(page);
