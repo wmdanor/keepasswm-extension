@@ -1007,16 +1007,20 @@ function collectStylesheetCandidates(root: Document | ShadowRoot): RootStyleshee
         const os = styleDecl?.getPropertyValue?.('outline-style')?.trim().toLowerCase() ?? '';
         const ow = styleDecl?.getPropertyValue?.('outline-width')?.trim().toLowerCase() ?? '';
         const ol = styleDecl?.getPropertyValue?.('outline')?.trim().toLowerCase() ?? '';
-        const outlineDisabled =
-          os === 'none' || os === 'hidden' || /\b(?:none|hidden)\b/.test(ol);
+        const outlineHasVar = ol.includes('var(');
+        const outlineTokens = outlineHasVar ? [] : ol.split(/\s+/).filter(Boolean);
+        const outlineHasNoneToken =
+          !outlineHasVar && outlineTokens.some((t) => t === 'none' || t === 'hidden');
+        const outlineDisabled = os === 'none' || os === 'hidden' || outlineHasNoneToken;
         const hasOutlineShorthand =
           Boolean(ol) &&
-          ol !== 'none' &&
-          ol !== 'initial' &&
-          ol !== 'unset' &&
-          ol !== '0' &&
-          ol !== '0px' &&
-          !/\b(?:none|hidden)\b/.test(ol);
+          (outlineHasVar ||
+            (ol !== 'none' &&
+              ol !== 'initial' &&
+              ol !== 'unset' &&
+              ol !== '0' &&
+              ol !== '0px' &&
+              !outlineHasNoneToken));
         const hasOutsetPaint =
           (Boolean(bs) && bs !== 'none' && bs !== 'initial' && bs !== 'unset') ||
           (Boolean(os) && os !== 'none' && os !== 'hidden' && os !== 'initial' && os !== 'unset') ||
@@ -1265,6 +1269,75 @@ function getEffectiveSubtreeOpacity(
   return effectiveOpacity;
 }
 
+function hasTransformOrZoom(style: CSSStyleDeclaration): boolean {
+  const transform = (style.transform || '').trim().toLowerCase();
+  if (transform && transform !== 'none') return true;
+  for (const prop of ['rotate', 'scale', 'translate', 'perspective']) {
+    const val = (style.getPropertyValue?.(prop) || '').trim().toLowerCase();
+    if (val && val !== 'none') return true;
+  }
+  const zoom = (style.getPropertyValue?.('zoom') || '').trim().toLowerCase();
+  if (zoom && zoom !== '1' && zoom !== 'normal' && zoom !== '100%') return true;
+  return false;
+}
+
+function hasAnyTransformOrZoom(start: Element, startStyle: CSSStyleDeclaration): boolean {
+  const visited = new Set<Element>();
+  let cur: Element | null = start;
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const cs = cur === start ? startStyle : window.getComputedStyle(cur);
+    if (hasTransformOrZoom(cs)) return true;
+    cur = flatParentElement(cur);
+  }
+  return false;
+}
+
+function isZeroPercentOrLength(raw: string | undefined): boolean {
+  if (!raw) return false;
+  return /^0+(?:\.0+)?(?:px|%|vw|vh)?$/.test(raw.trim().toLowerCase());
+}
+
+function parsePercentValue(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const m = raw.trim().toLowerCase().match(/^([+-]?(?:\d+\.?\d*|\.\d+))%$/);
+  if (!m) return null;
+  const val = Number.parseFloat(m[1]!);
+  return Number.isFinite(val) ? val : null;
+}
+
+function isTransformInvariantZeroAreaClipPath(fn: string, body: string): boolean {
+  if (fn === 'circle') {
+    const radiusPart = body.split(/\s+at\s+/)[0]?.trim() ?? '';
+    return isZeroPercentOrLength(radiusPart);
+  }
+  if (fn === 'ellipse') {
+    const radiiPart = body.split(/\s+at\s+/)[0]?.trim() ?? '';
+    const parts = radiiPart.split(/\s+/).filter(Boolean);
+    if (parts.length < 1 || parts.length > 2) return false;
+    return isZeroPercentOrLength(parts[0]) || (parts.length === 2 && isZeroPercentOrLength(parts[1]));
+  }
+  if (fn === 'inset') {
+    const dims = body.replace(/\s+round\s+.*$/, '').trim();
+    const parts = dims.split(/\s+/).filter(Boolean);
+    if (parts.length < 1 || parts.length > 4) return false;
+    const top = parsePercentValue(parts[0]);
+    const right = parsePercentValue(parts[1] ?? parts[0]);
+    const bottom = parsePercentValue(parts[2] ?? parts[0]);
+    const left = parsePercentValue(parts[3] ?? parts[1] ?? parts[0]);
+    return (
+      (top !== null && bottom !== null && top + bottom >= 100) ||
+      (left !== null && right !== null && left + right >= 100)
+    );
+  }
+  if (fn === 'xywh') {
+    const dims = body.replace(/\s+round\s+.*$/, '').trim();
+    const parts = dims.split(/\s+/).filter(Boolean);
+    return parts.length === 4 && (isZeroPercentOrLength(parts[2]) || isZeroPercentOrLength(parts[3]));
+  }
+  return false;
+}
+
 function parseClipLength(raw: string | undefined, basis: number): number | null {
   if (!raw) return null;
   const token = raw.trim().toLowerCase();
@@ -1275,15 +1348,16 @@ function parseClipLength(raw: string | undefined, basis: number): number | null 
 
 /**
  * Conservatively checks whether `(cx, cy)` lies outside a CSS `clip-path` basic shape.
- * Returns `false` for unrecognized syntax or non-`border-box` geometry boxes so overlays
- * are never falsely ignored.
+ * Returns `false` for unrecognized syntax, non-`border-box` geometry boxes, or non-invariant
+ * shapes under CSS transforms/zoom so unclipped overlays are never falsely ignored.
  */
 function isPointClippedByClipPath(
-  rawClipPath: string | undefined,
-  rect: DOMRect,
+  el: Element,
+  elStyle: CSSStyleDeclaration,
   cx: number,
   cy: number,
 ): boolean {
+  const rawClipPath = elStyle.clipPath;
   if (!rawClipPath) return false;
   let cp = rawClipPath.trim().toLowerCase();
   if (!cp || cp === 'none') return false;
@@ -1292,6 +1366,12 @@ function isPointClippedByClipPath(
   if (!match) return false;
   const fn = match[1]!;
   const body = match[2]!.trim();
+
+  if (hasAnyTransformOrZoom(el, elStyle)) {
+    return isTransformInvariantZeroAreaClipPath(fn, body);
+  }
+
+  const rect = safeBoundingClientRect(el);
 
   if (fn === 'inset') {
     const dims = body.replace(/\s+round\s+.*$/, '').trim();
@@ -1369,7 +1449,7 @@ function isPointClippedByClipPath(
   if (fn === 'polygon') {
     const withoutRule = body.replace(/^(?:nonzero|evenodd)\s*,\s*/, '');
     const rawPts = withoutRule.split(',').map((s) => s.trim()).filter(Boolean);
-    if (rawPts.length < 3) return rawPts.length > 0;
+    if (rawPts.length === 0) return false;
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
@@ -1387,7 +1467,7 @@ function isPointClippedByClipPath(
       if (py < minY) minY = py;
       if (py > maxY) maxY = py;
     }
-    return minX >= maxX || minY >= maxY || cx < minX || cx > maxX || cy < minY || cy > maxY;
+    return rawPts.length < 3 || minX >= maxX || minY >= maxY || cx < minX || cx > maxX || cy < minY || cy > maxY;
   }
 
   return false;
@@ -1411,7 +1491,7 @@ function isClippedAwayFromPoint(
     el !== docEl &&
     el !== docBody &&
     elStyle.display !== 'contents' &&
-    isPointClippedByClipPath(elStyle.clipPath, safeBoundingClientRect(el), cx, cy)
+    isPointClippedByClipPath(el, elStyle, cx, cy)
   ) {
     return true;
   }
@@ -1434,7 +1514,7 @@ function isClippedAwayFromPoint(
     if (
       cur !== docEl &&
       cur !== docBody &&
-      isPointClippedByClipPath(curStyle.clipPath, safeBoundingClientRect(cur), cx, cy)
+      isPointClippedByClipPath(cur, curStyle, cx, cy)
     ) {
       return true;
     }

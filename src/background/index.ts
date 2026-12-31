@@ -49,6 +49,8 @@ const releasedEntries = new Map<number, Map<string, Set<string>>>();
 const unpromptedPasskeyGets = new Map<number, Set<string>>();
 /** Recent credential capture lookup timestamps per tab and origin. */
 const captureTimestamps = new Map<number, Map<string, number[]>>();
+const tabCloseGenerations = new Map<number, number>();
+let lockGeneration = 0;
 let passkeyInFlight = false;
 
 // The browser stops this script when it is idle, and an event can restart it before the settings are back
@@ -70,6 +72,7 @@ const client = new KeePassNativeClient({
     void handleStatusChanged(status);
   },
   onDatabaseLocked: () => {
+    lockGeneration++;
     pendingSaves.clear();
     tabMatchCounts.clear();
     releasedEntries.clear();
@@ -138,7 +141,12 @@ async function refreshActiveTabBadge(status = client.getStatus()): Promise<void>
 function recordCaptureAttempt(tabId: number, origin: string): boolean {
   const now = Date.now();
   const byOrigin = captureTimestamps.get(tabId) ?? new Map<string, number[]>();
-  const recent = (byOrigin.get(origin) ?? []).filter((ts) => now - ts < CAPTURE_RATE_WINDOW_MS);
+  for (const [k, timestamps] of byOrigin) {
+    const active = timestamps.filter((ts) => now - ts < CAPTURE_RATE_WINDOW_MS);
+    if (active.length === 0) byOrigin.delete(k);
+    else byOrigin.set(k, active);
+  }
+  const recent = byOrigin.get(origin) ?? [];
   if (recent.length >= CAPTURE_RATE_MAX) {
     byOrigin.set(origin, recent);
     captureTimestamps.set(tabId, byOrigin);
@@ -176,6 +184,8 @@ async function handleCaptureSubmittedLogin(
     throw new Error('Too many login save checks; please try again shortly');
   }
 
+  const startLockGen = lockGeneration;
+  const startTabGen = tabCloseGenerations.get(tabId) ?? 0;
   let existingUuid: string | undefined;
   let existingName: string | undefined;
   let isUpdate = false;
@@ -207,6 +217,11 @@ async function handleCaptureSubmittedLogin(
     }
   }
 
+  // Drop capture if the vault locked or tab closed while checking existing logins
+  if (lockGeneration !== startLockGen || (tabCloseGenerations.get(tabId) ?? 0) !== startTabGen) {
+    return null;
+  }
+
   const pending: PendingSaveCredential = {
     id: crypto.randomUUID(),
     tabId,
@@ -223,8 +238,9 @@ async function handleCaptureSubmittedLogin(
   };
 
   pendingSaves.set(tabId, pending);
+  const pendingId = pending.id;
   setTimeout(() => {
-    if (pendingSaves.get(tabId)?.id === pending.id) pendingSaves.delete(tabId);
+    if (pendingSaves.get(tabId)?.id === pendingId) pendingSaves.delete(tabId);
   }, PENDING_SAVE_TTL_MS);
   return pending;
 }
@@ -597,6 +613,7 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 browser.tabs.onRemoved.addListener((tabId) => {
+  tabCloseGenerations.set(tabId, (tabCloseGenerations.get(tabId) ?? 0) + 1);
   pendingSaves.delete(tabId);
   tabMatchCounts.delete(tabId);
   releasedEntries.delete(tabId);

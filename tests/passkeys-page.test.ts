@@ -69,10 +69,16 @@ describe('content/passkeys-page', () => {
     for (let i = 0; i < 65; i++) manyKeys[`k${i}`] = i;
     expect(() => sanitizePublicKeyOptions(manyKeys)).toThrow(/properties/i);
 
-    // Prototype-pollution keys are stripped
+    // Prototype-pollution keys are stripped and null-prototype objects are returned
     const clean = sanitizePublicKeyOptions(JSON.parse('{"__proto__":{"polluted":true},"rpId":"site.example"}'));
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.getPrototypeOf(clean)).toBeNull();
     expect(clean.rpId).toBe('site.example');
+
+    // Spoofed Symbol.toStringTag must not pass as an ArrayBuffer
+    const { isBufferSource } = await import('@shared/passkeys');
+    const spoofed = { [Symbol.toStringTag]: 'ArrayBuffer', byteLength: 99_999_999 };
+    expect(isBufferSource(spoofed)).toBe(false);
 
     // Page-world wrapper falls back cleanly to nativeGet without posting oversized buffers
     await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(12_289), rpId: 'site.example' } });

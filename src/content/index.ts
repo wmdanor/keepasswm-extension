@@ -912,7 +912,8 @@ document.addEventListener(
         (f.kind === 'password' || f.kind === 'new-password') &&
         f.input.value.length > 0 &&
         safeContains(f.group.container, btn) &&
-        isInputAccessibleAtPoint(f.input, overlay.getHostElement())
+        f.group.passwordField !== null &&
+        isInputAccessibleAtPoint(f.group.passwordField, overlay.getHostElement())
       ) {
         captureCredentialsFromGroup(f.group);
         break;

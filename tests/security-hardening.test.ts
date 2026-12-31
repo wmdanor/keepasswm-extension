@@ -1121,20 +1121,71 @@ describe('security hardening (Issue #7 / 1Leak & DOM clickjacking defenses)', ()
       // Unknown / complex clip-path fails conservatively (still blocks)
       decoy.style.clipPath = 'url(#unknown-mask)';
       expect(isInputAccessibleAtPoint(user)).toBe(false);
+      // Malformed 1-2 token polygon fails conservatively (still blocks)
+      decoy.style.clipPath = 'polygon(invalid, syntax)';
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+
+      // Transformed or zoomed elements do not rely on post-transform rect for non-invariant clip-path
+      decoy.style.clipPath = 'polygon(0 0, 10px 0, 10px 5px)';
+      expect(isInputAccessibleAtPoint(user)).toBe(true);
+      decoy.style.transform = 'scale(100)';
+      expect(isInputAccessibleAtPoint(user)).toBe(false);
+      // Strictly transform-invariant zero-area clip-path still unblocks
+      decoy.style.clipPath = 'inset(50%)';
+      expect(isInputAccessibleAtPoint(user)).toBe(true);
+      decoy.style.transform = '';
       decoy.style.clipPath = '';
 
-      // Stylesheet rules disabling outline must not cause unrelated elements to be indexed for outset paint
+      // Stylesheet rules disabling outline must not cause unrelated elements to be indexed,
+      // while var(...) references containing none/hidden as hyphenated segments MUST still be indexed.
+      const varSheet = {
+        cssRules: [
+          ...noopSheet.cssRules,
+          {
+            selectorText: '.outline-var-none',
+            style: {
+              getPropertyValue: (p: string) =>
+                p === 'outline' ? 'var(--outline-none, 2px solid red)' : '',
+            },
+          },
+          {
+            selectorText: '.outline-var-hidden',
+            style: {
+              getPropertyValue: (p: string) =>
+                p === 'outline' ? 'var(--border-hidden)' : '',
+            },
+          },
+        ],
+      };
+      Object.defineProperty(document, 'styleSheets', {
+        configurable: true,
+        get: () => [varSheet],
+      });
       const plain = document.createElement('span');
       plain.className = 'outline-off outline-shorthand-off';
+      const varNoneEl = document.createElement('span');
+      varNoneEl.className = 'outline-var-none';
+      const varHiddenEl = document.createElement('span');
+      varHiddenEl.className = 'outline-var-hidden';
       document.body.appendChild(plain);
+      document.body.appendChild(varNoneEl);
+      document.body.appendChild(varHiddenEl);
       mockRect(plain, 20, 20, 900, 900);
+      mockRect(varNoneEl, 20, 20, 900, 900);
+      mockRect(varHiddenEl, 20, 20, 900, 900);
       const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => origGcs(el, pseudo));
       try {
-        expect(isInputAccessibleAtPoint(user)).toBe(false);
+        // Check without decoy occlusion so the scan inspects every stylesheet candidate
+        decoy.style.boxShadow = 'none';
+        expect(isInputAccessibleAtPoint(user)).toBe(true);
         expect(gcsSpy.mock.calls.some(([el]) => el === plain)).toBe(false);
+        expect(gcsSpy.mock.calls.some(([el]) => el === varNoneEl)).toBe(true);
+        expect(gcsSpy.mock.calls.some(([el]) => el === varHiddenEl)).toBe(true);
       } finally {
         gcsSpy.mockRestore();
         plain.remove();
+        varNoneEl.remove();
+        varHiddenEl.remove();
       }
     } finally {
       if (origStyleSheets) Object.defineProperty(document, 'styleSheets', origStyleSheets);

@@ -355,14 +355,10 @@ describe('background request handling', () => {
     expect((await send({ type: 'PASSKEYS_GET', publicKey: {}, userActivated: false }, page(`${BANK}/login`))).ok).toBe(true);
 
     // Concurrent in-flight passkey requests are serialized / rejected
-    let calls = 0;
-    const origGet = server.createPort;
-    void origGet;
     const p1 = send(msg, page(`${BANK}/login`));
     const p2 = send(msg, page(`${BANK}/login`));
     const [r1, r2] = await Promise.all([p1, p2]);
-    calls = Number(r1.ok) + Number(r2.ok);
-    expect(calls).toBe(1);
+    expect(Number(r1.ok) + Number(r2.ok)).toBe(1);
     expect(r1.ok ? r2.ok : r1.ok).toBe(false);
   });
 });

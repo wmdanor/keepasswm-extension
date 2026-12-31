@@ -9,12 +9,24 @@ export const MAX_PASSKEY_JSON_BYTES = 65_536;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const utf8Encoder = new TextEncoder();
 
-/** Unlike `instanceof`, also recognizes buffers created in another frame. */
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  'byteLength',
+)?.get;
+
+function isArrayBuffer(value: unknown): value is ArrayBuffer {
+  if (!value || typeof value !== 'object' || !arrayBufferByteLength) return false;
+  try {
+    arrayBufferByteLength.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Unlike `instanceof`, also recognizes buffers created in another frame without trusting Symbol.toStringTag. */
 export function isBufferSource(value: unknown): value is BufferSource {
-  return (
-    ArrayBuffer.isView(value) ||
-    Object.prototype.toString.call(value) === '[object ArrayBuffer]'
-  );
+  return ArrayBuffer.isView(value) || isArrayBuffer(value);
 }
 
 /**
@@ -92,16 +104,15 @@ export function sanitizePublicKeyOptions(
         return out;
       }
 
-      const out: Record<string, unknown> = {};
-      let keyCount = 0;
+      const out: Record<string, unknown> = Object.create(null);
       const src = value as Record<string, unknown>;
-      for (const key in src) {
-        if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
+      const keys = Object.keys(src);
+      if (keys.length > MAX_PASSKEY_KEYS) {
+        throw new Error('Passkey options contain too many properties');
+      }
+      for (const key of keys) {
         if (key.length > MAX_PASSKEY_STRING_LENGTH) {
           throw new Error('Passkey options contain an oversized key');
-        }
-        if (++keyCount > MAX_PASSKEY_KEYS) {
-          throw new Error('Passkey options contain too many properties');
         }
         if (FORBIDDEN_KEYS.has(key)) continue;
         const prop = src[key];
