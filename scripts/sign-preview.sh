@@ -13,6 +13,7 @@ OUT_DIR=""
 PR_NUMBER=""
 COMMIT_SHA=""
 CHROME_BIN=""
+UNAUDITED=0
 
 require_value() {
   if [[ $# -lt 2 || -z "$2" ]]; then
@@ -53,8 +54,12 @@ while [[ $# -gt 0 ]]; do
       CHROME_BIN="$2"
       shift 2
       ;;
+    --unaudited)
+      UNAUDITED=1
+      shift
+      ;;
     -h | --help)
-      echo "Usage: CHROMIUM_PREVIEW_SIGNING_KEY=<PEM> $0 --zip <chromium-zip> --build-number <N> --out <out-dir> [--pr <PR#>] [--sha <sha>] [--chrome <bin>]"
+      echo "Usage: CHROMIUM_PREVIEW_SIGNING_KEY=<PEM> $0 --zip <chromium-zip> --build-number <N> --out <out-dir> [--pr <PR#>] [--sha <sha>] [--unaudited] [--chrome <bin>]"
       exit 0
       ;;
     *)
@@ -79,7 +84,7 @@ if [[ ! -f "$ZIP_PATH" || -L "$ZIP_PATH" ]]; then
   exit 1
 fi
 
-if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || (( BUILD_NUMBER < 1 || BUILD_NUMBER > 65535 )); then
+if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || (( ${#BUILD_NUMBER} > 5 || 10#$BUILD_NUMBER < 1 || 10#$BUILD_NUMBER > 65535 )); then
   echo "Error: --build-number must be an integer between 1 and 65535." >&2
   exit 1
 fi
@@ -101,6 +106,11 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 EXT_DIR="${WORK_DIR}/ext"
 KEY_DIR="${WORK_DIR}/key"
 mkdir -m 700 "$EXT_DIR" "$KEY_DIR"
+
+# Persist the key and scrub it from the process environment before invoking python3 on untrusted zip data.
+KEY_FILE="${KEY_DIR}/preview.pem"
+(umask 077 && printf '%s\n' "$CHROMIUM_PREVIEW_SIGNING_KEY" > "$KEY_FILE")
+unset CHROMIUM_PREVIEW_SIGNING_KEY
 
 BASE_VERSION="$(python3 -I - "$ZIP_PATH" "$EXT_DIR" <<'PY'
 import json
@@ -271,22 +281,37 @@ print(version)
 PY
 )"
 
+LABEL_PARTS=()
+if [[ -n "$PR_NUMBER" ]]; then
+  LABEL_PARTS+=("PR #${PR_NUMBER}")
+fi
+if [[ -n "$COMMIT_SHA" ]]; then
+  LABEL_PARTS+=("${COMMIT_SHA:0:7}")
+fi
+if [[ "$UNAUDITED" -eq 1 ]]; then
+  if [[ ${#LABEL_PARTS[@]} -eq 0 ]]; then
+    LABEL_PARTS+=("preview.${BUILD_NUMBER}")
+  fi
+  LABEL_PARTS+=("UNAUDITED")
+fi
+
 VERSION_NAME=""
-if [[ -n "$PR_NUMBER" && -n "$COMMIT_SHA" ]]; then
-  VERSION_NAME="${BASE_VERSION} (PR #${PR_NUMBER} · ${COMMIT_SHA:0:7})"
-elif [[ -n "$PR_NUMBER" ]]; then
-  VERSION_NAME="${BASE_VERSION} (PR #${PR_NUMBER})"
-elif [[ -n "$COMMIT_SHA" ]]; then
-  VERSION_NAME="${BASE_VERSION} (${COMMIT_SHA:0:7})"
+if [[ ${#LABEL_PARTS[@]} -gt 0 ]]; then
+  JOINED="${LABEL_PARTS[0]}"
+  for part in "${LABEL_PARTS[@]:1}"; do
+    JOINED="${JOINED} · ${part}"
+  done
+  VERSION_NAME="${BASE_VERSION} (${JOINED})"
+  if [[ "${#VERSION_NAME}" -gt 80 ]]; then
+    if [[ "$UNAUDITED" -eq 1 ]]; then
+      SUFFIX=" · UNAUDITED)"
+      KEEP_LEN=$(( 80 - ${#SUFFIX} ))
+      VERSION_NAME="${VERSION_NAME:0:KEEP_LEN}${SUFFIX}"
+    else
+      VERSION_NAME="${VERSION_NAME:0:80}"
+    fi
+  fi
 fi
-
-if [[ "${#VERSION_NAME}" -gt 80 ]]; then
-  VERSION_NAME="${VERSION_NAME:0:80}"
-fi
-
-KEY_FILE="${KEY_DIR}/preview.pem"
-(umask 077 && printf '%s\n' "$CHROMIUM_PREVIEW_SIGNING_KEY" > "$KEY_FILE")
-unset CHROMIUM_PREVIEW_SIGNING_KEY
 
 PACK_ARGS=(
   "$PACK_SCRIPT"

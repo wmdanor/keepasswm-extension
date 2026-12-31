@@ -157,7 +157,9 @@ if (isPreview) {
     throw new Error('CHROMIUM_PREVIEW_KEY does not match CHROMIUM_PREVIEW_EXTENSION_ID');
   }
 
-  version = `${manifest.version}.${buildNumber}`;
+  // Fixed 0.0.0.<buildNumber> keeps preview versions strictly monotonic across base version changes.
+  version = `0.0.0.${buildNumber}`;
+  versionName = versionName ?? `${manifest.version} (preview.${buildNumber})`;
   minimumVersion = manifest.minimum_chrome_version;
   crxName = validateFilename(
     values['crx-name'] ?? `keepasswm-chromium-preview-${version}.crx`,
@@ -168,14 +170,17 @@ if (isPreview) {
   previewManifestPatch = {
     ...manifest,
     name: PREVIEW_EXTENSION_NAME,
+    short_name: PREVIEW_EXTENSION_NAME,
     version,
+    version_name: versionName,
     key: CHROMIUM_PREVIEW_KEY,
     update_url: PREVIEW_UPDATE_URL,
   };
-  if (versionName !== undefined) {
-    previewManifestPatch.version_name = versionName;
-  } else {
-    delete previewManifestPatch.version_name;
+  if (manifest.action && typeof manifest.action === 'object' && !Array.isArray(manifest.action)) {
+    previewManifestPatch.action = {
+      ...manifest.action,
+      default_title: PREVIEW_EXTENSION_NAME,
+    };
   }
 } else {
   const stable = createManifest('chromium');

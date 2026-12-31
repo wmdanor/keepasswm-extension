@@ -205,6 +205,8 @@ if [[ "$PREVIEW_EXTENSION" -eq 1 ]]; then
     printf '{\n  "external_update_url": "%s"\n}\n' "$PREVIEW_UPDATE_URL" > "$file"
     echo "The preview extension will be installed when this browser starts: ${file%/External Extensions/*}"
   done
+  echo "Note: KeePassWM Desktop preserves the preview origin once updated with companion Desktop support."
+  echo "On older Desktop builds, disable 'Update native messaging manifest files at startup' in Browser Integration settings."
 fi
 
 desired_origins_json() {
@@ -214,7 +216,20 @@ desired_origins_json() {
     return 0
   fi
   local preview_ext_file="${file%/NativeMessagingHosts/*}/External Extensions/$CHROMIUM_PREVIEW_EXT_ID.json"
-  if [[ "$PREVIEW_EXTENSION" -eq 1 || -f "$preview_ext_file" ]]; then
+  local has_existing_preview=0
+  if [[ -f "$file" ]]; then
+    if python3 -I - "$file" "chrome-extension://$CHROMIUM_PREVIEW_EXT_ID/" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+origins = data.get("allowed_origins")
+sys.exit(0 if isinstance(origins, list) and sys.argv[2] in origins else 1)
+PY
+    then
+      has_existing_preview=1
+    fi
+  fi
+  if [[ "$PREVIEW_EXTENSION" -eq 1 || -f "$preview_ext_file" || "$has_existing_preview" -eq 1 ]]; then
     printf '["chrome-extension://%s/","chrome-extension://%s/"]' "$CHROMIUM_EXT_ID" "$CHROMIUM_PREVIEW_EXT_ID"
   else
     printf '["chrome-extension://%s/"]' "$CHROMIUM_EXT_ID"
@@ -225,25 +240,39 @@ existing_executable_path() {
   local file="$1"
   local program
   [[ -f "$file" ]] || return 1
-  program="$(python3 -I -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); p=d.get("path"); print(p) if isinstance(p, str) and p else sys.exit(1)' "$file" 2>/dev/null)" || return 1
+  program="$(python3 -I - "$file" <<'PY' 2>/dev/null
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+path = data.get("path")
+if not isinstance(path, str) or not path or not os.path.isabs(path):
+    sys.exit(1)
+print(path)
+PY
+)" || return 1
   [[ -x "$program" ]] || return 1
   printf '%s' "$program"
 }
 
-# True if --keep was given, the file already points to a program that exists, and allowed_origins match
+# True if --keep was given, the file already points to an executable absolute path, and required allowed_origins are present
 keeps_connection() {
   local file="$1"
   local expected_origins="$2"
   local program
   [[ "$KEEP" -eq 1 && -f "$file" ]] || return 1
   program="$(python3 -I - "$file" "$expected_origins" <<'PY' 2>/dev/null
-import json, sys
-data = json.load(open(sys.argv[1], encoding="utf-8"))
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
 expected = json.loads(sys.argv[2]) if sys.argv[2] else None
-if expected is not None and data.get("allowed_origins") != expected:
-    sys.exit(1)
-path = data["path"]
-if not isinstance(path, str) or not path:
+if expected is not None:
+    actual = data.get("allowed_origins")
+    if not isinstance(actual, list) or not all(isinstance(x, str) for x in actual):
+        sys.exit(1)
+    if not set(expected).issubset(set(actual)):
+        sys.exit(1)
+path = data.get("path")
+if not isinstance(path, str) or not path or not os.path.isabs(path):
     sys.exit(1)
 print(path)
 PY
@@ -334,16 +363,35 @@ for file in "${PENDING[@]}"; do
     ALLOWED_JSON="$(desired_origins_json "$file")"
   fi
   mkdir -p "$(dirname "$file")"
-  python3 -I - "$file" "$HOST_NAME" "$target_proxy" "$ALLOWED_KEY" "$ALLOWED_JSON" <<'PY'
-import json, os, sys, tempfile
+  python3 -I - "$file" "$HOST_NAME" "$target_proxy" "$ALLOWED_KEY" "$ALLOWED_JSON" "$KEEP" <<'PY'
+import json, os, re, sys, tempfile
 
-manifest_path, host_name, proxy_path, allowed_key, allowed_json = sys.argv[1:6]
+manifest_path, host_name, proxy_path, allowed_key, allowed_json, keep_flag = sys.argv[1:7]
+allowed = json.loads(allowed_json)
+if allowed_key == "allowed_origins" and keep_flag == "1" and os.path.isfile(manifest_path):
+    origin_re = re.compile(r"^chrome-extension://[a-p]{32}/$")
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            existing = json.load(fh)
+        existing_origins = existing.get("allowed_origins")
+        if isinstance(existing_origins, list):
+            merged = []
+            for origin in existing_origins:
+                if isinstance(origin, str) and origin_re.fullmatch(origin) and origin not in merged:
+                    merged.append(origin)
+            for req in allowed:
+                if req not in merged:
+                    merged.append(req)
+            allowed = merged
+    except (OSError, ValueError):
+        pass
+
 data = {
     "name": host_name,
     "description": "KeePassWM integration with native messaging support",
     "path": proxy_path,
     "type": "stdio",
-    allowed_key: json.loads(allowed_json),
+    allowed_key: allowed,
 }
 parent = os.path.dirname(manifest_path)
 fd, tmp_path = tempfile.mkstemp(prefix=".keepasswm-host-", dir=parent)

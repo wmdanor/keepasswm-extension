@@ -139,7 +139,9 @@ Firefox and Chromium share all source code. `npm run build` writes `dist/firefox
 ### Testing Pull Requests
 Every passing same-repo pull request (excluding fork PRs and `dependabot[bot]` PRs) publishes unsigned preview packages (`keepasswm-chromium-pr<N>.zip`, `keepasswm-firefox-pr<N>.xpi`, and `SHA256SUMS.txt`) as a temporary `pr-<N>` prerelease that is deleted automatically when the PR closes or merges. Pull request builds are never signed with the release key.
 
-For open, non-draft same-repo PRs by the maintainer, once both CI and the transparent security audit (`security-audit/transparent-review`) pass, the workflow also signs a side-by-side **KeePassWM Preview** `.crx` (extension ID `niboalddkefeefggmblpkhnkijcfmmoa`, version `0.4.2.<build>`) with a separate preview key and publishes it to both `pr-<N>` (`keepasswm-chromium-preview-pr<N>.crx`) and the rolling `preview` prerelease (`updates.xml`).
+For open, non-draft same-repo PRs by the maintainer, once both CI and the transparent security audit (`security-audit/transparent-review`) pass, the workflow also signs a side-by-side **KeePassWM Preview** `.crx` (extension ID `niboalddkefeefggmblpkhnkijcfmmoa`) with a separate preview key and publishes it to both `pr-<N>` (`keepasswm-chromium-preview-pr<N>.crx`) and the rolling `preview` prerelease (`updates.xml`). Preview builds use a fixed monotonic channel version (`0.0.0.<build>`) so Chromium always accepts updates across base-version changes, while the real extension version, PR number, and short commit SHA appear in `version_name` (and in `brave://extensions`).
+
+> **Manual dispatch exception:** `workflow_dispatch` on `main` allows the maintainer to sign a PR preview build even before `security-audit/transparent-review` passes. Such builds are explicitly labeled **`UNAUDITED (manual maintainer dispatch)`** in `version_name`, release notes, and the sticky PR comment. Because automated agents share the `wmdanor` GitHub account, consider configuring a required human reviewer on the `preview` GitHub environment if you want stricter separation.
 
 #### Chromium / Brave — Side-by-Side **KeePassWM Preview** (Recommended)
 One-time setup on Linux (Chromium, Brave, Brave Origin, Edge, Vivaldi):
@@ -149,6 +151,8 @@ bash scripts/install-native-host.sh --browser chromium --preview-extension
 ```
 
 Restart the browser and pair **KeePassWM Preview** with KeePassWM once. (In Google Chrome, drag `keepasswm-chromium-preview-*.crx` from the PR comment or `preview` release onto `chrome://extensions` with **Developer mode** enabled; it updates itself after that.)
+
+> **KeePassWM Desktop compatibility:** Older KeePassWM Desktop builds rewrite `io.github.wmdanor.keepasswm.json` at startup with only the stable extension origin, which disconnects **KeePassWM Preview** after a restart. Updating to the companion KeePassWM Desktop release (which preserves `chrome-extension://niboalddkefeefggmblpkhnkijcfmmoa/`) fixes this permanently. On older Desktop builds, you can temporarily disable **Update native messaging manifest files at startup** in **KeePassWM → Settings → Browser Integration** (while disabled, KeePassWM will not automatically update the manifest's binary path if you move the AppImage or executable).
 
 To test any audited PR:
 1. Open `brave://extensions` (or `chrome://extensions`).

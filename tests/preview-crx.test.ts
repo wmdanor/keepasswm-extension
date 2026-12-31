@@ -1,7 +1,9 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import {
+  accessSync,
   chmodSync,
+  constants,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -12,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   CHROMIUM_EXTENSION_ID,
@@ -30,6 +32,48 @@ const PACK_SCRIPT = resolve(REPO_ROOT, 'scripts/pack-crx.mjs');
 const SIGN_PREVIEW_SCRIPT = resolve(REPO_ROOT, 'scripts/sign-preview.sh');
 const INSTALL_HOST_SCRIPT = resolve(REPO_ROOT, 'scripts/install-native-host.sh');
 const GENERATE_KEY_SCRIPT = resolve(REPO_ROOT, 'scripts/generate-signing-key.sh');
+
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findChromiumBinary(): string | undefined {
+  const pathDirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const envChrome = process.env.CHROME_BIN;
+  if (envChrome) {
+    if (envChrome.includes('/') && isExecutableFile(envChrome)) {
+      return envChrome;
+    }
+    for (const dir of pathDirs) {
+      const candidate = join(dir, envChrome);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  const names = [
+    'google-chrome',
+    'google-chrome-stable',
+    'chromium',
+    'chromium-browser',
+    'brave-browser',
+    'brave',
+  ];
+  for (const name of names) {
+    for (const dir of pathDirs) {
+      const candidate = join(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+const CHROMIUM_BINARY = findChromiumBinary();
+const SKIP_REAL_CRX_PACK = !process.env.CI && !CHROMIUM_BINARY;
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -86,8 +130,10 @@ function createMinimalExtensionDir(dir: string, manifestOverrides: Record<string
   const manifest = {
     manifest_version: 3,
     name: 'KeePassWM',
+    short_name: 'KeePassWM',
     version: '0.4.2',
     minimum_chrome_version: '148',
+    action: { default_title: 'KeePassWM' },
     key: createManifest('chromium').key,
     update_url: createManifest('chromium').update_url,
     background: { service_worker: 'background.js' },
@@ -185,54 +231,90 @@ with zipfile.ZipFile(zip_path, "w") as zf:
     );
   });
 
-  it('packs a valid Cr24 preview extension without mutating the source directory', () => {
-    const srcManifestPath = join(validExtDir, 'manifest.json');
-    const beforeManifest = readFileSync(srcManifestPath, 'utf8');
-    const keyFile = join(baseTemp, 'preview-key.pem');
-    writeFileSync(keyFile, previewKey.privatePem, { mode: 0o600 });
-    const outDir = join(baseTemp, 'pack-out');
+  it.skipIf(SKIP_REAL_CRX_PACK)(
+    'packs a valid Cr24 preview extension without mutating the source directory',
+    () => {
+      expect(CHROMIUM_BINARY, 'Expected a Chromium binary on PATH when CI is set').toBeTruthy();
+      const srcManifestPath = join(validExtDir, 'manifest.json');
+      const beforeManifest = readFileSync(srcManifestPath, 'utf8');
+      const keyFile = join(baseTemp, 'preview-key.pem');
+      writeFileSync(keyFile, previewKey.privatePem, { mode: 0o600 });
+      const outDir = join(baseTemp, 'pack-out');
 
-    const res = spawnSync(
-      process.execPath,
-      [
-        patchedScripts.packScript,
-        '--preview',
-        '--dir',
-        validExtDir,
-        '--key',
-        keyFile,
-        '--build-number',
-        '7',
-        '--version-name',
-        '0.4.2 (PR #39 · 5901a65)',
-        '--out',
-        outDir,
-      ],
-      { encoding: 'utf8', timeout: 60_000 },
-    );
-    expect(res.status, res.stderr || res.stdout).toBe(0);
+      const res = spawnSync(
+        process.execPath,
+        [
+          patchedScripts.packScript,
+          '--preview',
+          '--dir',
+          validExtDir,
+          '--key',
+          keyFile,
+          '--build-number',
+          '7',
+          '--version-name',
+          '0.4.2 (PR #39 · 5901a65)',
+          '--chrome',
+          CHROMIUM_BINARY!,
+          '--out',
+          outDir,
+        ],
+        { encoding: 'utf8', timeout: 60_000 },
+      );
+      expect(res.status, res.stderr || res.stdout).toBe(0);
 
-    // Input manifest must stay byte-identical.
-    expect(readFileSync(srcManifestPath, 'utf8')).toBe(beforeManifest);
+      // Input manifest must stay byte-identical.
+      expect(readFileSync(srcManifestPath, 'utf8')).toBe(beforeManifest);
 
-    const crxName = 'keepasswm-chromium-preview-0.4.2.7.crx';
-    const crxPath = join(outDir, crxName);
-    expect(existsSync(crxPath)).toBe(true);
-    const crxManifest = readManifestFromCrx3(crxPath);
-    expect(crxManifest.name).toBe('KeePassWM Preview');
-    expect(crxManifest.version).toBe('0.4.2.7');
-    expect(crxManifest.version_name).toBe('0.4.2 (PR #39 · 5901a65)');
-    expect(crxManifest.key).toBe(previewKey.publicB64);
-    expect(crxManifest.update_url).toBe(PREVIEW_UPDATE_URL);
+      const crxName = 'keepasswm-chromium-preview-0.0.0.7.crx';
+      const crxPath = join(outDir, crxName);
+      expect(existsSync(crxPath)).toBe(true);
+      const crxManifest = readManifestFromCrx3(crxPath);
+      expect(crxManifest.name).toBe('KeePassWM Preview');
+      expect(crxManifest.short_name).toBe('KeePassWM Preview');
+      expect((crxManifest.action as Record<string, unknown>).default_title).toBe('KeePassWM Preview');
+      expect(crxManifest.version).toBe('0.0.0.7');
+      expect(crxManifest.version_name).toBe('0.4.2 (PR #39 · 5901a65)');
+      expect(crxManifest.key).toBe(previewKey.publicB64);
+      expect(crxManifest.update_url).toBe(PREVIEW_UPDATE_URL);
 
-    const xml = readFileSync(join(outDir, 'updates.xml'), 'utf8');
-    expect(xml).toContain(`appid="${previewKey.extensionId}"`);
-    expect(xml).toContain(
-      `codebase="${REPOSITORY_URL}/releases/download/preview/${crxName}"`,
-    );
-    expect(xml).toContain('version="0.4.2.7"');
-    expect(xml).toContain('prodversionmin="148"');
-  }, 60_000);
+      const xml = readFileSync(join(outDir, 'updates.xml'), 'utf8');
+      expect(xml).toContain(`appid="${previewKey.extensionId}"`);
+      expect(xml).toContain(
+        `codebase="${REPOSITORY_URL}/releases/download/preview/${crxName}"`,
+      );
+      expect(xml).toContain('version="0.0.0.7"');
+      expect(xml).toContain('prodversionmin="148"');
+
+      // Omitting --version-name defaults to "<baseVersion> (preview.<buildNumber>)".
+      const defaultOutDir = join(baseTemp, 'pack-default-out');
+      const resDefault = spawnSync(
+        process.execPath,
+        [
+          patchedScripts.packScript,
+          '--preview',
+          '--dir',
+          validExtDir,
+          '--key',
+          keyFile,
+          '--build-number',
+          '8',
+          '--chrome',
+          CHROMIUM_BINARY!,
+          '--out',
+          defaultOutDir,
+        ],
+        { encoding: 'utf8', timeout: 60_000 },
+      );
+      expect(resDefault.status, resDefault.stderr || resDefault.stdout).toBe(0);
+      const defaultManifest = readManifestFromCrx3(
+        join(defaultOutDir, 'keepasswm-chromium-preview-0.0.0.8.crx'),
+      );
+      expect(defaultManifest.version).toBe('0.0.0.8');
+      expect(defaultManifest.version_name).toBe('0.4.2 (preview.8)');
+    },
+    60_000,
+  );
 
   it('rejects wrong signing key, invalid flags, and malformed manifests in pack-crx.mjs', () => {
     const keyFile = join(baseTemp, 'preview-key-neg.pem');
@@ -328,8 +410,8 @@ with zipfile.ZipFile(zip_path, "w") as zf:
     expect(bad.status).not.toBe(0);
   });
 
-  it('signs safely via sign-preview.sh and rejects missing/wrong keys and malicious archives', () => {
-    const outDir = join(baseTemp, 'sign-out');
+  it('rejects missing/wrong keys, invalid flags, and malicious archives in sign-preview.sh', () => {
+    const outDir = join(baseTemp, 'sign-neg-out');
 
     // Missing key fails closed.
     const envWithoutKey = { ...process.env };
@@ -354,10 +436,11 @@ with zipfile.ZipFile(zip_path, "w") as zf:
     expect(wrongReal.status).not.toBe(0);
     expect(wrongReal.stderr).toContain('does not belong to the public key');
 
-    // Invalid CLI flags fail closed.
+    // Invalid CLI flags fail closed (including >64-bit build number overflow).
     for (const extraArgs of [
       ['--build-number', '0'],
       ['--build-number', '65536'],
+      ['--build-number', '99999999999999999999'],
       ['--build-number', '12', '--pr', '0'],
       ['--build-number', '12', '--sha', 'not-hex!'],
     ]) {
@@ -475,40 +558,84 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
       expect(res.status, bz.name).not.toBe(0);
       expect(res.stderr, bz.name).toMatch(bz.pattern);
     }
-
-    // Valid end-to-end sign-preview.sh run with patched throwaway key.
-    const ok = spawnSync(
-      'bash',
-      [
-        patchedScripts.signPreviewScript,
-        '--zip',
-        validZipPath,
-        '--build-number',
-        '12',
-        '--out',
-        outDir,
-        '--pr',
-        '39',
-        '--sha',
-        '5901a65deadbeef',
-      ],
-      {
-        env: { ...process.env, CHROMIUM_PREVIEW_SIGNING_KEY: previewKey.privatePem },
-        encoding: 'utf8',
-        timeout: 60_000,
-      },
-    );
-    expect(ok.status, ok.stderr || ok.stdout).toBe(0);
-    const crxPath = join(outDir, 'keepasswm-chromium-preview-0.4.2.12.crx');
-    const crxManifest = readManifestFromCrx3(crxPath);
-    expect(crxManifest.name).toBe('KeePassWM Preview');
-    expect(crxManifest.version).toBe('0.4.2.12');
-    expect(crxManifest.version_name).toBe('0.4.2 (PR #39 · 5901a65)');
-    expect(crxManifest.key).toBe(previewKey.publicB64);
-    expect(crxManifest.update_url).toBe(PREVIEW_UPDATE_URL);
   }, 60_000);
 
-  it('manages stable and preview extension origins safely in install-native-host.sh', () => {
+  it.skipIf(SKIP_REAL_CRX_PACK)(
+    'signs safely end-to-end via sign-preview.sh including --unaudited marking',
+    () => {
+      expect(CHROMIUM_BINARY, 'Expected a Chromium binary on PATH when CI is set').toBeTruthy();
+      const outDir = join(baseTemp, 'sign-ok-out');
+      const ok = spawnSync(
+        'bash',
+        [
+          patchedScripts.signPreviewScript,
+          '--zip',
+          validZipPath,
+          '--build-number',
+          '12',
+          '--out',
+          outDir,
+          '--pr',
+          '39',
+          '--sha',
+          '5901a65deadbeef',
+          '--chrome',
+          CHROMIUM_BINARY!,
+        ],
+        {
+          env: { ...process.env, CHROMIUM_PREVIEW_SIGNING_KEY: previewKey.privatePem },
+          encoding: 'utf8',
+          timeout: 60_000,
+        },
+      );
+      expect(ok.status, ok.stderr || ok.stdout).toBe(0);
+      const crxManifest = readManifestFromCrx3(
+        join(outDir, 'keepasswm-chromium-preview-0.0.0.12.crx'),
+      );
+      expect(crxManifest.name).toBe('KeePassWM Preview');
+      expect(crxManifest.short_name).toBe('KeePassWM Preview');
+      expect((crxManifest.action as Record<string, unknown>).default_title).toBe('KeePassWM Preview');
+      expect(crxManifest.version).toBe('0.0.0.12');
+      expect(crxManifest.version_name).toBe('0.4.2 (PR #39 · 5901a65)');
+      expect(crxManifest.key).toBe(previewKey.publicB64);
+      expect(crxManifest.update_url).toBe(PREVIEW_UPDATE_URL);
+
+      const unauditedOutDir = join(baseTemp, 'sign-unaudited-out');
+      const unaudited = spawnSync(
+        'bash',
+        [
+          patchedScripts.signPreviewScript,
+          '--zip',
+          validZipPath,
+          '--build-number',
+          '13',
+          '--out',
+          unauditedOutDir,
+          '--pr',
+          '39',
+          '--sha',
+          '5901a65deadbeef',
+          '--unaudited',
+          '--chrome',
+          CHROMIUM_BINARY!,
+        ],
+        {
+          env: { ...process.env, CHROMIUM_PREVIEW_SIGNING_KEY: previewKey.privatePem },
+          encoding: 'utf8',
+          timeout: 60_000,
+        },
+      );
+      expect(unaudited.status, unaudited.stderr || unaudited.stdout).toBe(0);
+      const unauditedManifest = readManifestFromCrx3(
+        join(unauditedOutDir, 'keepasswm-chromium-preview-0.0.0.13.crx'),
+      );
+      expect(unauditedManifest.version).toBe('0.0.0.13');
+      expect(unauditedManifest.version_name).toBe('0.4.2 (PR #39 · 5901a65 · UNAUDITED)');
+    },
+    60_000,
+  );
+
+  it('manages stable, preview, Chrome, and custom dev origins safely in install-native-host.sh', () => {
     const fakeHome = join(baseTemp, 'host-home');
     const xdgConfig = join(fakeHome, '.config');
     const chromiumDir = join(xdgConfig, 'chromium');
@@ -525,6 +652,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
     const env = { ...process.env, HOME: fakeHome, XDG_CONFIG_HOME: xdgConfig };
     const stableOrigin = `chrome-extension://${CHROMIUM_EXTENSION_ID}/`;
     const previewOrigin = `chrome-extension://${CHROMIUM_PREVIEW_EXTENSION_ID}/`;
+    const devOrigin = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/';
     const hostFile = (dir: string) => join(dir, 'NativeMessagingHosts/io.github.wmdanor.keepasswm.json');
     const stableExt = (dir: string) => join(dir, `External Extensions/${CHROMIUM_EXTENSION_ID}.json`);
     const previewExt = (dir: string) =>
@@ -556,6 +684,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
     );
     expect(r2.status, r2.stderr || r2.stdout).toBe(0);
     expect(r2.stdout).toContain('Google Chrome cannot install the preview extension this way');
+    expect(r2.stdout).toContain('Update native messaging manifest files at startup');
     expect(JSON.parse(readFileSync(previewExt(chromiumDir), 'utf8')).external_update_url).toBe(
       PREVIEW_UPDATE_URL,
     );
@@ -569,32 +698,71 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
       expect(parsed.allowed_origins).toEqual([stableOrigin, previewOrigin]);
     }
 
-    // 3. Re-running without --preview-extension preserves preview origin where preview External Extensions exists.
+    // 3. Re-running --keep --extension (like scripts/install.sh) preserves preview origin even for Google Chrome.
     const r3 = spawnSync(
+      'bash',
+      [INSTALL_HOST_SCRIPT, '--browser', 'chromium', '--keep', '--extension'],
+      { env, encoding: 'utf8' },
+    );
+    expect(r3.status, r3.stderr).toBe(0);
+    for (const dir of [chromiumDir, braveDir, chromeDir]) {
+      expect(JSON.parse(readFileSync(hostFile(dir), 'utf8')).allowed_origins).toEqual([
+        stableOrigin,
+        previewOrigin,
+      ]);
+    }
+
+    // 4. Re-running without --keep or --preview-extension also preserves preview origin from Chrome's manifest.
+    const r4 = spawnSync(
       'bash',
       [INSTALL_HOST_SCRIPT, '--browser', 'chromium', '--proxy', proxy],
       { env, encoding: 'utf8' },
     );
-    expect(r3.status, r3.stderr).toBe(0);
+    expect(r4.status, r4.stderr).toBe(0);
+    for (const dir of [chromiumDir, braveDir, chromeDir]) {
+      expect(JSON.parse(readFileSync(hostFile(dir), 'utf8')).allowed_origins).toEqual([
+        stableOrigin,
+        previewOrigin,
+      ]);
+    }
+
+    // 5. --keep leaves an extra dev origin untouched when required origins are present, and appends missing origins without dropping it.
+    const chromiumManifest = JSON.parse(readFileSync(hostFile(chromiumDir), 'utf8'));
+    chromiumManifest.allowed_origins = [stableOrigin, previewOrigin, devOrigin];
+    writeFileSync(hostFile(chromiumDir), `${JSON.stringify(chromiumManifest, null, 2)}\n`);
+    const r5a = spawnSync(
+      'bash',
+      [INSTALL_HOST_SCRIPT, '--browser', 'chromium', '--keep', '--extension'],
+      { env, encoding: 'utf8' },
+    );
+    expect(r5a.status, r5a.stderr).toBe(0);
     expect(JSON.parse(readFileSync(hostFile(chromiumDir), 'utf8')).allowed_origins).toEqual([
       stableOrigin,
       previewOrigin,
-    ]);
-    expect(JSON.parse(readFileSync(hostFile(braveDir), 'utf8')).allowed_origins).toEqual([
-      stableOrigin,
-      previewOrigin,
-    ]);
-    expect(JSON.parse(readFileSync(hostFile(chromeDir), 'utf8')).allowed_origins).toEqual([
-      stableOrigin,
+      devOrigin,
     ]);
 
-    // 4. --uninstall-preview removes only preview External Extensions and reverts manifests to stable-only.
-    const r4 = spawnSync(
+    chromiumManifest.allowed_origins = [stableOrigin, devOrigin];
+    writeFileSync(hostFile(chromiumDir), `${JSON.stringify(chromiumManifest, null, 2)}\n`);
+    const r5b = spawnSync(
+      'bash',
+      [INSTALL_HOST_SCRIPT, '--browser', 'chromium', '--keep', '--preview-extension'],
+      { env, encoding: 'utf8' },
+    );
+    expect(r5b.status, r5b.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(hostFile(chromiumDir), 'utf8')).allowed_origins).toEqual([
+      stableOrigin,
+      devOrigin,
+      previewOrigin,
+    ]);
+
+    // 6. --uninstall-preview removes only preview External Extensions and reverts manifests (including Chrome) to stable-only.
+    const r6 = spawnSync(
       'bash',
       [INSTALL_HOST_SCRIPT, '--browser', 'chromium', '--uninstall-preview'],
       { env, encoding: 'utf8' },
     );
-    expect(r4.status, r4.stderr).toBe(0);
+    expect(r6.status, r6.stderr).toBe(0);
     expect(existsSync(previewExt(chromiumDir))).toBe(false);
     expect(existsSync(previewExt(braveDir))).toBe(false);
     expect(existsSync(stableExt(chromiumDir))).toBe(true);
@@ -606,14 +774,14 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
       expect(statSync(hostFile(dir)).mode & 0o444).toBe(0o444);
     }
 
-    // 5. Full --uninstall removes both stable and preview External Extensions and native host manifests.
+    // 7. Full --uninstall removes both stable and preview External Extensions and native host manifests.
     writeFileSync(previewExt(chromiumDir), '{"external_update_url":"x"}\n');
-    const r5 = spawnSync(
+    const r7 = spawnSync(
       'bash',
       [INSTALL_HOST_SCRIPT, '--browser', 'chromium', '--uninstall'],
       { env, encoding: 'utf8' },
     );
-    expect(r5.status, r5.stderr).toBe(0);
+    expect(r7.status, r7.stderr).toBe(0);
     for (const dir of [chromiumDir, braveDir, chromeDir]) {
       expect(existsSync(stableExt(dir))).toBe(false);
       expect(existsSync(previewExt(dir))).toBe(false);

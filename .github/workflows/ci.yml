@@ -355,16 +355,34 @@ jobs:
             --pr 42 \
             --sha abcdef1
 
-          EXPECTED_VERSION="${BASE_VERSION}.123"
+          EXPECTED_VERSION="0.0.0.123"
           EXPECTED_CRX="keepasswm-chromium-preview-${EXPECTED_VERSION}.crx"
           test -f "$PREVIEW_OUT/$EXPECTED_CRX"
-          python3 -I - "$PREVIEW_OUT/$EXPECTED_CRX" "$PREVIEW_OUT/updates.xml" "$PREVIEW_ID" "$EXPECTED_VERSION" "$EXPECTED_CRX" <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          crx_path, xml_path, expected_id, expected_ver, expected_crx = sys.argv[1:6]
+          python3 -I - "$PREVIEW_OUT/$EXPECTED_CRX" "$PREVIEW_OUT/updates.xml" "$PREVIEW_ID" "$EXPECTED_VERSION" "$EXPECTED_CRX" "$BASE_VERSION" <<'PY'
+          import json, struct, sys, tempfile, zipfile, xml.etree.ElementTree as ET
+          crx_path, xml_path, expected_id, expected_ver, expected_crx, base_ver = sys.argv[1:7]
           with open(crx_path, "rb") as fh:
-              magic = fh.read(4)
-          if magic != b"Cr24":
-              sys.exit(f"Expected Cr24 magic header, got {magic!r}")
+              data = fh.read()
+          if data[:4] != b"Cr24":
+              sys.exit(f"Expected Cr24 magic header, got {data[:4]!r}")
+          crx_ver, header_len = struct.unpack_from("<II", data, 4)
+          if crx_ver != 3:
+              sys.exit(f"Expected CRX3 format, got version {crx_ver}")
+          with tempfile.TemporaryFile() as tf:
+              tf.write(data[12 + header_len :])
+              tf.seek(0)
+              with zipfile.ZipFile(tf, "r") as zf:
+                  manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+          if manifest.get("version") != expected_ver:
+              sys.exit(f"Unexpected CRX manifest version: {manifest.get('version')!r}")
+          if manifest.get("name") != "KeePassWM Preview" or manifest.get("short_name") != "KeePassWM Preview":
+              sys.exit(f"Unexpected CRX preview names: name={manifest.get('name')!r}, short_name={manifest.get('short_name')!r}")
+          action = manifest.get("action")
+          if isinstance(action, dict) and action.get("default_title") != "KeePassWM Preview":
+              sys.exit(f"Unexpected CRX action.default_title: {action.get('default_title')!r}")
+          expected_vname = f"{base_ver} (PR #42 · abcdef1)"
+          if manifest.get("version_name") != expected_vname:
+              sys.exit(f"Unexpected CRX version_name: {manifest.get('version_name')!r}")
           ns = "{http://www.google.com/update2/response}"
           root = ET.parse(xml_path).getroot()
           app = root.find(f"{ns}app")
@@ -378,7 +396,7 @@ jobs:
           codebase = uc.attrib.get("codebase", "")
           if not codebase.endswith(f"/releases/download/preview/{expected_crx}"):
               sys.exit(f"Unexpected codebase: {codebase!r}")
-          print(f"Verified preview signing: {expected_crx} for {expected_id} ({expected_ver})")
+          print(f"Verified preview signing: {expected_crx} for {expected_id} ({expected_ver}, {expected_vname})")
           PY
 
       - name: Generate package checksums
